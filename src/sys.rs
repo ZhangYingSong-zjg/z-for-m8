@@ -33,8 +33,12 @@ pub(crate) type FnSystemPropertyFind = unsafe extern "C" fn(*const c_char) -> *c
 
 /// `RTLD_DEFAULT`：在已加载的全部对象里按加载顺序查符号。
 ///
-/// bionic `dlfcn.h` 对 64 位目标定义为 `((void*) 0)`。
+/// bionic `dlfcn.h` 对 64 位定义为 `((void*) 0)`，但 32 位因历史 ABI
+/// 定义为 `((void*) 0xffffffff)`；32 位若传 0 会直接 dlsym 失败。
+#[cfg(target_pointer_width = "64")]
 const RTLD_DEFAULT: *mut c_void = std::ptr::null_mut();
+#[cfg(target_pointer_width = "32")]
+const RTLD_DEFAULT: *mut c_void = usize::MAX as *mut c_void;
 
 unsafe extern "C" {
     /// `dlsym(RTLD_DEFAULT, name)`。bionic 导出；`dlfcn.h`。

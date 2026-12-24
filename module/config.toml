@@ -41,6 +41,7 @@ gpu_renderer = "Adreno (TM) 730"
 gpu_gl_version = "OpenGL ES 3.2 V@0615.0"
 
 [templates.xiaomi_12s_cn_android15.custom_props]
+"ro.board.platform" = "taro"
 "ro.build.type" = "user"
 "ro.build.tags" = "release-keys"
 "ro.build.description" = "mayfly-user 15 AQ3A.241006.001 OS2.0.204.0.VLTCNXM release-keys"
@@ -87,6 +88,7 @@ gpu_renderer = "Adreno (TM) 740"
 gpu_gl_version = "OpenGL ES 3.2 V@0672.0"
 
 [templates.xiaomi_13_cn_android15.custom_props]
+"ro.board.platform" = "kalama"
 "ro.build.type" = "user"
 "ro.build.tags" = "release-keys"
 "ro.build.description" = "fuxi-user 15 AQ3A.240912.001 OS2.0.213.0.VMCCNXM release-keys"
@@ -133,6 +135,7 @@ gpu_renderer = "Adreno (TM) 740"
 gpu_gl_version = "OpenGL ES 3.2 V@0672.0"
 
 [templates.xiaomi_13_pro_cn_android15.custom_props]
+"ro.board.platform" = "kalama"
 "ro.build.type" = "user"
 "ro.build.tags" = "release-keys"
 "ro.build.description" = "nuwa-user 15 AQ3A.240912.001 OS2.0.215.0.VMBCNXM release-keys"
@@ -179,6 +182,7 @@ gpu_renderer = "Adreno (TM) 750"
 gpu_gl_version = "OpenGL ES 3.2 V@0715.0"
 
 [templates.xiaomi_14_cn_android15.custom_props]
+"ro.board.platform" = "pineapple"
 "ro.build.type" = "user"
 "ro.build.tags" = "release-keys"
 "ro.build.description" = "houji-user 15 AQ3A.240627.003 OS2.0.212.0.VNCCNXM release-keys"
@@ -225,6 +229,7 @@ gpu_renderer = "Adreno (TM) 830"
 gpu_gl_version = "OpenGL ES 3.2 V@0812.0"
 
 [templates.xiaomi_15_cn_android15.custom_props]
+"ro.board.platform" = "sun"
 "ro.build.type" = "user"
 "ro.build.tags" = "release-keys"
 "ro.build.description" = "dada-user 15 AQ3A.240812.002 OS2.0.215.0.VOCCNXM release-keys"
