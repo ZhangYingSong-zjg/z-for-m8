@@ -1,0 +1,750 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// 自研 Zygisk 原生层 hook：VFS / PLT / getifaddrs / sysinfo / GLES20
+//
+// 与 Java 层 Binder 拦截配合，保证 Java 和 native 两条路读到的值一致：
+// - /proc/meminfo、sysinfo → 模板内存
+// - /sys/class/net/*/address、getifaddrs → 假 Wi-Fi MAC
+// - GLES20.glGetString / glGetString → 模板 GPU 厂商、渲染器、版本
+
+use std::cell::Cell;
+use std::collections::HashSet;
+use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
+use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+use jni::errors::ThrowRuntimeExAndDefault;
+use jni::sys::{JNIEnv, JNINativeMethod, jint, jobject, jstring};
+use jni::{EnvUnowned, jni_str};
+use log::{debug, info, warn};
+use zygisk_api::api::{V4, ZygiskApi};
+
+use crate::procmaps;
+use crate::sys;
+
+use super::HookConfig;
+
+const GL_VENDOR: u32 = 0x1F00;
+const GL_RENDERER: u32 = 0x1F01;
+const GL_VERSION: u32 = 0x1F02;
+
+struct GpuConfig {
+    vendor: CString,
+    renderer: CString,
+    gl_version: CString,
+}
+
+struct NativeConfig {
+    wifi_mac_bytes: Option<Vec<u8>>,
+    meminfo_bytes: Option<Vec<u8>>,
+    ram_gb: Option<u32>,
+    gpu: Option<GpuConfig>,
+    need_vfs: bool,
+    need_sysinfo: bool,
+    need_getifaddrs: bool,
+    need_platform_gl: bool,
+}
+
+static NATIVE_CFG: OnceLock<NativeConfig> = OnceLock::new();
+static SEEN_PLT_FILES: OnceLock<Mutex<HashSet<(u64, u64)>>> = OnceLock::new();
+
+static ORIG_OPEN: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+static ORIG_OPEN64: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+static ORIG_OPEN_2: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+static ORIG_OPENAT: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+static ORIG_OPENAT64: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+static ORIG_OPENAT_2: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+static ORIG_FOPEN: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+static ORIG_FOPEN64: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+static ORIG_GETIFADDRS: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+static ORIG_SYSINFO: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+static ORIG_GL_GET_STRING: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+static ORIG_GLES20_GLGETSTRING: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+
+thread_local! {
+    static IN_FS_HOOK: Cell<bool> = const { Cell::new(false) };
+}
+
+struct FsGuard;
+impl FsGuard {
+    fn enter() -> Option<Self> {
+        if IN_FS_HOOK.with(|c| c.get()) {
+            return None;
+        }
+        IN_FS_HOOK.with(|c| c.set(true));
+        Some(Self)
+    }
+}
+impl Drop for FsGuard {
+    fn drop(&mut self) {
+        IN_FS_HOOK.with(|c| c.set(false));
+    }
+}
+
+fn build_meminfo(ram_gb: u32) -> Vec<u8> {
+    let total_kb = u64::from(ram_gb) * 1024 * 1024;
+    let free_kb = total_kb * 18 / 100;
+    let avail_kb = total_kb * 44 / 100;
+    let buffers_kb = total_kb * 3 / 100;
+    let cached_kb = total_kb * 22 / 100;
+    let active_kb = total_kb * 28 / 100;
+    let inactive_kb = total_kb * 19 / 100;
+    let swap_total_kb = if ram_gb >= 12 {
+        4 * 1024 * 1024
+    } else {
+        2 * 1024 * 1024
+    };
+    format!(
+        "MemTotal:       {total_kb:8} kB\n\
+         MemFree:        {free_kb:8} kB\n\
+         MemAvailable:   {avail_kb:8} kB\n\
+         Buffers:        {buffers_kb:8} kB\n\
+         Cached:         {cached_kb:8} kB\n\
+         SwapCached:            0 kB\n\
+         Active:         {active_kb:8} kB\n\
+         Inactive:       {inactive_kb:8} kB\n\
+         SwapTotal:      {swap_total_kb:8} kB\n\
+         SwapFree:       {swap_total_kb:8} kB\n"
+    )
+    .into_bytes()
+}
+
+fn resolve_relative_dirfd(dirfd: c_int, rel_path: &[u8]) -> Option<Vec<u8>> {
+    if dirfd < 0 || dirfd == libc::AT_FDCWD || rel_path.is_empty() || rel_path.starts_with(b"/") {
+        return None;
+    }
+    let link_path = format!("/proc/self/fd/{dirfd}\0");
+    let mut buf = [0u8; 512];
+    let n = unsafe {
+        libc::readlink(
+            link_path.as_ptr().cast::<c_char>(),
+            buf.as_mut_ptr().cast::<c_char>(),
+            buf.len(),
+        )
+    };
+    if n <= 0 || (n as usize) >= buf.len() {
+        return None;
+    }
+    let base = &buf[..n as usize];
+    if !base.starts_with(b"/proc") && !base.starts_with(b"/sys") {
+        return None;
+    }
+    let mut joined = Vec::with_capacity(base.len() + 1 + rel_path.len());
+    joined.extend_from_slice(base);
+    if !base.ends_with(b"/") {
+        joined.push(b'/');
+    }
+    let rel_trimmed = rel_path.strip_prefix(b"./").unwrap_or(rel_path);
+    joined.extend_from_slice(rel_trimmed);
+    Some(joined)
+}
+
+fn maybe_virtual_fs_fd(dirfd: c_int, path_bytes: &[u8], flags: c_int) -> Option<c_int> {
+    let cfg = NATIVE_CFG.get()?;
+    if (flags & libc::O_ACCMODE) != libc::O_RDONLY {
+        return None;
+    }
+    let resolved_buf;
+    let effective_path: &[u8] = if path_bytes.starts_with(b"/") {
+        path_bytes
+    } else if let Some(joined) = resolve_relative_dirfd(dirfd, path_bytes) {
+        resolved_buf = joined;
+        &resolved_buf
+    } else {
+        return None;
+    };
+    if !effective_path.starts_with(b"/proc/") && !effective_path.starts_with(b"/sys/") {
+        return None;
+    }
+
+    if let Some(ref meminfo) = cfg.meminfo_bytes
+        && effective_path == b"/proc/meminfo"
+    {
+        return sys::memfd_create_bytes(c"", meminfo);
+    }
+    if let Some(ref mac) = cfg.wifi_mac_bytes
+        && matches!(
+            effective_path,
+            b"/sys/class/net/wlan0/address"
+                | b"/sys/class/net/wlan1/address"
+                | b"/sys/class/net/eth0/address"
+                | b"/sys/class/net/p2p0/address"
+        )
+    {
+        return sys::memfd_create_bytes(c"", mac);
+    }
+    None
+}
+
+unsafe fn openat_impl(
+    orig_atomic: &AtomicPtr<c_void>,
+    dirfd: c_int,
+    pathname: *const c_char,
+    flags: c_int,
+    mode: c_uint,
+) -> c_int {
+    let orig_ptr = orig_atomic.load(Ordering::Acquire);
+    let call_orig = |d: c_int, p: *const c_char, f: c_int, m: c_uint| -> c_int {
+        if !orig_ptr.is_null() {
+            let orig: unsafe extern "C" fn(c_int, *const c_char, c_int, c_uint) -> c_int =
+                unsafe { core::mem::transmute(orig_ptr) };
+            unsafe { orig(d, p, f, m) }
+        } else {
+            unsafe { libc::openat(d, p, f, m) }
+        }
+    };
+    if pathname.is_null() {
+        return call_orig(dirfd, pathname, flags, mode);
+    }
+    let Some(_guard) = FsGuard::enter() else {
+        return call_orig(dirfd, pathname, flags, mode);
+    };
+    let bytes = unsafe { CStr::from_ptr(pathname) }.to_bytes();
+    if let Some(vfd) = maybe_virtual_fs_fd(dirfd, bytes, flags) {
+        return vfd;
+    }
+    call_orig(dirfd, pathname, flags, mode)
+}
+
+unsafe extern "C" fn hooked_openat(
+    dirfd: c_int,
+    pathname: *const c_char,
+    flags: c_int,
+    mode: c_uint,
+) -> c_int {
+    unsafe { openat_impl(&ORIG_OPENAT, dirfd, pathname, flags, mode) }
+}
+
+unsafe extern "C" fn hooked_openat64(
+    dirfd: c_int,
+    pathname: *const c_char,
+    flags: c_int,
+    mode: c_uint,
+) -> c_int {
+    unsafe { openat_impl(&ORIG_OPENAT64, dirfd, pathname, flags, mode) }
+}
+
+unsafe extern "C" fn hooked_openat_2(dirfd: c_int, pathname: *const c_char, flags: c_int) -> c_int {
+    let orig_ptr = ORIG_OPENAT_2.load(Ordering::Acquire);
+    let call_orig = |d: c_int, p: *const c_char, f: c_int| -> c_int {
+        if !orig_ptr.is_null() {
+            let orig: unsafe extern "C" fn(c_int, *const c_char, c_int) -> c_int =
+                unsafe { core::mem::transmute(orig_ptr) };
+            unsafe { orig(d, p, f) }
+        } else {
+            unsafe { libc::openat(d, p, f, 0 as c_uint) }
+        }
+    };
+    if pathname.is_null() {
+        return call_orig(dirfd, pathname, flags);
+    }
+    let Some(_guard) = FsGuard::enter() else {
+        return call_orig(dirfd, pathname, flags);
+    };
+    let bytes = unsafe { CStr::from_ptr(pathname) }.to_bytes();
+    if let Some(vfd) = maybe_virtual_fs_fd(dirfd, bytes, flags) {
+        return vfd;
+    }
+    call_orig(dirfd, pathname, flags)
+}
+
+unsafe fn open_impl(
+    orig_atomic: &AtomicPtr<c_void>,
+    pathname: *const c_char,
+    flags: c_int,
+    mode: c_uint,
+) -> c_int {
+    let orig_ptr = orig_atomic.load(Ordering::Acquire);
+    let call_orig = |p: *const c_char, f: c_int, m: c_uint| -> c_int {
+        if !orig_ptr.is_null() {
+            let orig: unsafe extern "C" fn(*const c_char, c_int, c_uint) -> c_int =
+                unsafe { core::mem::transmute(orig_ptr) };
+            unsafe { orig(p, f, m) }
+        } else {
+            unsafe { libc::open(p, f, m) }
+        }
+    };
+    if pathname.is_null() {
+        return call_orig(pathname, flags, mode);
+    }
+    let Some(_guard) = FsGuard::enter() else {
+        return call_orig(pathname, flags, mode);
+    };
+    let bytes = unsafe { CStr::from_ptr(pathname) }.to_bytes();
+    if let Some(vfd) = maybe_virtual_fs_fd(libc::AT_FDCWD, bytes, flags) {
+        return vfd;
+    }
+    call_orig(pathname, flags, mode)
+}
+
+unsafe extern "C" fn hooked_open(pathname: *const c_char, flags: c_int, mode: c_uint) -> c_int {
+    unsafe { open_impl(&ORIG_OPEN, pathname, flags, mode) }
+}
+
+unsafe extern "C" fn hooked_open64(pathname: *const c_char, flags: c_int, mode: c_uint) -> c_int {
+    unsafe { open_impl(&ORIG_OPEN64, pathname, flags, mode) }
+}
+
+unsafe extern "C" fn hooked_open_2(pathname: *const c_char, flags: c_int) -> c_int {
+    let orig_ptr = ORIG_OPEN_2.load(Ordering::Acquire);
+    let call_orig = |p: *const c_char, f: c_int| -> c_int {
+        if !orig_ptr.is_null() {
+            let orig: unsafe extern "C" fn(*const c_char, c_int) -> c_int =
+                unsafe { core::mem::transmute(orig_ptr) };
+            unsafe { orig(p, f) }
+        } else {
+            unsafe { libc::open(p, f, 0 as c_uint) }
+        }
+    };
+    if pathname.is_null() {
+        return call_orig(pathname, flags);
+    }
+    let Some(_guard) = FsGuard::enter() else {
+        return call_orig(pathname, flags);
+    };
+    let bytes = unsafe { CStr::from_ptr(pathname) }.to_bytes();
+    if let Some(vfd) = maybe_virtual_fs_fd(libc::AT_FDCWD, bytes, flags) {
+        return vfd;
+    }
+    call_orig(pathname, flags)
+}
+
+unsafe fn fopen_impl(
+    orig_atomic: &AtomicPtr<c_void>,
+    pathname: *const c_char,
+    mode: *const c_char,
+) -> *mut libc::FILE {
+    let orig_ptr = orig_atomic.load(Ordering::Acquire);
+    let call_orig = |p: *const c_char, m: *const c_char| -> *mut libc::FILE {
+        if !orig_ptr.is_null() {
+            let orig: unsafe extern "C" fn(*const c_char, *const c_char) -> *mut libc::FILE =
+                unsafe { core::mem::transmute(orig_ptr) };
+            unsafe { orig(p, m) }
+        } else {
+            unsafe { libc::fopen(p, m) }
+        }
+    };
+    if pathname.is_null() || mode.is_null() {
+        return call_orig(pathname, mode);
+    }
+    let mode_bytes = unsafe { CStr::from_ptr(mode) }.to_bytes();
+    if !mode_bytes.starts_with(b"r") || mode_bytes.contains(&b'+') {
+        return call_orig(pathname, mode);
+    }
+    let Some(_guard) = FsGuard::enter() else {
+        return call_orig(pathname, mode);
+    };
+    let bytes = unsafe { CStr::from_ptr(pathname) }.to_bytes();
+    if let Some(vfd) = maybe_virtual_fs_fd(libc::AT_FDCWD, bytes, libc::O_RDONLY) {
+        let file = unsafe { libc::fdopen(vfd, mode) };
+        if !file.is_null() {
+            return file;
+        }
+        unsafe { libc::close(vfd) };
+    }
+    call_orig(pathname, mode)
+}
+
+unsafe extern "C" fn hooked_fopen(
+    pathname: *const c_char,
+    mode: *const c_char,
+) -> *mut libc::FILE {
+    unsafe { fopen_impl(&ORIG_FOPEN, pathname, mode) }
+}
+
+unsafe extern "C" fn hooked_fopen64(
+    pathname: *const c_char,
+    mode: *const c_char,
+) -> *mut libc::FILE {
+    unsafe { fopen_impl(&ORIG_FOPEN64, pathname, mode) }
+}
+
+fn mac_bytes_from_str(mac: &str) -> Option<[u8; 6]> {
+    let parts: Vec<&str> = mac.split(':').collect();
+    if parts.len() != 6 {
+        return None;
+    }
+    let mut out = [0u8; 6];
+    for (i, part) in parts.iter().enumerate() {
+        out[i] = u8::from_str_radix(part, 16).ok()?;
+    }
+    Some(out)
+}
+
+unsafe extern "C" fn hooked_getifaddrs(ifap: *mut *mut libc::ifaddrs) -> c_int {
+    let orig_ptr = ORIG_GETIFADDRS.load(Ordering::Acquire);
+    if orig_ptr.is_null() {
+        return -1;
+    }
+    let orig: unsafe extern "C" fn(*mut *mut libc::ifaddrs) -> c_int =
+        unsafe { core::mem::transmute(orig_ptr) };
+    let ret = unsafe { orig(ifap) };
+    if ret != 0 || ifap.is_null() {
+        return ret;
+    }
+    let Some(cfg) = NATIVE_CFG.get() else {
+        return ret;
+    };
+    let Some(mac) = cfg
+        .wifi_mac_bytes
+        .as_deref()
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .map(str::trim)
+        .and_then(mac_bytes_from_str)
+    else {
+        return ret;
+    };
+
+    let mut cur = unsafe { *ifap };
+    while !cur.is_null() {
+        let node = unsafe { &*cur };
+        if !node.ifa_addr.is_null() {
+            let family = unsafe { i32::from((*node.ifa_addr).sa_family) };
+            if family == libc::AF_PACKET && !node.ifa_name.is_null() {
+                let name = unsafe { CStr::from_ptr(node.ifa_name) }.to_string_lossy();
+                if matches!(name.as_ref(), "wlan0" | "wlan1" | "eth0" | "p2p0") {
+                    let sll = node.ifa_addr.cast::<libc::sockaddr_ll>();
+                    unsafe {
+                        (*sll).sll_halen = 6;
+                        (*sll).sll_addr[..6].copy_from_slice(&mac);
+                    }
+                }
+            }
+        }
+        cur = node.ifa_next;
+    }
+    ret
+}
+
+unsafe extern "C" fn hooked_sysinfo(info: *mut libc::sysinfo) -> c_int {
+    let orig_ptr = ORIG_SYSINFO.load(Ordering::Acquire);
+    let ret = if !orig_ptr.is_null() {
+        let orig: unsafe extern "C" fn(*mut libc::sysinfo) -> c_int =
+            unsafe { core::mem::transmute(orig_ptr) };
+        unsafe { orig(info) }
+    } else {
+        unsafe { libc::sysinfo(info) }
+    };
+    if ret == 0
+        && !info.is_null()
+        && let Some(ram_gb) = NATIVE_CFG.get().and_then(|cfg| cfg.ram_gb)
+    {
+        let total = u64::from(ram_gb) * 1024 * 1024 * 1024;
+        unsafe {
+            let unit = (*info).mem_unit.max(1) as u64;
+            (*info).totalram = ((total / unit) as libc::c_ulong).max(1);
+            (*info).freeram = ((total * 42 / 100 / unit) as libc::c_ulong).max(1);
+        }
+    }
+    ret
+}
+
+unsafe extern "C" fn hooked_gl_get_string(name: u32) -> *const u8 {
+    if let Some(cfg) = NATIVE_CFG.get()
+        && let Some(ref gpu) = cfg.gpu
+    {
+        let ptr = match name {
+            GL_VENDOR => gpu.vendor.as_ptr(),
+            GL_RENDERER => gpu.renderer.as_ptr(),
+            GL_VERSION => gpu.gl_version.as_ptr(),
+            _ => core::ptr::null(),
+        };
+        if !ptr.is_null() {
+            return ptr.cast::<u8>();
+        }
+    }
+    let orig_ptr = ORIG_GL_GET_STRING.load(Ordering::Acquire);
+    if !orig_ptr.is_null() {
+        let orig: unsafe extern "C" fn(u32) -> *const u8 =
+            unsafe { core::mem::transmute(orig_ptr) };
+        return unsafe { orig(name) };
+    }
+    core::ptr::null()
+}
+
+unsafe extern "C" fn hooked_jni_gl_get_string(
+    raw_env: *mut JNIEnv,
+    _clazz: jobject,
+    name: jint,
+) -> jstring {
+    if !raw_env.is_null()
+        && let Some(cfg) = NATIVE_CFG.get()
+        && let Some(ref gpu) = cfg.gpu
+        && matches!(name as u32, GL_VENDOR | GL_RENDERER | GL_VERSION)
+    {
+        let text = match name as u32 {
+            GL_VENDOR => gpu.vendor.to_str().ok(),
+            GL_RENDERER => gpu.renderer.to_str().ok(),
+            _ => gpu.gl_version.to_str().ok(),
+        };
+        if let Some(text) = text {
+            let mut out: Option<jstring> = None;
+            let mut unowned = unsafe { EnvUnowned::from_raw(raw_env) };
+            unowned
+                .with_env(|jenv| -> Result<(), jni::errors::Error> {
+                    if let Ok(js) = jenv.new_string(text) {
+                        out = Some(js.into_raw());
+                    }
+                    Ok(())
+                })
+                .resolve::<ThrowRuntimeExAndDefault>();
+            if let Some(js) = out {
+                return js;
+            }
+        }
+    }
+    let orig_ptr = ORIG_GLES20_GLGETSTRING.load(Ordering::Acquire);
+    if !orig_ptr.is_null() {
+        let orig: unsafe extern "C" fn(*mut JNIEnv, jobject, jint) -> jstring =
+            unsafe { core::mem::transmute(orig_ptr) };
+        return unsafe { orig(raw_env, _clazz, name) };
+    }
+    core::ptr::null_mut()
+}
+
+fn encode_dev(dev_str: &str) -> Option<u64> {
+    let (maj_s, min_s) = dev_str.split_once(':')?;
+    let maj = u64::from_str_radix(maj_s, 16).ok()?;
+    let min = u64::from_str_radix(min_s, 16).ok()?;
+    Some(((maj & 0xfff) << 8) | (min & 0xff) | ((maj & !0xfff) << 32) | ((min & !0xff) << 12))
+}
+
+fn register_plt_hooks_for_unseen(api: &mut ZygiskApi<V4>) -> usize {
+    let Some(cfg) = NATIVE_CFG.get() else {
+        return 0;
+    };
+    let Ok(maps_text) = std::fs::read_to_string(procmaps::SELF_MAPS) else {
+        warn!("native hook: unable to read /proc/self/maps for PLT registration");
+        return 0;
+    };
+    let self_addr = register_plt_hooks_for_unseen as *const () as usize;
+    let parsed: Vec<procmaps::Region<'_>> = procmaps::regions(&maps_text).collect();
+    let self_file = parsed.iter().copied().find(|r| r.contains(self_addr));
+
+    let seen_lock = SEEN_PLT_FILES.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut seen_guard = seen_lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut slots: Vec<(&'static AtomicPtr<c_void>, *const (), Box<*const ()>)> = Vec::new();
+
+    for region in &parsed {
+        if region.inode == 0 || !region.exec() {
+            continue;
+        }
+        if let Some(sf) = self_file
+            && region.same_file(&sf)
+        {
+            continue;
+        }
+        let path = region.path;
+        if path.is_empty()
+            || path.starts_with('[')
+            || (!path.ends_with(".so") && !path.contains(".so "))
+        {
+            continue;
+        }
+        let file_name = path.rsplit('/').next().unwrap_or(path);
+        if file_name.starts_with("linker")
+            || file_name.starts_with("libc.so")
+            || file_name.starts_with("libdl.so")
+            || file_name.starts_with("libm.so")
+        {
+            continue;
+        }
+        let Some(dev) = encode_dev(region.dev) else {
+            continue;
+        };
+        if !seen_guard.insert((dev, region.inode)) {
+            continue;
+        }
+        let dev_t_val = dev as _;
+        let ino_t_val = region.inode as _;
+
+        if cfg.need_vfs {
+            for (sym, atomic, hook_fn) in [
+                (c"openat", &ORIG_OPENAT, hooked_openat as *const ()),
+                (c"openat64", &ORIG_OPENAT64, hooked_openat64 as *const ()),
+                (c"__openat_2", &ORIG_OPENAT_2, hooked_openat_2 as *const ()),
+                (c"open", &ORIG_OPEN, hooked_open as *const ()),
+                (c"open64", &ORIG_OPEN64, hooked_open64 as *const ()),
+                (c"__open_2", &ORIG_OPEN_2, hooked_open_2 as *const ()),
+                (c"fopen", &ORIG_FOPEN, hooked_fopen as *const ()),
+                (c"fopen64", &ORIG_FOPEN64, hooked_fopen64 as *const ()),
+            ] {
+                let mut slot = Box::new(core::ptr::null::<()>());
+                unsafe {
+                    api.plt_hook_register(dev_t_val, ino_t_val, sym, hook_fn, slot.as_mut());
+                }
+                slots.push((atomic, hook_fn, slot));
+            }
+        }
+        if cfg.need_getifaddrs {
+            let mut slot = Box::new(core::ptr::null::<()>());
+            unsafe {
+                api.plt_hook_register(
+                    dev_t_val,
+                    ino_t_val,
+                    c"getifaddrs",
+                    hooked_getifaddrs as *const (),
+                    slot.as_mut(),
+                );
+            }
+            slots.push((&ORIG_GETIFADDRS, hooked_getifaddrs as *const (), slot));
+        }
+        if cfg.need_sysinfo {
+            let mut slot = Box::new(core::ptr::null::<()>());
+            unsafe {
+                api.plt_hook_register(
+                    dev_t_val,
+                    ino_t_val,
+                    c"sysinfo",
+                    hooked_sysinfo as *const (),
+                    slot.as_mut(),
+                );
+            }
+            slots.push((&ORIG_SYSINFO, hooked_sysinfo as *const (), slot));
+        }
+        if cfg.need_platform_gl {
+            let mut slot = Box::new(core::ptr::null::<()>());
+            unsafe {
+                api.plt_hook_register(
+                    dev_t_val,
+                    ino_t_val,
+                    c"glGetString",
+                    hooked_gl_get_string as *const (),
+                    slot.as_mut(),
+                );
+            }
+            slots.push((&ORIG_GL_GET_STRING, hooked_gl_get_string as *const (), slot));
+        }
+    }
+
+    drop(seen_guard);
+    if slots.is_empty() {
+        return 0;
+    }
+
+    let mut plt_hooked = 0usize;
+    if let Err(err) = api.plt_hook_commit() {
+        warn!("native hook plt_hook_commit failed: {err:?}");
+    } else {
+        for (atomic, hook_fn, slot) in slots {
+            let orig = *slot;
+            if !orig.is_null() && orig != hook_fn {
+                plt_hooked += 1;
+                let _ = atomic.compare_exchange(
+                    core::ptr::null_mut(),
+                    orig as *mut c_void,
+                    Ordering::Release,
+                    Ordering::Acquire,
+                );
+            }
+        }
+        debug!("native hook PLT committed ({plt_hooked} symbols)");
+    }
+    plt_hooked
+}
+
+/// 进程启动阶段安装原生 hook；返回是否至少安装了一项。
+pub(super) fn install(
+    api: &mut ZygiskApi<V4>,
+    env: &mut EnvUnowned,
+    hook_cfg: &HookConfig,
+) -> bool {
+    let wifi_mac_bytes = hook_cfg
+        .wifi_mac
+        .as_deref()
+        .map(|m| format!("{m}\n").into_bytes());
+    let meminfo_bytes = hook_cfg.ram_gb.map(build_meminfo);
+
+    let gpu = if hook_cfg.gpu_renderer.is_some()
+        || hook_cfg.gpu_vendor.is_some()
+        || hook_cfg.gpu_gl_version.is_some()
+    {
+        let vendor = hook_cfg
+            .gpu_vendor
+            .as_deref()
+            .unwrap_or("Qualcomm")
+            .to_string();
+        let renderer = hook_cfg
+            .gpu_renderer
+            .as_deref()
+            .unwrap_or("Adreno (TM) 750")
+            .to_string();
+        let gl_version = hook_cfg
+            .gpu_gl_version
+            .as_deref()
+            .unwrap_or("OpenGL ES 3.2 V@0615.0")
+            .to_string();
+        Some(GpuConfig {
+            vendor: CString::new(vendor).unwrap_or_else(|_| c"Qualcomm".into()),
+            renderer: CString::new(renderer).unwrap_or_else(|_| c"Adreno (TM) 750".into()),
+            gl_version: CString::new(gl_version)
+                .unwrap_or_else(|_| c"OpenGL ES 3.2 V@0615.0".into()),
+        })
+    } else {
+        None
+    };
+
+    let need_vfs = wifi_mac_bytes.is_some() || meminfo_bytes.is_some();
+    let need_getifaddrs = wifi_mac_bytes.is_some();
+    let need_sysinfo = hook_cfg.ram_gb.is_some();
+    let need_platform_gl = gpu.is_some();
+    if !need_vfs && !need_sysinfo && gpu.is_none() {
+        return false;
+    }
+
+    let _ = NATIVE_CFG.set(NativeConfig {
+        wifi_mac_bytes,
+        meminfo_bytes,
+        ram_gb: hook_cfg.ram_gb,
+        gpu,
+        need_vfs,
+        need_sysinfo,
+        need_getifaddrs,
+        need_platform_gl,
+    });
+
+    let mut gles_hooked = false;
+    if need_platform_gl {
+        let mut methods = [JNINativeMethod {
+            name: c"glGetString".as_ptr() as *mut c_char,
+            signature: c"(I)Ljava/lang/String;".as_ptr() as *mut c_char,
+            fnPtr: hooked_jni_gl_get_string as *mut c_void,
+        }];
+        let env_copy = unsafe { EnvUnowned::from_raw(env.as_raw()) };
+        unsafe {
+            api.hook_jni_native_methods(env_copy, jni_str!("android/opengl/GLES20"), &mut methods);
+        }
+        if !methods[0].fnPtr.is_null()
+            && methods[0].fnPtr != (hooked_jni_gl_get_string as *mut c_void)
+        {
+            ORIG_GLES20_GLGETSTRING.store(methods[0].fnPtr, Ordering::Release);
+            gles_hooked = true;
+        }
+    }
+
+    let plt_hooked = register_plt_hooks_for_unseen(api);
+    let any = gles_hooked || plt_hooked > 0;
+    if any {
+        info!(
+            "Installed Zygisk native hooks: vfs={} getifaddrs={} sysinfo={} gles={} gpu={} plt={}",
+            need_vfs,
+            need_getifaddrs,
+            need_sysinfo,
+            gles_hooked,
+            need_platform_gl,
+            plt_hooked
+        );
+    }
+    any
+}
+
+/// Android 进程在 specialize 之后还会加载新的 .so；post 阶段补扫一次。
+pub(super) fn refresh_late_plt_hooks(api: &mut ZygiskApi<V4>) {
+    if NATIVE_CFG.get().is_some() {
+        let extra = register_plt_hooks_for_unseen(api);
+        if extra > 0 {
+            debug!("native hook late PLT pass hooked {extra} additional symbols");
+        }
+    }
+}

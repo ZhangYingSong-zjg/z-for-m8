@@ -28,6 +28,7 @@ pub fn fake_build_fields(
         // 字段取值走 `config::field_str`：与属性表生成同一份归一化
         // （未设置 / 空串 / `__DELETE__` 跳过，`__EMPTY__` 归一化为空串），
         // 保证 `Build.*` 与对应系统属性看到同一个值。
+        let serial = merged_config.effective_serial();
         set_string_fields(
             &jenv,
             build_class,
@@ -45,6 +46,8 @@ pub fn fake_build_fields(
                 (c"ID", field_str(&merged_config.build_id)),
                 // Build.DISPLAY 的属性来源是 ro.build.display.id（单一属性，无分区副本）
                 (c"DISPLAY", field_str(&merged_config.display_id)),
+                // 兼容旧版字段读取（Android 8+ getSerial() 走 binder 服务，见 hooks/binder.rs）
+                (c"SERIAL", serial.as_deref()),
             ],
         )?;
 

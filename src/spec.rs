@@ -131,6 +131,27 @@ fn app_table(merged: &MergedAppConfig, package: &str) -> toml::Value {
     if let Some(dpi) = merged.dpi {
         app.insert("dpi".to_string(), toml::Value::Integer(i64::from(dpi)));
     }
+    if let Some(ram_gb) = merged.ram_gb {
+        app.insert("ram_gb".to_string(), toml::Value::Integer(i64::from(ram_gb)));
+    }
+    push_opt(&mut app, "gpu_vendor", &merged.gpu_vendor);
+    push_opt(&mut app, "gpu_renderer", &merged.gpu_renderer);
+    push_opt(&mut app, "gpu_gl_version", &merged.gpu_gl_version);
+    push_opt(&mut app, "serial", &merged.serial);
+    push_opt(&mut app, "android_id", &merged.android_id);
+    push_opt(&mut app, "wifi_mac", &merged.wifi_mac);
+    push_opt(&mut app, "bluetooth_mac", &merged.bluetooth_mac);
+    push_opt(&mut app, "oaid", &merged.oaid);
+    push_opt(&mut app, "wifi_ssid", &merged.wifi_ssid);
+    push_opt(&mut app, "wifi_bssid", &merged.wifi_bssid);
+    push_opt(&mut app, "ip_address", &merged.ip_address);
+    push_opt(&mut app, "timezone", &merged.timezone);
+    if let Some(latitude) = merged.latitude {
+        app.insert("latitude".to_string(), toml::Value::Float(latitude));
+    }
+    if let Some(longitude) = merged.longitude {
+        app.insert("longitude".to_string(), toml::Value::Float(longitude));
+    }
 
     if let Some(props) = &merged.custom_props {
         let mut table = toml::map::Map::new();

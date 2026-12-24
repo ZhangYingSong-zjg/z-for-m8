@@ -46,9 +46,56 @@ unsafe extern "C" {
 /// # Safety
 ///
 /// 调用方要保证返回的指针只按符号真实的签名使用。
-unsafe fn dlsym_default(name: &std::ffi::CStr) -> Option<*mut c_void> {
+pub(crate) unsafe fn dlsym_default(name: &std::ffi::CStr) -> Option<*mut c_void> {
     let sym = unsafe { dlsym(RTLD_DEFAULT, name.as_ptr()) };
     if sym.is_null() { None } else { Some(sym) }
+}
+
+#[cfg(target_arch = "aarch64")]
+const SYS_MEMFD_CREATE: c_long = 279;
+#[cfg(target_arch = "arm")]
+const SYS_MEMFD_CREATE: c_long = 385;
+#[cfg(target_arch = "x86_64")]
+const SYS_MEMFD_CREATE: c_long = 319;
+#[cfg(target_arch = "x86")]
+const SYS_MEMFD_CREATE: c_long = 356;
+
+const MFD_CLOEXEC: c_uint = 0x0001;
+
+/// 用匿名内存文件承载伪造的 `/proc/*`、`/sys/*` 内容；调用方负责关闭返回的 fd。
+pub(crate) fn memfd_create_bytes(name: &std::ffi::CStr, data: &[u8]) -> Option<c_int> {
+    let fd = unsafe { syscall(SYS_MEMFD_CREATE, name.as_ptr(), MFD_CLOEXEC) } as c_int;
+    if fd < 0 {
+        return None;
+    }
+    let mut written = 0usize;
+    while written < data.len() {
+        let ptr = data[written..].as_ptr().cast::<c_void>();
+        let rem = data.len() - written;
+        let n = unsafe { libc::write(fd, ptr, rem) };
+        if n <= 0 {
+            unsafe { libc::close(fd) };
+            return None;
+        }
+        written += n as usize;
+    }
+    unsafe { libc::lseek(fd, 0, libc::SEEK_SET) };
+    Some(fd)
+}
+
+unsafe extern "C" {
+    fn setenv(name: *const c_char, value: *const c_char, overwrite: c_int) -> c_int;
+    fn tzset();
+}
+
+/// 设置进程本地时区（供 C 库 localtime / 日志时间戳使用）。
+pub(crate) fn setenv_tz(tz: &str) {
+    if let Ok(c_tz) = std::ffi::CString::new(tz) {
+        unsafe {
+            setenv(c"TZ".as_ptr(), c_tz.as_ptr(), 1);
+            tzset();
+        }
+    }
 }
 
 /// bionic `__system_property_find` 的函数指针；符号不存在时为 `None`。

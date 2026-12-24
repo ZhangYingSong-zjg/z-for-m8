@@ -11,6 +11,9 @@ authors = ["ZhangYingSong-zjg", "Seyud"]
 [dependencies]
 anyhow = { version = "1.0.102", default-features = false }
 jni = { version = "0.22", default-features = false }
+# 自研 Zygisk hook（VFS/PLT/getifaddrs）需要直接调用 bionic 接口；仅在启用 hook
+# 的 App 进程里保持模块常驻，不设置 DlCloseModuleLibrary。
+libc = "0.2"
 log = { version = "^0.4", default-features = false }
 serde = { version = "1.0.228", features = ["derive", "std"] }
 # preserve_order：templates 表按 config.toml 的书写顺序解析（底层 IndexMap），

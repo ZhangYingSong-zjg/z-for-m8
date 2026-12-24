@@ -63,6 +63,42 @@ pub struct DeviceTemplate {
     /// 临时覆盖系统显示密度（120–640），由 companion 使用 `wm density` 应用
     #[serde(default)]
     pub dpi: Option<u32>,
+    /// 模板硬件配置：物理内存（GB），用于 ActivityManager / /proc/meminfo / sysinfo 对齐
+    #[serde(default)]
+    pub ram_gb: Option<u32>,
+    /// 模板 GPU 厂商（如 Qualcomm）
+    #[serde(default)]
+    pub gpu_vendor: Option<String>,
+    /// 模板 GPU 渲染器（如 Adreno (TM) 750）
+    #[serde(default)]
+    pub gpu_renderer: Option<String>,
+    /// 模板 OpenGL ES 版本串
+    #[serde(default)]
+    pub gpu_gl_version: Option<String>,
+    /// 按 App 独立的身份标识（由 spoofctl 从 profile 写入）
+    #[serde(default)]
+    pub serial: Option<String>,
+    #[serde(default)]
+    pub android_id: Option<String>,
+    #[serde(default)]
+    pub wifi_mac: Option<String>,
+    #[serde(default)]
+    pub bluetooth_mac: Option<String>,
+    #[serde(default)]
+    pub oaid: Option<String>,
+    /// 按 App 独立的网络与地理位置配置（与身份参数配套）
+    #[serde(default)]
+    pub wifi_ssid: Option<String>,
+    #[serde(default)]
+    pub wifi_bssid: Option<String>,
+    #[serde(default)]
+    pub ip_address: Option<String>,
+    #[serde(default)]
+    pub timezone: Option<String>,
+    #[serde(default)]
+    pub latitude: Option<f64>,
+    #[serde(default)]
+    pub longitude: Option<f64>,
     /// 自定义属性映射表
     #[serde(default)]
     pub custom_props: Option<HashMap<String, String>>,
@@ -127,6 +163,42 @@ pub struct AppConfig {
     /// 临时覆盖系统显示密度（120–640），由 companion 使用 `wm density` 应用
     #[serde(default)]
     pub dpi: Option<u32>,
+    /// 模板硬件配置：物理内存（GB），用于 ActivityManager / /proc/meminfo / sysinfo 对齐
+    #[serde(default)]
+    pub ram_gb: Option<u32>,
+    /// 模板 GPU 厂商（如 Qualcomm）
+    #[serde(default)]
+    pub gpu_vendor: Option<String>,
+    /// 模板 GPU 渲染器（如 Adreno (TM) 750）
+    #[serde(default)]
+    pub gpu_renderer: Option<String>,
+    /// 模板 OpenGL ES 版本串
+    #[serde(default)]
+    pub gpu_gl_version: Option<String>,
+    /// 按 App 独立的身份标识（由 spoofctl 从 profile 写入）
+    #[serde(default)]
+    pub serial: Option<String>,
+    #[serde(default)]
+    pub android_id: Option<String>,
+    #[serde(default)]
+    pub wifi_mac: Option<String>,
+    #[serde(default)]
+    pub bluetooth_mac: Option<String>,
+    #[serde(default)]
+    pub oaid: Option<String>,
+    /// 按 App 独立的网络与地理位置配置（与身份参数配套）
+    #[serde(default)]
+    pub wifi_ssid: Option<String>,
+    #[serde(default)]
+    pub wifi_bssid: Option<String>,
+    #[serde(default)]
+    pub ip_address: Option<String>,
+    #[serde(default)]
+    pub timezone: Option<String>,
+    #[serde(default)]
+    pub latitude: Option<f64>,
+    #[serde(default)]
+    pub longitude: Option<f64>,
     /// 自定义属性映射表
     #[serde(default)]
     pub custom_props: Option<HashMap<String, String>>,

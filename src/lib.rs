@@ -13,6 +13,7 @@ mod fake;
 mod fg_observer;
 #[cfg(target_os = "android")]
 mod file_logger;
+mod hooks;
 mod jni_raw;
 mod procmaps;
 mod prop_backend;
@@ -20,6 +21,7 @@ mod spec;
 mod sys;
 
 use crate::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use companion::{handle_companion_request, spoof_system_props_via_companion};
 use config::Config;
@@ -71,6 +73,10 @@ fn format_epoch_local(_epoch: &str) -> Option<String> {
 #[derive(Default)]
 struct MyModule;
 
+/// 当前 App 进程是否安装了需要常驻的 hook（Binder/PLT/JNI/时区）。
+/// Zygisk Next 的 pre_app_specialize 在独立 app 子进程里执行，静态量不会污染其他 App。
+static KEEP_RESIDENT: AtomicBool = AtomicBool::new(false);
+
 impl ZygiskModule for MyModule {
     type Api = V4;
 
@@ -96,10 +102,15 @@ impl ZygiskModule for MyModule {
     fn post_app_specialize(
         &self,
         mut api: ZygiskApi<V4>,
-        _env: EnvUnowned,
+        mut env: EnvUnowned,
         _args: &<V4 as ZygiskRaw>::AppSpecializeArgs,
     ) {
-        api.set_option(ZygiskOption::DlCloseModuleLibrary);
+        if KEEP_RESIDENT.load(Ordering::Acquire) {
+            hooks::post_specialize(&mut api, &mut env);
+            // 安装了 Binder / PLT / JNI hook 的进程必须保留模块 .so，否则 hook 回调会跳空。
+        } else {
+            api.set_option(ZygiskOption::DlCloseModuleLibrary);
+        }
     }
 
     fn pre_server_specialize(
@@ -329,8 +340,13 @@ impl MyModule {
             warn!("Unreadable-context property synth failed: {e:#}");
         }
 
-        // ③ DlClose（始终执行）
-        api.set_option(ZygiskOption::DlCloseModuleLibrary);
+        // ③ 自研 Zygisk 原生 hook：身份/网络/位置/内存/GPU/时区
+        //    有 hook 的 App 必须保留模块 .so；没有 hook 才按原逻辑 DlClose。
+        if hooks::install(api, env, &merged) {
+            KEEP_RESIDENT.store(true, Ordering::Release);
+        } else {
+            api.set_option(ZygiskOption::DlCloseModuleLibrary);
+        }
         Ok(())
     }
 

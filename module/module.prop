@@ -1,6 +1,6 @@
 id=z-for-m8
 name=z-for-m8
-version=v0.1.0
+version=v0.4.0
 versionCode=20261224
 author=ZhangYingSong-zjg
-description=小米8深度定制：按设备、按App改参模块（基于device_faker）
+description=小米8深度定制：按设备、按App改参模块（纯Zygisk原生hook，无WebUI）

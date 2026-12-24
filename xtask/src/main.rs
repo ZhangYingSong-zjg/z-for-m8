@@ -141,8 +141,7 @@ fn build(release: bool, verbose: bool) -> Result<()> {
     // 开发/排障用的命令行工具（`cargo run -p device_faker_cli -- ...`）。若确认无人再用，
     // 可整 crate 删除并一并清掉本文件的 cli_bin_path()、AGENTS.md 的 CLI 说明。
 
-    // Build WebUI first so that module/webroot/ exists before copying
-    build_webui()?;
+    // 交付版不打包模块 WebUI：所有改参统一走群控总控端，模块只保留 Zygisk hook 与配置。
 
     let module_dir = module_dir();
     check_module_scripts_lf(&module_dir)?;
@@ -336,6 +335,7 @@ fn cargo_ndk() -> Command {
     command
 }
 
+#[allow(dead_code)]
 fn build_webui() -> Result<()> {
     let npm_cmd = if cfg!(windows) { "npm.cmd" } else { "npm" };
     let npm = || {

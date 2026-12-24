@@ -173,6 +173,8 @@ manufacturer = "Custom"
 "ro.empty.value" = "__EMPTY__"    # 设为空字符串
 ```
 
+> ⚠️ 不要用 `custom_props` 覆盖 `ro.board.platform`（例如改成 `pineapple`、`kalama`）：它是 EGL/GPU 驱动按底层平台选择实现时读取的属性，按模板改掉后目标 App 的 RenderThread 会在初始化 EGL 时崩溃（`EGL_NOT_INITIALIZED`）。`Build.BOARD` 对应的是 `board` 字段（`ro.product.board`），可以正常伪装；SoC 型号用 `soc_model` 字段。
+
 ### 特殊标记值
 
 | 标记值 | 含义 |

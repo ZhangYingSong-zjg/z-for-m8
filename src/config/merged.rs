@@ -48,6 +48,21 @@ struct Profile<'a> {
     android_version: &'a Option<String>,
     sdk_int: Option<NumberSetting>,
     dpi: Option<u32>,
+    ram_gb: Option<u32>,
+    gpu_vendor: &'a Option<String>,
+    gpu_renderer: &'a Option<String>,
+    gpu_gl_version: &'a Option<String>,
+    serial: &'a Option<String>,
+    android_id: &'a Option<String>,
+    wifi_mac: &'a Option<String>,
+    bluetooth_mac: &'a Option<String>,
+    oaid: &'a Option<String>,
+    wifi_ssid: &'a Option<String>,
+    wifi_bssid: &'a Option<String>,
+    ip_address: &'a Option<String>,
+    timezone: &'a Option<String>,
+    latitude: Option<f64>,
+    longitude: Option<f64>,
     custom_props: &'a Option<HashMap<String, String>>,
     force_denylist_unmount: Option<bool>,
     hide_maps: Option<&'a Vec<String>>,
@@ -82,6 +97,21 @@ macro_rules! impl_profile_source {
                     android_version,
                     sdk_int,
                     dpi,
+                    ram_gb,
+                    gpu_vendor,
+                    gpu_renderer,
+                    gpu_gl_version,
+                    serial,
+                    android_id,
+                    wifi_mac,
+                    bluetooth_mac,
+                    oaid,
+                    wifi_ssid,
+                    wifi_bssid,
+                    ip_address,
+                    timezone,
+                    latitude,
+                    longitude,
                     custom_props,
                     force_denylist_unmount,
                     hide_maps,
@@ -107,6 +137,21 @@ macro_rules! impl_profile_source {
                     android_version,
                     sdk_int: *sdk_int,
                     dpi: *dpi,
+                    ram_gb: *ram_gb,
+                    gpu_vendor,
+                    gpu_renderer,
+                    gpu_gl_version,
+                    serial,
+                    android_id,
+                    wifi_mac,
+                    bluetooth_mac,
+                    oaid,
+                    wifi_ssid,
+                    wifi_bssid,
+                    ip_address,
+                    timezone,
+                    latitude: *latitude,
+                    longitude: *longitude,
                     custom_props,
                     force_denylist_unmount: *force_denylist_unmount,
                     hide_maps: hide_maps.as_ref(),
@@ -154,6 +199,21 @@ impl Config {
             android_version: p.android_version.clone(),
             sdk_int: p.sdk_int,
             dpi: valid_dpi(p.dpi),
+            ram_gb: p.ram_gb.filter(|v| *v > 0 && *v <= 64),
+            gpu_vendor: p.gpu_vendor.clone(),
+            gpu_renderer: p.gpu_renderer.clone(),
+            gpu_gl_version: p.gpu_gl_version.clone(),
+            serial: p.serial.clone(),
+            android_id: p.android_id.clone(),
+            wifi_mac: p.wifi_mac.clone(),
+            bluetooth_mac: p.bluetooth_mac.clone(),
+            oaid: p.oaid.clone(),
+            wifi_ssid: p.wifi_ssid.clone(),
+            wifi_bssid: p.wifi_bssid.clone(),
+            ip_address: p.ip_address.clone(),
+            timezone: p.timezone.clone(),
+            latitude: p.latitude,
+            longitude: p.longitude,
             custom_props: p.custom_props.clone(),
             force_denylist_unmount: p
                 .force_denylist_unmount
@@ -196,6 +256,24 @@ pub struct MergedAppConfig {
     pub sdk_int: Option<NumberSetting>,
     /// 最终显示密度覆盖值，超出 120–640 的配置会被忽略
     pub dpi: Option<u32>,
+    /// 模板硬件配置：物理内存（GB）
+    pub ram_gb: Option<u32>,
+    /// 模板 GPU 厂商 / 渲染器 / OpenGL 版本
+    pub gpu_vendor: Option<String>,
+    pub gpu_renderer: Option<String>,
+    pub gpu_gl_version: Option<String>,
+    /// 按 App 独立的身份、网络与地理位置配置
+    pub serial: Option<String>,
+    pub android_id: Option<String>,
+    pub wifi_mac: Option<String>,
+    pub bluetooth_mac: Option<String>,
+    pub oaid: Option<String>,
+    pub wifi_ssid: Option<String>,
+    pub wifi_bssid: Option<String>,
+    pub ip_address: Option<String>,
+    pub timezone: Option<String>,
+    pub latitude: Option<f64>,
+    pub longitude: Option<f64>,
     pub custom_props: Option<HashMap<String, String>>,
     pub force_denylist_unmount: bool,
     /// 要从 /proc/self/maps 中清除的属性映射模式列表
@@ -210,6 +288,19 @@ pub struct MergedAppConfig {
 }
 
 impl MergedAppConfig {
+    /// `Build.getSerial()` / `Build.SERIAL` 使用的最终序列号：优先显式 `serial`，
+    /// 其次回落到 custom_props 里的 `ro.serialno`（兼容旧配置）。
+    pub fn effective_serial(&self) -> Option<String> {
+        if has_profile_value(&self.serial) {
+            return self.serial.clone();
+        }
+        self.custom_props
+            .as_ref()
+            .and_then(|props| props.get("ro.serialno"))
+            .filter(|value| has_profile_value(value))
+            .cloned()
+    }
+
     /// 用构建指纹补齐未显式填写的标准字段，并同步指纹内携带的构建信息。
     ///
     /// 显式模板字段始终优先；指纹只负责补空，不会覆盖用户主动设置的

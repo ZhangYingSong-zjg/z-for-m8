@@ -11,7 +11,6 @@ on:
       - 'aidl/**'
       - 'device_faker_cli/**'
       - 'module/**'
-      - 'webui/**'
       - 'xtask/**'
       - 'pack_module.py'
       - '.github/workflows/build.yml'
@@ -23,7 +22,6 @@ on:
       - 'aidl/**'
       - 'device_faker_cli/**'
       - 'module/**'
-      - 'webui/**'
       - 'xtask/**'
       - 'pack_module.py'
       - '.github/workflows/build.yml'
@@ -49,7 +47,7 @@ jobs:
           SHORT_HASH=$(git rev-parse --short HEAD)
           TODAY=$(TZ='Asia/Shanghai' date +%Y%m%d)
           RUN_NUMBER=${{ github.run_number }}
-          sed -i "s/^version=.*/version=v0.1.0 (${RUN_NUMBER}-${SHORT_HASH}-build)/" module/module.prop
+          sed -i "s/^version=.*/version=v0.4.0 (${RUN_NUMBER}-${SHORT_HASH}-build)/" module/module.prop
           sed -i "s/^versionCode=.*/versionCode=${TODAY}/" module/module.prop
 
       - name: Setup Android NDK
@@ -66,24 +64,11 @@ jobs:
           toolchain: nightly
           targets: aarch64-linux-android
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: 'lts/*'
-          cache: 'npm'
-          cache-dependency-path: webui/package-lock.json
-
       - name: Install build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y gcc-multilib
           cargo install cargo-ndk --locked
-
-      - name: Type check webui
-        run: |
-          cd webui
-          npm ci
-          npm run type-check
 
       - name: Build z-for-m8
         run: |

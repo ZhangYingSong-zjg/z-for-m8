@@ -35,6 +35,10 @@ security_patch = "2025-08-01"
 android_version = "15"
 sdk_int = 35
 dpi = 440
+ram_gb = 12
+gpu_vendor = "Qualcomm"
+gpu_renderer = "Adreno (TM) 730"
+gpu_gl_version = "OpenGL ES 3.2 V@0615.0"
 
 [templates.xiaomi_12s_cn_android15.custom_props]
 "ro.build.type" = "user"
@@ -42,7 +46,6 @@ dpi = 440
 "ro.build.description" = "mayfly-user 15 AQ3A.241006.001 OS2.0.204.0.VLTCNXM release-keys"
 "ro.product.cpu.abilist" = "arm64-v8a,armeabi-v7a,armeabi"
 "ro.product.mod_device" = "mayfly"
-"ro.board.platform" = "taro"
 "ro.soc.manufacturer" = "QTI"
 "ro.sf.lcd_density" = "440"
 "ro.miui.ui.version.name" = "V816"
@@ -78,6 +81,10 @@ security_patch = "2025-09-01"
 android_version = "15"
 sdk_int = 35
 dpi = 420
+ram_gb = 12
+gpu_vendor = "Qualcomm"
+gpu_renderer = "Adreno (TM) 740"
+gpu_gl_version = "OpenGL ES 3.2 V@0672.0"
 
 [templates.xiaomi_13_cn_android15.custom_props]
 "ro.build.type" = "user"
@@ -85,7 +92,6 @@ dpi = 420
 "ro.build.description" = "fuxi-user 15 AQ3A.240912.001 OS2.0.213.0.VMCCNXM release-keys"
 "ro.product.cpu.abilist" = "arm64-v8a"
 "ro.product.mod_device" = "fuxi"
-"ro.board.platform" = "kalama"
 "ro.soc.manufacturer" = "QTI"
 "ro.sf.lcd_density" = "420"
 "ro.miui.ui.version.name" = "V816"
@@ -121,6 +127,10 @@ security_patch = "2025-08-01"
 android_version = "15"
 sdk_int = 35
 dpi = 560
+ram_gb = 12
+gpu_vendor = "Qualcomm"
+gpu_renderer = "Adreno (TM) 740"
+gpu_gl_version = "OpenGL ES 3.2 V@0672.0"
 
 [templates.xiaomi_13_pro_cn_android15.custom_props]
 "ro.build.type" = "user"
@@ -128,7 +138,6 @@ dpi = 560
 "ro.build.description" = "nuwa-user 15 AQ3A.240912.001 OS2.0.215.0.VMBCNXM release-keys"
 "ro.product.cpu.abilist" = "arm64-v8a"
 "ro.product.mod_device" = "nuwa"
-"ro.board.platform" = "kalama"
 "ro.soc.manufacturer" = "QTI"
 "ro.sf.lcd_density" = "560"
 "ro.miui.ui.version.name" = "V816"
@@ -164,6 +173,10 @@ security_patch = "2025-08-01"
 android_version = "15"
 sdk_int = 35
 dpi = 480
+ram_gb = 12
+gpu_vendor = "Qualcomm"
+gpu_renderer = "Adreno (TM) 750"
+gpu_gl_version = "OpenGL ES 3.2 V@0715.0"
 
 [templates.xiaomi_14_cn_android15.custom_props]
 "ro.build.type" = "user"
@@ -171,7 +184,6 @@ dpi = 480
 "ro.build.description" = "houji-user 15 AQ3A.240627.003 OS2.0.212.0.VNCCNXM release-keys"
 "ro.product.cpu.abilist" = "arm64-v8a"
 "ro.product.mod_device" = "houji"
-"ro.board.platform" = "pineapple"
 "ro.soc.manufacturer" = "QTI"
 "ro.sf.lcd_density" = "480"
 "ro.miui.ui.version.name" = "V816"
@@ -207,6 +219,10 @@ security_patch = "2025-08-01"
 android_version = "15"
 sdk_int = 35
 dpi = 480
+ram_gb = 12
+gpu_vendor = "Qualcomm"
+gpu_renderer = "Adreno (TM) 830"
+gpu_gl_version = "OpenGL ES 3.2 V@0812.0"
 
 [templates.xiaomi_15_cn_android15.custom_props]
 "ro.build.type" = "user"
@@ -214,7 +230,6 @@ dpi = 480
 "ro.build.description" = "dada-user 15 AQ3A.240812.002 OS2.0.215.0.VOCCNXM release-keys"
 "ro.product.cpu.abilist" = "arm64-v8a"
 "ro.product.mod_device" = "dada"
-"ro.board.platform" = "sun"
 "ro.soc.manufacturer" = "QTI"
 "ro.sf.lcd_density" = "480"
 "ro.miui.ui.version.name" = "V816"

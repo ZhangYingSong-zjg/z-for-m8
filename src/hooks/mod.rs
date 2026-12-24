@@ -1,0 +1,169 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// 自研 Zygisk 改参 hook 总入口（不使用 LSPosed / Xposed）
+
+mod binder;
+mod native;
+mod timezone;
+
+use std::net::Ipv4Addr;
+
+use jni::EnvUnowned;
+use log::{info, warn};
+use zygisk_api::api::{V4, ZygiskApi};
+
+use crate::config::MergedAppConfig;
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct HookConfig {
+    pub force_wifi: bool,
+    pub serial: Option<String>,
+    pub android_id: Option<String>,
+    pub wifi_mac: Option<String>,
+    pub wifi_ssid: Option<String>,
+    pub wifi_bssid: Option<String>,
+    pub ip_address: Option<String>,
+    pub timezone: Option<String>,
+    pub latitude: Option<f64>,
+    pub longitude: Option<f64>,
+    pub ram_gb: Option<u32>,
+    pub gpu_vendor: Option<String>,
+    pub gpu_renderer: Option<String>,
+    pub gpu_gl_version: Option<String>,
+}
+
+fn clean(value: &Option<String>) -> Option<String> {
+    value
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty() && *v != "__DELETE__" && *v != "__EMPTY__")
+        .map(str::to_string)
+}
+
+fn clean_mac(value: &Option<String>) -> Option<String> {
+    let mac = clean(value)?.to_ascii_lowercase();
+    let parts: Vec<&str> = mac.split(':').collect();
+    if parts.len() != 6 || parts.iter().any(|p| p.len() != 2 || u8::from_str_radix(p, 16).is_err())
+    {
+        return None;
+    }
+    Some(mac)
+}
+
+fn clean_hex(value: &Option<String>, len: usize) -> Option<String> {
+    let v = clean(value)?.to_ascii_lowercase();
+    if v.len() == len && v.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(v)
+    } else {
+        None
+    }
+}
+
+impl HookConfig {
+    pub(super) fn from_merged(merged: &MergedAppConfig) -> Self {
+        let serial_raw = merged.effective_serial();
+        let serial = clean_hex(&serial_raw, 8);
+        let android_id = clean_hex(&merged.android_id, 16);
+        let wifi_mac = clean_mac(&merged.wifi_mac);
+        let wifi_ssid = clean(&merged.wifi_ssid).map(|s| s.trim_matches('"').to_string());
+        let wifi_ssid = wifi_ssid.filter(|s| !s.is_empty());
+        let wifi_bssid = clean_mac(&merged.wifi_bssid);
+        let ip_address = clean(&merged.ip_address).filter(|s| s.parse::<Ipv4Addr>().is_ok());
+        let timezone = clean(&merged.timezone).filter(|s| {
+            s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '+'))
+        });
+        let latitude = merged
+            .latitude
+            .filter(|v| v.is_finite() && (-90.0..=90.0).contains(v));
+        let longitude = merged
+            .longitude
+            .filter(|v| v.is_finite() && (-180.0..=180.0).contains(v));
+        let location_ok = latitude.is_some() && longitude.is_some();
+
+        let mut cfg = Self {
+            force_wifi: false,
+            serial,
+            android_id,
+            wifi_mac,
+            wifi_ssid,
+            wifi_bssid,
+            ip_address,
+            timezone,
+            latitude: if location_ok { latitude } else { None },
+            longitude: if location_ok { longitude } else { None },
+            ram_gb: merged.ram_gb.filter(|v| *v > 0 && *v <= 64),
+            gpu_vendor: clean(&merged.gpu_vendor),
+            gpu_renderer: clean(&merged.gpu_renderer),
+            gpu_gl_version: clean(&merged.gpu_gl_version),
+        };
+        // 工作室机器无 SIM、通过网卡联网：只要该 App 有任意改参配置，就统一按 Wi-Fi 呈现。
+        cfg.force_wifi = cfg.has_any();
+        cfg
+    }
+
+    pub(super) fn has_any(&self) -> bool {
+        self.serial.is_some()
+            || self.android_id.is_some()
+            || self.wifi_mac.is_some()
+            || self.wifi_ssid.is_some()
+            || self.wifi_bssid.is_some()
+            || self.ip_address.is_some()
+            || self.timezone.is_some()
+            || (self.latitude.is_some() && self.longitude.is_some())
+            || self.ram_gb.is_some()
+            || self.gpu_vendor.is_some()
+            || self.gpu_renderer.is_some()
+            || self.gpu_gl_version.is_some()
+    }
+}
+
+/// 在 pre_app_specialize 调用：安装所有原生 hook 并按需伪装时区。
+/// 返回 true 表示模块需要保持常驻（不能 DlCloseModuleLibrary）。
+pub(crate) fn install(
+    api: &mut ZygiskApi<V4>,
+    env: &mut EnvUnowned,
+    merged: &MergedAppConfig,
+) -> bool {
+    let cfg = HookConfig::from_merged(merged);
+    if !cfg.has_any() {
+        return false;
+    }
+
+    let mut active = false;
+    if binder::install(api, env, &cfg) {
+        active = true;
+    }
+    if native::install(api, env, &cfg) {
+        active = true;
+    }
+    if let Some(ref tz) = cfg.timezone {
+        timezone::set_pending(tz);
+        timezone::apply(env);
+        active = true;
+    }
+
+    if active {
+        info!(
+            "Hooks active: serial={} aid={} wifi_mac={} ssid={} bssid={} ip={} tz={} loc={} ram={:?} gpu={}",
+            cfg.serial.as_deref().unwrap_or("-"),
+            cfg.android_id.as_deref().unwrap_or("-"),
+            cfg.wifi_mac.as_deref().unwrap_or("-"),
+            cfg.wifi_ssid.as_deref().unwrap_or("-"),
+            cfg.wifi_bssid.as_deref().unwrap_or("-"),
+            cfg.ip_address.as_deref().unwrap_or("-"),
+            cfg.timezone.as_deref().unwrap_or("-"),
+            cfg.latitude.is_some(),
+            cfg.ram_gb,
+            cfg.gpu_renderer.as_deref().unwrap_or("-")
+        );
+    } else {
+        warn!("Hook config present but no hook was installed");
+    }
+    active
+}
+
+/// 在 post_app_specialize 调用：补扫后加载的 .so，并再次应用时区。
+pub(crate) fn post_specialize(api: &mut ZygiskApi<V4>, env: &mut EnvUnowned) {
+    timezone::reapply(env);
+    native::refresh_late_plt_hooks(api);
+}
