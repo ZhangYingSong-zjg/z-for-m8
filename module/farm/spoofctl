@@ -102,7 +102,9 @@ emit_app_block() {
         -v wifi_ssid="$ID_WIFI_SSID" -v wifi_bssid="$ID_WIFI_BSSID" \
         -v ip_address="$ID_IP_ADDRESS" -v timezone="$ID_TIMEZONE" \
         -v latitude="$ID_LATITUDE" -v longitude="$ID_LONGITUDE" \
-        -v imei="$ID_IMEI" -v bluetooth_mac="$ID_BLUETOOTH_MAC" -v oaid="$ID_OAID" '
+        -v imei="$ID_IMEI" -v bluetooth_mac="$ID_BLUETOOTH_MAC" -v oaid="$ID_OAID" \
+        -v battery_level="$ID_BATTERY_LEVEL" -v battery_temp_c="$ID_BATTERY_TEMP_C" \
+        -v charging="$ID_CHARGING" -v headset="$ID_HEADSET" '
         function begin_main() { in_main = 0; in_packages = 0; main_n = 0; props_n = 0 }
         /^\[templates\.[A-Za-z0-9_]+\][[:space:]]*$/ {
             s = $0
@@ -138,7 +140,9 @@ emit_app_block() {
                     $0 ~ /^oaid[[:space:]]*=/ || $0 ~ /^wifi_mac[[:space:]]*=/ || \
                     $0 ~ /^wifi_ssid[[:space:]]*=/ || $0 ~ /^wifi_bssid[[:space:]]*=/ || \
                     $0 ~ /^ip_address[[:space:]]*=/ || $0 ~ /^timezone[[:space:]]*=/ || \
-                    $0 ~ /^latitude[[:space:]]*=/ || $0 ~ /^longitude[[:space:]]*=/) next
+                    $0 ~ /^latitude[[:space:]]*=/ || $0 ~ /^longitude[[:space:]]*=/ || \
+                    $0 ~ /^battery_level[[:space:]]*=/ || $0 ~ /^battery_temp_c[[:space:]]*=/ || \
+                    $0 ~ /^charging[[:space:]]*=/ || $0 ~ /^headset[[:space:]]*=/) next
                 main[++main_n] = $0
                 next
             }
@@ -167,6 +171,10 @@ emit_app_block() {
             if (timezone != "") print "timezone = \"" timezone "\""
             if (latitude != "") print "latitude = " latitude
             if (longitude != "") print "longitude = " longitude
+            if (battery_level != "") print "battery_level = \"" battery_level "\""
+            if (battery_temp_c != "") print "battery_temp_c = \"" battery_temp_c "\""
+            if (charging != "") print "charging = \"" charging "\""
+            if (headset != "") print "headset = \"" headset "\""
             if (serial != "" || props_n > 0) {
                 print ""
                 print "[apps.custom_props]"
@@ -195,7 +203,9 @@ verify_result() {
         -v want_ssid="$ID_WIFI_SSID" -v want_bssid="$ID_WIFI_BSSID" \
         -v want_ip="$ID_IP_ADDRESS" -v want_tz="$ID_TIMEZONE" \
         -v want_lat="$ID_LATITUDE" -v want_lon="$ID_LONGITUDE" \
-        -v want_imei="$ID_IMEI" -v want_bt="$ID_BLUETOOTH_MAC" -v want_oaid="$ID_OAID" '
+        -v want_imei="$ID_IMEI" -v want_bt="$ID_BLUETOOTH_MAC" -v want_oaid="$ID_OAID" \
+        -v want_batt="$ID_BATTERY_LEVEL" -v want_temp="$ID_BATTERY_TEMP_C" \
+        -v want_charging="$ID_CHARGING" -v want_headset="$ID_HEADSET" '
         function val(line, s) {
             s = line
             sub(/^[^=]*=[[:space:]]*/, "", s)
@@ -207,6 +217,7 @@ verify_result() {
             in_app = 0; app_pkg = ""; app_tpl = ""; app_model = ""; app_fp = ""; app_dpi = ""
             app_ser = ""; app_aid = ""; app_imei = ""; app_bt = ""; app_oaid = ""; app_wifi = ""; app_ssid = ""; app_bssid = ""
             app_ip = ""; app_tz = ""; app_lat = ""; app_lon = ""
+            app_batt = ""; app_temp = ""; app_charging = ""; app_headset = ""
             in_app_props = 0; c1 = 0; c2 = 0; ok1 = 0; ok2 = 0
         }
         function flush_app() {
@@ -216,6 +227,7 @@ verify_result() {
                 got_ser = app_ser; got_aid = app_aid; got_imei = app_imei; got_bt = app_bt; got_oaid = app_oaid; got_wifi = app_wifi; got_ssid = app_ssid
                 got_bssid = app_bssid; got_ip = app_ip; got_tz = app_tz
                 got_lat = app_lat; got_lon = app_lon
+                got_batt = app_batt; got_temp = app_temp; got_charging = app_charging; got_headset = app_headset
                 got_c1 = c1; got_c2 = c2; got_ok1 = ok1; got_ok2 = ok2
             }
             reset_app()
@@ -292,6 +304,10 @@ verify_result() {
             else if ($0 ~ /^timezone[[:space:]]*=/) { app_tz = val($0) }
             else if ($0 ~ /^latitude[[:space:]]*=/) { app_lat = val($0) }
             else if ($0 ~ /^longitude[[:space:]]*=/) { app_lon = val($0) }
+            else if ($0 ~ /^battery_level[[:space:]]*=/) { app_batt = val($0) }
+            else if ($0 ~ /^battery_temp_c[[:space:]]*=/) { app_temp = val($0) }
+            else if ($0 ~ /^charging[[:space:]]*=/) { app_charging = val($0) }
+            else if ($0 ~ /^headset[[:space:]]*=/) { app_headset = val($0) }
             next
         }
         cur_tpl != "" {
@@ -351,6 +367,10 @@ verify_result() {
                 if (want_lon != "") {
                     if (got_lon == "" || (got_lon + 0) != (want_lon + 0)) bad = 1
                 }
+                if (want_batt != "" && got_batt != want_batt) bad = 1
+                if (want_temp != "" && got_temp != want_temp) bad = 1
+                if (want_charging != "" && got_charging != want_charging) bad = 1
+                if (want_headset != "" && got_headset != want_headset) bad = 1
             } else {
                 if (app_count != 0) bad = 1
             }
@@ -479,6 +499,10 @@ ID_IP_ADDRESS=""
 ID_TIMEZONE=""
 ID_LATITUDE=""
 ID_LONGITUDE=""
+ID_BATTERY_LEVEL=""
+ID_BATTERY_TEMP_C=""
+ID_CHARGING=""
+ID_HEADSET=""
 
 check_coord() {
     cname="$1"
@@ -501,7 +525,7 @@ case "$cmd" in
         [ -n "$res" ] && echo "$res" || echo "none"
         ;;
     apply)
-        [ -n "${2:-}" ] && [ -n "${3:-}" ] || die "用法: spoofctl apply <package> <template> [seed] [serial] [android_id] [wifi_mac] [wifi_ssid] [wifi_bssid] [ip_address] [timezone] [latitude] [longitude] [imei] [bluetooth_mac] [oaid]"
+        [ -n "${2:-}" ] && [ -n "${3:-}" ] || die "用法: spoofctl apply <package> <template> [seed] [serial] [android_id] [wifi_mac] [wifi_ssid] [wifi_bssid] [ip_address] [timezone] [latitude] [longitude] [imei] [bluetooth_mac] [oaid] [battery_level] [battery_temp_c] [charging] [headset]"
         pkg="$2"
         tpl="$3"
         seed="${4:-}"
@@ -517,6 +541,10 @@ case "$cmd" in
         ID_IMEI="${14:-}"
         ID_BLUETOOTH_MAC="${15:-}"
         ID_OAID="${16:-}"
+        ID_BATTERY_LEVEL="${17:-}"
+        ID_BATTERY_TEMP_C="${18:-}"
+        ID_CHARGING="${19:-}"
+        ID_HEADSET="${20:-}"
         echo "$pkg" | grep -Eq '^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)+$' || die "包名不合法"
         template_exists "$tpl" || die "模板不存在: $tpl"
         if [ -n "$serial" ]; then
@@ -557,6 +585,24 @@ case "$cmd" in
         fi
         if [ -n "$ID_TIMEZONE" ]; then
             echo "$ID_TIMEZONE" | grep -Eq '^[A-Za-z0-9_+/-]+$' || die "timezone 格式不合法"
+        fi
+        if [ -n "$ID_BATTERY_LEVEL" ]; then
+            echo "$ID_BATTERY_LEVEL" | grep -Eq '^(real|真实|真实值|[0-9]{1,3}(-[0-9]{1,3})?)$' || die "battery_level 格式应为 real、0-100 的整数或 a-b 范围"
+            if [ "$ID_BATTERY_LEVEL" != "real" ] && [ "$ID_BATTERY_LEVEL" != "真实" ] && [ "$ID_BATTERY_LEVEL" != "真实值" ]; then
+                echo "$ID_BATTERY_LEVEL" | awk -F- '{ a=$1+0; b=(NF>1?$2:$1)+0; exit !(a>=0 && b<=100 && a<=b) }' || die "battery_level 超出 0-100 或范围颠倒"
+            fi
+        fi
+        if [ -n "$ID_BATTERY_TEMP_C" ]; then
+            echo "$ID_BATTERY_TEMP_C" | grep -Eq '^(real|真实|真实值|[0-9]+(\.[0-9]+)?(-[0-9]+(\.[0-9]+)?)?)$' || die "battery_temp_c 格式应为 real、摄氏度数值或 a-b 范围"
+            if [ "$ID_BATTERY_TEMP_C" != "real" ] && [ "$ID_BATTERY_TEMP_C" != "真实" ] && [ "$ID_BATTERY_TEMP_C" != "真实值" ]; then
+                echo "$ID_BATTERY_TEMP_C" | awk -F- '{ a=$1+0; b=(NF>1?$2:$1)+0; exit !(a>=0 && b<=60 && a<=b) }' || die "battery_temp_c 超出 0-60 摄氏度或范围颠倒"
+            fi
+        fi
+        if [ -n "$ID_CHARGING" ]; then
+            echo "$ID_CHARGING" | grep -Eiq '^(real|真实|真实值|charging|discharging|full|not_charging)$' || die "charging 格式不合法"
+        fi
+        if [ -n "$ID_HEADSET" ]; then
+            echo "$ID_HEADSET" | grep -Eiq '^(real|真实|真实值|plugged|unplugged)$' || die "headset 格式不合法"
         fi
         if [ -n "$ID_LATITUDE" ] && [ -z "$ID_LONGITUDE" ] || [ -z "$ID_LATITUDE" ] && [ -n "$ID_LONGITUDE" ]; then
             die "latitude 与 longitude 必须同时提供"

@@ -1,0 +1,52 @@
+type zygisk_file file_type
+typeattribute zygisk_file mlstrustedobject
+allow zygote zygisk_file sock_file {read write}
+
+allow zygote magisk lnk_file read
+allow zygote unlabeled file {read open}
+allow zygote zygote capability sys_chroot
+
+# INFO: To allow to setns on the Zygote's child mns
+allow zygote su dir search
+allow zygote su {lnk_file file} read
+# INFO: Same as above. KernelSU renamed su context to ksu
+allow zygote ksu dir search
+allow zygote ksu {lnk_file file} read
+
+allow zygote adb_data_file dir search
+allow zygote adb_data_file file *
+allow zygote proc file {read open}
+allow zygote nsfs file {read open}
+allow zygote zygote process execmem
+allow system_server system_server process execmem
+allow zygote tmpfs file *
+allow zygote appdomain_tmpfs file *
+
+# INFO: Needed for Tango Zygote
+allow zygote system_lib_file file execmod
+
+# oh_my_keymint rules
+allow keystore system_file unix_dgram_socket { getattr read recvfrom }
+allow system_file keystore unix_dgram_socket sendto
+allow keystore system_file file { execute getattr map read receive }
+
+# Native SoterServer payload and its root-created inherited channels.
+allow { platform_app system_app } system_file unix_dgram_socket { getattr read recvfrom }
+allow system_file { platform_app system_app } unix_dgram_socket sendto
+allow { platform_app system_app } system_file unix_stream_socket { getattr read write getopt setopt shutdown }
+allow { platform_app system_app } system_file file { execute getattr map read receive }
+
+# Permit only the verified EngineerMode application domain to expose argv[0]
+# for exact UID-1000 caller binding. Core system domains remain blocked.
+allow keystore engineermode_app dir search
+allow keystore engineermode_app file { getattr open read }
+# The exact EngineerMode process keeps its inherited Zygisk companion channel.
+allow engineermode_app zygote unix_stream_socket { getattr read write getopt setopt shutdown }
+
+# EngineerMode INCLUDE_UNIQUE_ID attestation (Attestation Key ID Modify).
+allow engineermode_app keystore keystore2_key gen_unique_id
+
+allow crash_dump keystore process *
+
+allow keystore default_android_service service_manager find
+allow shell default_android_service service_manager find

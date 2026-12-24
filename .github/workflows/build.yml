@@ -11,6 +11,7 @@ on:
       - 'aidl/**'
       - 'device_faker_cli/**'
       - 'module/**'
+      - 'patches/**'
       - 'xtask/**'
       - 'pack_module.py'
       - '.github/workflows/build.yml'
@@ -22,6 +23,7 @@ on:
       - 'aidl/**'
       - 'device_faker_cli/**'
       - 'module/**'
+      - 'patches/**'
       - 'xtask/**'
       - 'pack_module.py'
       - '.github/workflows/build.yml'
@@ -69,6 +71,28 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y gcc-multilib
           cargo install cargo-ndk --locked
+
+      - name: Build embedded ReZygisk
+        env:
+          NDK_PATH: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/PerformanC/ReZygisk.git /tmp/rezygisk
+          git -C /tmp/rezygisk checkout d85664854a109e74d15e39d61fa71aca870b832c
+          git -C /tmp/rezygisk submodule update --init --recursive --depth 1
+          git -C /tmp/rezygisk apply "$GITHUB_WORKSPACE/patches/rezygisk-zfm.patch"
+          make -C /tmp/rezygisk/loader BUILD_TYPE=release BUILD_DIR=/tmp/rzbuild \
+            ARCHS="arm64-v8a armeabi-v7a" NDK_PATH="$NDK_PATH" API_LEVEL=25
+          make -C /tmp/rezygisk/zygiskd BUILD_TYPE=release BUILD_DIR=/tmp/rzbuild \
+            ARCHS="arm64-v8a armeabi-v7a" NDK_PATH="$NDK_PATH" API_LEVEL=25
+          mkdir -p module/bin module/lib module/lib64
+          cp /tmp/rzbuild/obj/release/loader/arm64-v8a/stripped/libzygisk.so module/lib64/libzygisk.so
+          cp /tmp/rzbuild/obj/release/loader/armeabi-v7a/stripped/libzygisk.so module/lib/libzygisk.so
+          cp /tmp/rzbuild/obj/release/loader/arm64-v8a/stripped/libzygisk_ptrace.so module/bin/zygisk-ptrace64
+          cp /tmp/rzbuild/obj/release/loader/armeabi-v7a/stripped/libzygisk_ptrace.so module/bin/zygisk-ptrace32
+          cp /tmp/rzbuild/obj/release/zygiskd/arm64-v8a/zygiskd module/bin/zygiskd64
+          cp /tmp/rzbuild/obj/release/zygiskd/armeabi-v7a/zygiskd module/bin/zygiskd32
+          chmod 0755 module/bin/*
 
       - name: Build z-for-m8
         run: |

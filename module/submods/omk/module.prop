@@ -1,0 +1,7 @@
+id=oh_my_keymint
+name=CustomMyKeymint
+version=1.4.6 (299-8154d0f-release)
+versionCode=299
+author=James Clef,ITxiao6666
+description=Custom keystore implementation for Android Keystore Spoofer
+updateJson=https://raw.githubusercontent.com/ITxiao6666/CustomMyKeymint/changelog/update.json

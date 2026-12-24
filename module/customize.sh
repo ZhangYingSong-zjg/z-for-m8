@@ -26,21 +26,6 @@ tr_print() {
     fi
 }
 
-check_zygisk() {
-    # libzygisk.so: ZygiskNext etc.; libzygisk64.so: YukiZygisk
-    if find /data/adb/modules /data/adb/modules_update /data/adb/ksu/lib \( -name "libzygisk.so" -o -name "libzygisk64.so" \) 2>/dev/null | grep -q .; then
-        return 0
-    fi
-
-    if $LANG_CN; then
-        abort "! 未检测到 Zygisk 实现。请安装 ZygiskNext 模块（不支持 Magisk 自带 Zygisk）"
-    else
-        abort "! No Zygisk implementation found. Please install ZygiskNext (Magisk built-in Zygisk is not supported)"
-    fi
-}
-
-check_zygisk
-
 BASE_DIR="/data/adb/z-for-m8"
 CONFIG_DIR="$BASE_DIR/config"
 ARCHIVE_DIR="$BASE_DIR/archive"
@@ -122,6 +107,25 @@ tr_print "- 修改配置后无需重启，仅需重启对应应用" "- No reboot
 
 set_perm_recursive "$MODPATH" 0 0 0755 0644
 set_perm_recursive "$MODPATH/zygisk" 0 0 0755 0644
+if [ -d "$MODPATH/bin" ]; then
+    set_perm_recursive "$MODPATH/bin" 0 0 0755 0755
+fi
+if [ -d "$MODPATH/lib" ]; then
+    set_perm_recursive "$MODPATH/lib" 0 0 0755 0644
+    set_perm "$MODPATH/lib/libzygisk.so" 0 0 0644 u:object_r:system_lib_file:s0
+fi
+if [ -d "$MODPATH/lib64" ]; then
+    set_perm_recursive "$MODPATH/lib64" 0 0 0755 0644
+    set_perm "$MODPATH/lib64/libzygisk.so" 0 0 0644 u:object_r:system_lib_file:s0
+fi
+if [ -f "$MODPATH/submods/omk/libs/arm64-v8a/inject" ]; then
+    chmod 0755 "$MODPATH/submods/omk/libs/arm64-v8a/inject" "$MODPATH/submods/omk/libs/arm64-v8a/keymint" 2>/dev/null
+    chmod 0755 "$MODPATH/submods/omk/daemon" "$MODPATH/submods/omk/daemon-injector" 2>/dev/null
+fi
+# 安装 HMA-OSS 管理器（用于配置隐藏名单；已安装则跳过）
+if [ -f "$MODPATH/submods/hma/manager.apk" ] && command -v pm >/dev/null 2>&1; then
+    pm path org.frknkrc44.hma_oss >/dev/null 2>&1 || pm install -r "$MODPATH/submods/hma/manager.apk" >/dev/null 2>&1 || true
+fi
 # 原 device_faker_cli 已不随模块打包（WebUI 转换已纯前端实现）。
 
 tr_print "- 安装完成！" "- Installation complete!"

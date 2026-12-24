@@ -1,6 +1,6 @@
 id=z-for-m8
 name=z-for-m8
-version=v0.4.0
-versionCode=20261224
+version=v0.5.0
+versionCode=2026122501
 author=ZhangYingSong-zjg
-description=小米8深度定制：按设备、按App改参模块（纯Zygisk原生hook，无WebUI）
+description=小米8深度定制：内置 ReZygisk 运行环境、按设备/App 改参、HMA-OSS 环境隐藏、KeyMint 伪装、温控关闭与群控代理（纯原生/Zygisk，无WebUI）

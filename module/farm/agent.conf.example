@@ -1,5 +1,5 @@
 # 群控手机端代理配置（安装后填写，仅 root 可读）
-# 内网总控网页服务地址
+# 内网总控网页服务地址（建议直接填总控局域网 IP，全局 VPN 下只绕过这个 IP）
 FARM_URL=http://192.168.1.100:8787
 # 总控 data/token.txt 里的令牌
 FARM_TOKEN=REPLACE_WITH_FARM_TOKEN
@@ -7,3 +7,5 @@ FARM_TOKEN=REPLACE_WITH_FARM_TOKEN
 #DEVICE_ID=
 #DEVICE_NAME=
 #DEVICE_GROUP=未分组
+# 可选：出口 IP 定期探测间隔（秒），默认 30
+#EXIT_PROBE_INTERVAL=30

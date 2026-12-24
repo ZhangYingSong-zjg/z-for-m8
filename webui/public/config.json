@@ -1,0 +1,9 @@
+{
+  "permissions": [
+    "kernelsu.permission.SHELL",
+    "kernelsu.permission.PACKAGES",
+    "kernelsu.permission.MODINFO",
+    "kernelsu.permission.IO",
+    "kernelsu.permission.PM"
+  ]
+}

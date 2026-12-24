@@ -7,6 +7,11 @@
 # - 下面 5 款是首批小米 Android 15 机型模板，packages 默认为空
 # - 在 WebUI 里给 App 分配模板，或手动把包名填入对应模板的 packages 列表后生效
 # - 同一个包名只能放进一个模板，重复时优先使用书写靠前的模板
+# - 电源与外设状态（可选，默认跟真实，可写在 [[apps]] 或模板里）：
+#   battery_level = "80" 或 "60-90"（范围随机，0-100）
+#   battery_temp_c = "32.5" 或 "28-36"（摄氏度）
+#   charging = "charging" / "discharging" / "full" / "not_charging"
+#   headset = "plugged" / "unplugged"
 
 debug = false
 default_force_denylist_unmount = false
@@ -41,7 +46,6 @@ gpu_renderer = "Adreno (TM) 730"
 gpu_gl_version = "OpenGL ES 3.2 V@0615.0"
 
 [templates.xiaomi_12s_cn_android15.custom_props]
-"ro.board.platform" = "taro"
 "ro.build.type" = "user"
 "ro.build.tags" = "release-keys"
 "ro.build.description" = "mayfly-user 15 AQ3A.241006.001 OS2.0.204.0.VLTCNXM release-keys"
@@ -88,7 +92,6 @@ gpu_renderer = "Adreno (TM) 740"
 gpu_gl_version = "OpenGL ES 3.2 V@0672.0"
 
 [templates.xiaomi_13_cn_android15.custom_props]
-"ro.board.platform" = "kalama"
 "ro.build.type" = "user"
 "ro.build.tags" = "release-keys"
 "ro.build.description" = "fuxi-user 15 AQ3A.240912.001 OS2.0.213.0.VMCCNXM release-keys"
@@ -135,7 +138,6 @@ gpu_renderer = "Adreno (TM) 740"
 gpu_gl_version = "OpenGL ES 3.2 V@0672.0"
 
 [templates.xiaomi_13_pro_cn_android15.custom_props]
-"ro.board.platform" = "kalama"
 "ro.build.type" = "user"
 "ro.build.tags" = "release-keys"
 "ro.build.description" = "nuwa-user 15 AQ3A.240912.001 OS2.0.215.0.VMBCNXM release-keys"
@@ -182,7 +184,6 @@ gpu_renderer = "Adreno (TM) 750"
 gpu_gl_version = "OpenGL ES 3.2 V@0715.0"
 
 [templates.xiaomi_14_cn_android15.custom_props]
-"ro.board.platform" = "pineapple"
 "ro.build.type" = "user"
 "ro.build.tags" = "release-keys"
 "ro.build.description" = "houji-user 15 AQ3A.240627.003 OS2.0.212.0.VNCCNXM release-keys"
@@ -229,7 +230,6 @@ gpu_renderer = "Adreno (TM) 830"
 gpu_gl_version = "OpenGL ES 3.2 V@0812.0"
 
 [templates.xiaomi_15_cn_android15.custom_props]
-"ro.board.platform" = "sun"
 "ro.build.type" = "user"
 "ro.build.tags" = "release-keys"
 "ro.build.description" = "dada-user 15 AQ3A.240812.002 OS2.0.215.0.VOCCNXM release-keys"

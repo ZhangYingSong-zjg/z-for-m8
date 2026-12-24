@@ -1,0 +1,262 @@
+diff --git a/loader/src/include/daemon.h b/loader/src/include/daemon.h
+index 984c82d..2074a56 100644
+--- a/loader/src/include/daemon.h
++++ b/loader/src/include/daemon.h
+@@ -41,7 +41,7 @@ enum mount_namespace_state {
+   Mounted
+ };
+ 
+-#define TMP_PATH "/data/adb/rezygisk"
++#define TMP_PATH "/data/adb/z-for-m8/run"
+ 
+ static inline const char *rezygiskd_get_path() {
+   return TMP_PATH;
+diff --git a/loader/src/injector/entry.c b/loader/src/injector/entry.c
+index aa2136a..4a2fabd 100644
+--- a/loader/src/injector/entry.c
++++ b/loader/src/injector/entry.c
+@@ -15,7 +15,7 @@ void entry(void *addr, size_t size, int tango_flag, int clear_ptrace_msg) {
+   block_size = size;
+ 
+   struct stat self_stat;
+-  if (stat("/data/adb/modules/rezygisk/lib" LP_SELECT("", "64") "/libzygisk.so", &self_stat) != 0) {
++  if (stat("/data/adb/modules/z-for-m8/lib" LP_SELECT("", "64") "/libzygisk.so", &self_stat) != 0) {
+     PLOGE("Failed to stat self library");
+ 
+     return;
+diff --git a/loader/src/injector/hook.c b/loader/src/injector/hook.c
+index 9eca6a0..0783127 100644
+--- a/loader/src/injector/hook.c
++++ b/loader/src/injector/hook.c
+@@ -640,7 +640,7 @@ static struct maps_info *get_loaded_libraries(void) {
+       .inode = self_ino,
+       .perms = PROT_READ,
+       .is_private = true,
+-      .path = strdup("/data/adb/modules/rezygisk/lib" LP_SELECT("", "64") "/libzygisk.so")
++      .path = strdup("/data/adb/modules/z-for-m8/lib" LP_SELECT("", "64") "/libzygisk.so")
+     };
+     if (!maps->maps[maps->length - 1].path) {
+       LOGE("Failed to duplicate path for ReZygisk");
+diff --git a/loader/src/ptracer/monitor.c b/loader/src/ptracer/monitor.c
+index 8bbeacf..610d0e0 100644
+--- a/loader/src/ptracer/monitor.c
++++ b/loader/src/ptracer/monitor.c
+@@ -844,7 +844,7 @@ static char post_section[1024];
+   }
+ 
+ static bool update_status(const char *message) {
+-  FILE *prop = fopen("/data/adb/modules/rezygisk/module.prop", "w");
++  FILE *prop = fopen("/data/adb/z-for-m8/status.prop", "w");
+   if (prop == NULL) {
+     PLOGE("failed to open prop");
+ 
+@@ -885,7 +885,7 @@ static bool update_status(const char *message) {
+   fclose(prop);
+ 
+   if (environment_information64.root_impl || environment_information32.root_impl) {
+-    FILE *json = fopen("/data/adb/rezygisk/state.json", "w");
++    FILE *json = fopen("/data/adb/z-for-m8/state.json", "w");
+     if (json == NULL) {
+       PLOGE("failed to open state.json");
+ 
+@@ -958,7 +958,7 @@ static bool update_status(const char *message) {
+ 
+     fclose(json);
+   } else {
+-    if (remove("/data/adb/rezygisk/state.json") == -1) {
++    if (remove("/data/adb/z-for-m8/state.json") == -1) {
+       PLOGE("failed to remove state.json");
+     }
+   }
+@@ -969,7 +969,7 @@ static bool update_status(const char *message) {
+ }
+ 
+ static bool prepare_environment() {
+-  FILE *orig_prop = fopen("/data/adb/modules/rezygisk/module.prop", "r");
++  FILE *orig_prop = fopen("/data/adb/modules/z-for-m8/module.prop", "r");
+   if (orig_prop == NULL) {
+     PLOGE("failed to open orig prop");
+ 
+diff --git a/loader/src/ptracer/ptracer.c b/loader/src/ptracer/ptracer.c
+index b385e4d..e85c1d4 100644
+--- a/loader/src/ptracer/ptracer.c
++++ b/loader/src/ptracer/ptracer.c
+@@ -202,7 +202,7 @@ bool trace_zygote(int pid, bool tango_flag) {
+   LOGD("Resolved __libc_init at %p (GOT slot %p)", (void *)libc_init_resolved, (void *)libc_init_got_slot);
+ 
+   if (STOPPED_WITH(SIGSTOP, PTRACE_EVENT_STOP)) {
+-    char *lib_path = "/data/adb/modules/rezygisk/lib" LP_SELECT("", "64") "/libzygisk.so";
++    char *lib_path = "/data/adb/modules/z-for-m8/lib" LP_SELECT("", "64") "/libzygisk.so";
+     if (!inject_on_main(pid, lib_path, libc_init_resolved, libc_init_got_slot, tango_flag)) {
+       LOGE("failed to inject");
+ 
+diff --git a/zygiskd/src/zygiskd.c b/zygiskd/src/zygiskd.c
+index 4d45f6f..8f6bb8f 100644
+--- a/zygiskd/src/zygiskd.c
++++ b/zygiskd/src/zygiskd.c
+@@ -39,11 +39,11 @@ struct rzd_info_payload {
+ } __attribute__((packed));
+ 
+ #define PATH_MODULES_DIR "/data/adb/modules"
+-#define TMP_PATH "/data/adb/rezygisk"
++#define TMP_PATH "/data/adb/z-for-m8/run"
+ #define CONTROLLER_SOCKET TMP_PATH "/init_monitor"
+ #define PATH_CP_NAME TMP_PATH "/" LP_SELECT("cp32.sock", "cp64.sock")
+-#define ZYGISKD_FILE PATH_MODULES_DIR "/rezygisk/bin/zygiskd" LP_SELECT("32", "64")
+-#define ZYGISKD_PATH "/data/adb/modules/rezygisk/bin/zygiskd" LP_SELECT("32", "64")
++#define ZYGISKD_FILE PATH_MODULES_DIR "/z-for-m8/bin/zygiskd" LP_SELECT("32", "64")
++#define ZYGISKD_PATH "/data/adb/modules/z-for-m8/bin/zygiskd" LP_SELECT("32", "64")
+ 
+ #ifdef __aarch64__
+   #define ARCH_STR "arm64-v8a"
+@@ -59,91 +59,90 @@ struct rzd_info_payload {
+ #endif
+ 
+ /* WARNING: Dynamic memory based */
+-static void load_modules(struct Context *restrict context) {
+-  context->len = 0;
+-  context->modules = NULL;
++static void free_modules(struct Context *restrict context);
+ 
+-  DIR *dir = opendir(PATH_MODULES_DIR);
+-  if (dir == NULL) {
+-    LOGE("Failed opening modules directory: %s.", PATH_MODULES_DIR);
++static void add_module(struct Context *restrict context, const char *name) {
++  char so_path[PATH_MAX];
++  snprintf(so_path, sizeof(so_path), "/data/adb/modules/%s/zygisk/" ARCH_STR ".so", name);
+ 
+-    return;
+-  }
++  if (access(so_path, R_OK) == -1) return;
+ 
+-  LOGI("Loading modules for architecture: " ARCH_STR);
++  char disabled[PATH_MAX];
++  snprintf(disabled, sizeof(disabled), "/data/adb/modules/%s/disable", name);
+ 
+-  struct dirent *entry;
+-  while ((entry = readdir(dir)) != NULL) {
+-    if (entry->d_type != DT_DIR) continue; /* INFO: Only directories */
+-    if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0 || strcmp(entry->d_name, "rezygisk") == 0) continue;
++  if (access(disabled, F_OK) == 0) return;
+ 
+-    char *name = entry->d_name;
+-    char so_path[PATH_MAX];
+-    snprintf(so_path, PATH_MAX, "/data/adb/modules/%s/zygisk/" ARCH_STR ".so", name);
++  int lib_fd = open(so_path, O_RDONLY | O_CLOEXEC);
++  if (lib_fd == -1) {
++    LOGE("Failed loading module \"%s\"", name);
+ 
+-    if (access(so_path, R_OK) == -1) continue;
++    return;
++  }
+ 
+-    char disabled[PATH_MAX];
+-    snprintf(disabled, PATH_MAX, "/data/adb/modules/%s/disable", name);
++  struct Module *tmp_modules = realloc(context->modules, (context->len + 1) * sizeof(struct Module));
++  if (tmp_modules == NULL) {
++    LOGE("Failed reallocating memory for modules.");
+ 
+-    if (access(disabled, F_OK) == 0) continue;
++    close(lib_fd);
++    free_modules(context);
+ 
+-    int lib_fd = open(so_path, O_RDONLY | O_CLOEXEC);
+-    if (lib_fd == -1) {
+-      LOGE("Failed loading module \"%s\"", name);
++    return;
++  }
++  context->modules = tmp_modules;
+ 
+-      continue;
+-    }
++  context->modules[context->len].name = strdup(name);
++  if (context->modules[context->len].name == NULL) {
++    LOGE("Failed to strdup for the module \"%s\": %s", name, strerror(errno));
+ 
+-    struct Module *tmp_modules = realloc(context->modules, (context->len + 1) * sizeof(struct Module));
+-    if (tmp_modules == NULL) {
+-      LOGE("Failed reallocating memory for modules.");
++    close(lib_fd);
++    free_modules(context);
+ 
+-      close(lib_fd);
++    return;
++  }
+ 
+-      for (size_t i = 0; i < context->len; i++) {
+-        free(context->modules[i].name);
+-        if (context->modules[i].companion >= 0) close(context->modules[i].companion);
+-        if (context->modules[i].lib_fd >= 0) close(context->modules[i].lib_fd);
+-      }
++  context->modules[context->len].lib_fd = lib_fd;
++  context->modules[context->len].companion = -1;
++  context->len++;
++}
+ 
+-      free(context->modules);
+-      context->modules = NULL;
+-      context->len = 0;
++/* WARNING: Dynamic memory based */
++static void load_modules(struct Context *restrict context) {
++  context->len = 0;
++  context->modules = NULL;
+ 
+-      closedir(dir);
++  DIR *dir = opendir(PATH_MODULES_DIR);
++  if (dir == NULL) {
++    LOGE("Failed opening modules directory: %s.", PATH_MODULES_DIR);
+ 
+-      return;
+-    }
+-    context->modules = tmp_modules;
++    return;
++  }
+ 
+-    context->modules[context->len].name = strdup(name);
+-    if (context->modules[context->len].name == NULL) {
+-      LOGE("Failed to strdup for the module \"%s\": %s", name, strerror(errno));
++  LOGI("Loading modules for architecture: " ARCH_STR);
+ 
+-      close(lib_fd);
++  struct dirent *entry;
++  while ((entry = readdir(dir)) != NULL) {
++    if (entry->d_type != DT_DIR) continue; /* INFO: Only directories */
++    if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0 || strcmp(entry->d_name, "rezygisk") == 0) continue;
+ 
+-      for (size_t i = 0; i < context->len; i++) {
+-        free(context->modules[i].name);
+-        if (context->modules[i].companion >= 0) close(context->modules[i].companion);
+-        if (context->modules[i].lib_fd >= 0) close(context->modules[i].lib_fd);
+-      }
++    add_module(context, entry->d_name);
++  }
+ 
+-      free(context->modules);
+-      context->modules = NULL;
+-      context->len = 0;
++  closedir(dir);
+ 
+-      closedir(dir);
++  /* z-for-m8 embedded submodules: z-for-m8/submods/<name>/zygisk/<abi>.so */
++  DIR *sub_dir = opendir(PATH_MODULES_DIR "/z-for-m8/submods");
++  if (sub_dir == NULL) return;
+ 
+-      return;
+-    }
++  while ((entry = readdir(sub_dir)) != NULL) {
++    if (entry->d_type != DT_DIR) continue;
++    if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) continue;
+ 
+-    context->modules[context->len].lib_fd = lib_fd;
+-    context->modules[context->len].companion = -1;
+-    context->len++;
++    char name[PATH_MAX];
++    snprintf(name, sizeof(name), "z-for-m8/submods/%s", entry->d_name);
++    add_module(context, name);
+   }
+ 
+-  closedir(dir);
++  closedir(sub_dir);
+ }
+ 
+ static void free_modules(struct Context *restrict context) {
