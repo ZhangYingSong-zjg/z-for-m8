@@ -1,0 +1,462 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (c) 2025-2026 Seyud
+ * Device Faker: https://github.com/Seyud/device_faker
+ */
+
+:root {
+  /* ── 品牌色 ─────────────────────────────────────────── */
+  --primary: #0ea5e9;
+  --primary-light: #38bdf8;
+  --secondary: #8b5cf6;
+  --accent: #a855f7;
+  --accent-light: #c084fc;
+  --gradient-start: #0ea5e9;
+  --gradient-end: #a855f7;
+  /* 品牌色的低透明度派生：底栏滑块、选中态、按下态都用它，避免到处硬编码 rgba */
+  --primary-soft: rgba(14, 165, 233, 0.12);
+  --primary-soft-strong: rgba(14, 165, 233, 0.2);
+  --accent-soft: rgba(168, 85, 247, 0.12);
+
+  /* ── 语义色 ─────────────────────────────────────────── */
+  --success: #22c55e;
+  --warning: #f59e0b;
+  --danger: #ef4444;
+  --info: #3b82f6;
+
+  /* ── 表面与文字 ─────────────────────────────────────── */
+  --background: #f4f6f9;
+  --card-bg: #ffffff;
+  /* 卡片内的次级表面（图标块、列表项、代码块） */
+  --surface-muted: #f4f6f9;
+  --text: #1f2937;
+  --text-secondary: #6b7280;
+  --border: #e5e7eb;
+  --hover: rgba(148, 163, 184, 0.14);
+  --primary-color-light: rgba(14, 165, 233, 0.1);
+
+  /* ── 阴影（单一来源，卡片/弹窗/底栏都从这里取） ─────── */
+  --shadow: rgba(15, 23, 42, 0.06);
+  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
+  --shadow-md: 0 4px 14px rgba(15, 23, 42, 0.07);
+  --shadow-lg: 0 12px 40px rgba(15, 23, 42, 0.16);
+
+  /* ── 圆角 ───────────────────────────────────────────── */
+  --radius-sm: 0.5rem;
+  --radius-md: 0.75rem;
+  --radius-lg: 1rem;
+  --radius-xl: 1.25rem;
+
+  /* ── 焦点环 ─────────────────────────────────────────── */
+  --ring: 0 0 0 3px rgba(14, 165, 233, 0.35);
+
+  /*
+   * 宽屏（平板 / 折叠屏展开态 / 手机横屏 / 桌面窗口）适配的几个关键尺度：
+   * 内容列上限、弹窗上限。手机竖屏永远够不到，等于零影响。
+   */
+  --content-max-width: 60rem; /* 960px：双列卡片各约 460px */
+  --dialog-max-width: 46rem; /* 736px：双列表单各约 350px */
+}
+
+.dark {
+  --background: #0f172a;
+  --card-bg: #1e293b;
+  --surface-muted: #172033;
+  --text: #f3f4f6;
+  --text-secondary: #94a3b8;
+  --border: #334155;
+  --hover: rgba(148, 163, 184, 0.16);
+  --primary-color-light: rgba(14, 165, 233, 0.16);
+  --shadow: rgba(0, 0, 0, 0.4);
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.3);
+  --shadow-md: 0 4px 14px rgba(0, 0, 0, 0.35);
+  --shadow-lg: 0 12px 40px rgba(0, 0, 0, 0.55);
+  --ring: 0 0 0 3px rgba(56, 189, 248, 0.4);
+
+  /* Element Plus 深色模式变量覆盖 */
+}
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html,
+body {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  font-family:
+    'Roboto',
+    -apple-system,
+    BlinkMacSystemFont,
+    'Segoe UI',
+    sans-serif;
+  background: var(--background);
+  color: var(--text);
+  transition:
+    background-color 0.3s ease,
+    color 0.3s ease;
+  -webkit-tap-highlight-color: transparent;
+  touch-action: pan-y;
+  /* 为滚动条预留固定空间，防止出现/消失时页面跳动 */
+  scrollbar-gutter: stable;
+}
+
+#app {
+  height: 100%;
+  width: 100%;
+  /* 确保宽度稳定，不受滚动条影响 */
+  box-sizing: border-box;
+  scrollbar-gutter: stable;
+}
+
+/* 键盘可达性：按钮与自绘可点击元素共用一个焦点环（鼠标/触摸不触发）。
+ * 输入框不在此列 —— 它们由各自的容器负责焦点反馈，否则会出现「容器 + 输入框」双层焦点环。 */
+:where(a, button, [tabindex]):focus-visible {
+  outline: none;
+  box-shadow: var(--ring);
+}
+
+/* Chrome 83 不认 :focus-visible（86+），上面那条整条被丢弃，Android WebView 会回退到
+ * 默认的橙色焦点框（点一下底栏/行就出现）。miuix 组件自己用 ::after 表达按下与聚焦态，
+ * 这里只把它们的默认轮廓去掉。 */
+.m-navigation-bar__item:focus,
+.m-basic-component--clickable:focus,
+.m-button:focus,
+.m-icon-button:focus,
+.m-dropdown-preference:focus {
+  outline: none;
+}
+
+/* 强制主题切换时的样式重绘 */
+/* 滚动条样式 - 优化为不影响布局 */
+/* 全局滚动条隐藏 */
+::-webkit-scrollbar {
+  width: 0px;
+  height: 0px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: transparent;
+  border-radius: 0;
+}
+
+/* 确保所有元素滚动时不显示滚动条 */
+* {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+/* 恢复主内容区域滚动条但隐藏视觉效果 */
+.main-content {
+  scrollbar-width: thin;
+  -ms-overflow-style: auto;
+}
+
+.main-content::-webkit-scrollbar {
+  width: 0px;
+  height: 0px;
+}
+
+/* miuix 页面节奏（照 meta-hybrid_mount 的 theme.css）：
+   卡片自带 12px 内缩与 12px 间距，页面不要再加横向 padding 或 flex gap，否则每个沟槽会翻倍到 24px。
+   分组标题用 MiuixSmallTitle，它自带 8px 纵向内边距，不需要额外 margin。 */
+.page {
+  padding: 12px 0 0;
+}
+
+.card {
+  margin: 0 12px 12px;
+}
+
+.card-row {
+  display: flex;
+  gap: 12px;
+  margin: 0 12px 12px;
+}
+
+.grow {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+/* 列表网格：网格里的卡片不再带 .card 的外边距（会和 gap 叠加成 24px），
+   两侧内缩与沟槽统一由容器给 12px —— 与单卡页面的 .card 节奏一致。 */
+.card-grid {
+  display: grid;
+  box-sizing: border-box;
+  padding: 0 12px;
+  gap: 12px;
+}
+
+.card-grid > .card {
+  margin: 0;
+}
+
+/* 删除确认框样式 */
+.delete-confirm-box {
+  z-index: 3001 !important;
+}
+
+/* MessageBox 居中显示：overlay 用 flex 居中，wrapper 静态化，盒子自身去掉偏移 */
+
+/* MessageBox 头部优化 */
+
+/* 关闭按钮位置修复 */
+
+/* MessageBox 按钮样式优化 */
+
+/* 危险操作按钮（删除按钮）样式 */
+
+/* MessageBox 内容区域优化 */
+
+/* 深色模式下的 MessageBox 样式增强 */
+
+/* El Collapse 样式 - 在 dialog 内使用时覆盖 */
+
+/* 深色模式 */
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ * 宽屏适配（平板 / 折叠屏展开态 / 手机横屏 / 桌面窗口 / DeX）
+ *
+ * 现状是纯单列移动布局：所有页面满宽、弹窗 width="90%"，在 700dp+ 的宽度上
+ * 会被拉成"巨型手机"（卡片一行只有一个图标、表单输入框一米长）。
+ * 这里只做"收口"：内容列限宽居中、列表自动分列、表单双列、弹窗限宽。
+ * 逻辑层（滑页位移、手势、虚拟列表）一行未动——pageStage/page-track 仍占满
+ * 视口宽度，syncPageStageWidth 量到的宽度不变。
+ * ═══════════════════════════════════════════════════════════════════════════ */
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ * 共享视觉基元
+ *
+ * 卡片表面统一走 miuix 的 MiuixCard / MiuixSurface，这里只留 miuix 没有对应物的两种：
+ *   .empty-state    列表/网格的空态（图标 + 主文案 + 提示）
+ *   .badge          语义徽标（success / info / muted / danger）
+ * ═══════════════════════════════════════════════════════════════════════════ */
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.125rem 0.5rem;
+  border-radius: 999px;
+  font-size: 0.75rem;
+  font-weight: 500;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.badge--success {
+  background: rgba(34, 197, 94, 0.12);
+  color: #16a34a;
+}
+
+.badge--info {
+  background: rgba(59, 130, 246, 0.12);
+  color: #2563eb;
+}
+
+.badge--muted {
+  background: rgba(148, 163, 184, 0.14);
+  color: var(--text-secondary);
+}
+
+.badge--danger {
+  background: rgba(239, 68, 68, 0.12);
+  color: #dc2626;
+}
+
+.dark .badge--success {
+  color: #4ade80;
+}
+
+.dark .badge--info {
+  color: #60a5fa;
+}
+
+.dark .badge--danger {
+  color: #f87171;
+}
+
+.empty-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  padding: 3rem 1rem;
+  text-align: center;
+  /* 空态占满整行（列表在宽屏下是网格） */
+  grid-column: 1 / -1;
+}
+
+.empty-icon {
+  color: var(--text-secondary);
+  opacity: 0.3;
+  margin-bottom: 0.5rem;
+}
+
+.empty-text {
+  font-size: 1.0625rem;
+  font-weight: 500;
+  color: var(--text);
+}
+
+.empty-hint {
+  font-size: 0.875rem;
+  color: var(--text-secondary);
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ * 减弱动态效果：系统开了「减少动态效果」时，去掉位移/缩放类动画，
+ * 只保留淡入淡出与骨架屏（骨架屏是加载状态提示，不属于装饰性动效）。
+ * ═══════════════════════════════════════════════════════════════════════════ */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* miuix 主题：把 miuix-vue 的 --m-* 颜色 token 映射到本项目已有的设计变量。
+   .dark 与 miuix 的 .m-theme-dark 都挂在 <html> 上，var() 在声明元素上求值，所以深色自动跟随。
+   用 :root:root 压过 miuix 自带的 :root / .m-theme-dark（与打包顺序无关）。 */
+:root:root {
+  --m-color-primary: var(--primary);
+  --m-color-on-primary: #ffffff;
+  --m-color-primary-variant: var(--primary);
+  --m-color-on-primary-variant: var(--primary-light);
+  --m-color-primary-container: var(--primary);
+  --m-color-on-primary-container: #ffffff;
+
+  --m-color-secondary: var(--surface-muted);
+  --m-color-on-secondary: var(--text);
+  --m-color-secondary-variant: var(--surface-muted);
+  --m-color-on-secondary-variant: var(--text);
+  --m-color-secondary-container: var(--surface-muted);
+  --m-color-on-secondary-container: var(--text-secondary);
+  --m-color-secondary-container-variant: var(--surface-muted);
+  --m-color-on-secondary-container-variant: var(--text-secondary);
+
+  --m-color-tertiary-container: var(--primary-color-light);
+  --m-color-on-tertiary-container: var(--primary);
+  --m-color-tertiary-container-variant: var(--primary-color-light);
+
+  --m-color-background: var(--card-bg);
+  --m-color-on-background: var(--text);
+  --m-color-on-background-variant: var(--text-secondary);
+
+  --m-color-surface: var(--background);
+  --m-color-on-surface: var(--text);
+  --m-color-surface-variant: var(--card-bg);
+  --m-color-on-surface-secondary: var(--text-secondary);
+  --m-color-on-surface-variant-summary: var(--text-secondary);
+  --m-color-on-surface-variant-actions: var(--text-secondary);
+  --m-color-surface-container: var(--card-bg);
+  --m-color-on-surface-container: var(--text);
+  --m-color-on-surface-container-variant: var(--text-secondary);
+  --m-color-surface-container-high: var(--surface-muted);
+  --m-color-on-surface-container-high: var(--text-secondary);
+  --m-color-surface-container-highest: var(--surface-muted);
+  --m-color-on-surface-container-highest: var(--text);
+
+  --m-color-outline: var(--border);
+  --m-color-divider-line: var(--border);
+  --m-color-window-dimming: rgba(15, 23, 42, 0.45);
+
+  --m-color-error: var(--danger);
+  --m-color-on-error: #ffffff;
+  --m-color-error-container: rgba(239, 68, 68, 0.12);
+  --m-color-on-error-container: var(--danger);
+
+  --m-color-disabled-primary: var(--border);
+  --m-color-disabled-on-primary: var(--text-secondary);
+  --m-color-disabled-primary-button: var(--border);
+  --m-color-disabled-on-primary-button: var(--text-secondary);
+  --m-color-disabled-secondary: var(--surface-muted);
+  --m-color-disabled-on-secondary: var(--text-secondary);
+  --m-color-disabled-secondary-variant: var(--surface-muted);
+  --m-color-disabled-on-secondary-variant: var(--text-secondary);
+  --m-color-disabled-on-surface: var(--text-secondary);
+
+  /* miuix 只带 --m-radius-md / -full，补上本项目在用的小圆角 */
+  --m-radius-sm: 0.75rem;
+  --m-radius-xs: 0.5rem;
+}
+
+/* 弹窗遮罩：恢复毛玻璃（原来各弹窗靠 overlay-class 加 blur，miuix 默认只压暗）。
+   遮罩自身的透明度改恒定 1：miuix 原本用 opacity 0→1 淡入，淡入途中毛玻璃跟着半透明，
+   底下的字会透出来闪一下；恒不透明后一开始就是完整的模糊 + 压暗，弹窗内容照常缩放/滑入。
+   退场时内容仍走 260ms 退场动画，遮罩随 AnimatePresence 一起移除。 */
+.m-dialog__backdrop {
+  -webkit-backdrop-filter: blur(12px) saturate(120%);
+  backdrop-filter: blur(12px) saturate(120%);
+  background-color: var(--m-color-window-dimming);
+  padding: calc(12px + var(--safe-area-inset-top, 0px)) calc(12px + var(--safe-area-inset-right, 0px))
+    calc(12px + var(--safe-area-inset-bottom, 0px)) calc(12px + var(--safe-area-inset-left, 0px));
+  opacity: 1 !important;
+  transition:
+    background-color 0.18s ease,
+    -webkit-backdrop-filter 0.18s ease,
+    backdrop-filter 0.18s ease;
+}
+
+/* 退场：AppDialog 给正在关闭的那个遮罩打上 is-leaving。不能动 backdrop 的 opacity ——
+   弹窗内容就嵌在 backdrop 里，opacity 会把内容一起瞬间抹掉（退场动画看起来就没了）。
+   只淡出遮罩自己的压暗与模糊，内容照常播它自己的滑出/缩放退场。 */
+.m-dialog__backdrop.is-leaving {
+  background-color: transparent;
+  -webkit-backdrop-filter: blur(0px) saturate(100%);
+  backdrop-filter: blur(0px) saturate(100%);
+}
+
+/* miuix 弹窗：限宽 + 关闭按钮定位基准。
+   小屏置底形态在 miuix 里只写了 calc(100dvh - 24px)，83 不认 dvh，那条在解析期就被丢弃，
+   弹窗等于没有限高。这里补一条字面量 vh 兜底。
+   成对声明里不能带 var()：声明只要含 var()，浏览器就无法在解析期判定合法性，后置的 dvh
+   那条会先赢下层叠，等到计算值阶段 83 不认 dvh，整条属性变成无效值（max-height: none），
+   不会回退到前面的 vh —— 弹窗会顶出屏幕、标题和页签点不到。 */
+body .m-dialog__content {
+  position: relative;
+  width: min(92vw, var(--dialog-max-width, 46rem));
+  max-width: 100%;
+  /* 底部内边距交给 .dialog-footer 自己带：弹窗整体滚动时，内容会从 sticky
+     footer 下方的 padding 区域透出来，等于 footer 盖不住底部那一条。 */
+  padding-bottom: 0;
+}
+
+body .m-dialog__content--bottom {
+  max-height: calc(
+    100vh - 24px - var(--safe-area-inset-top, 0px) - var(--safe-area-inset-bottom, 0px)
+  );
+}
+
+/* miuix 弹窗没有 closeable，标题栏右上角自己放一个 */
+.dialog-close {
+  position: absolute;
+  top: 0.75rem;
+  right: 0.75rem;
+  z-index: 1;
+}
+
+/* 长表单弹窗的底部按钮：miuix 弹窗整体滚动，按钮用 sticky 留在可见处。
+   弹窗去掉了底部内边距，footer 自己带 24px，背景铺满到弹窗底边。 */
+.dialog-footer {
+  position: sticky;
+  bottom: 0;
+  display: flex;
+  justify-content: flex-end;
+  gap: 0.75rem;
+  padding: 0.75rem 0 24px;
+  background: var(--m-color-background);
+}

@@ -1,0 +1,97 @@
+name: Build z-for-m8 Module
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'Cargo.*'
+      - 'build.rs'
+      - 'aidl/**'
+      - 'device_faker_cli/**'
+      - 'module/**'
+      - 'webui/**'
+      - 'xtask/**'
+      - 'pack_module.py'
+      - '.github/workflows/build.yml'
+  pull_request:
+    paths:
+      - 'src/**'
+      - 'Cargo.*'
+      - 'build.rs'
+      - 'aidl/**'
+      - 'device_faker_cli/**'
+      - 'module/**'
+      - 'webui/**'
+      - 'xtask/**'
+      - 'pack_module.py'
+      - '.github/workflows/build.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-z-for-m8-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Update module.prop version info
+        run: |
+          SHORT_HASH=$(git rev-parse --short HEAD)
+          TODAY=$(TZ='Asia/Shanghai' date +%Y%m%d)
+          RUN_NUMBER=${{ github.run_number }}
+          sed -i "s/^version=.*/version=v1.7.0 (${RUN_NUMBER}-${SHORT_HASH}-build)/" module/module.prop
+          sed -i "s/^versionCode=.*/versionCode=${TODAY}/" module/module.prop
+
+      - name: Setup Android NDK
+        uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: r30
+          add-to-path: true
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rust-src
+          toolchain: nightly
+          targets: aarch64-linux-android
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 'lts/*'
+          cache: 'npm'
+          cache-dependency-path: webui/package-lock.json
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-multilib
+          cargo install cargo-ndk --locked
+
+      - name: Type check webui
+        run: |
+          cd webui
+          npm ci
+          npm run type-check
+
+      - name: Build z-for-m8
+        run: |
+          cargo run --package xtask -- build -r
+
+      - name: Upload module artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: z-for-m8-module
+          path: output/device_faker-(release).zip
+          if-no-files-found: error

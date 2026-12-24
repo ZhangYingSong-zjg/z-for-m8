@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <meta name="theme-color" content="#f2f9ff" id="theme-color">
+  <title>Device Faker Manager</title>
+  <link rel="stylesheet" href="https://mui.kernelsu.org/internal/insets.css">
+  <script>
+    (() => {
+      const SETTINGS_KEY = 'device_faker_settings'
+      const DARK_THEME_COLOR = '#0f172a'
+      const LIGHT_THEME_COLOR = '#f4f6f9'
+      const DARK_BACKGROUND = '#0f172a'
+      const LIGHT_BACKGROUND = '#f4f6f9'
+
+      const root = document.documentElement
+      const themeMeta = document.getElementById('theme-color')
+
+      const resolveStoredTheme = () => {
+        try {
+          const raw = window.localStorage.getItem(SETTINGS_KEY)
+          if (!raw) {
+            return 'system'
+          }
+
+          const parsed = JSON.parse(raw)
+          const theme = parsed?.theme
+          return theme === 'light' || theme === 'dark' || theme === 'system'
+            ? theme
+            : 'system'
+        } catch {
+          return 'system'
+        }
+      }
+
+      const theme = resolveStoredTheme()
+      const prefersDark =
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(prefers-color-scheme: dark)').matches
+      const isDark = theme === 'dark' || (theme === 'system' && prefersDark)
+
+      root.classList.toggle('dark', isDark)
+      root.dataset.theme = isDark ? 'dark' : 'light'
+      root.style.colorScheme = isDark ? 'dark' : 'light'
+      root.style.backgroundColor = isDark ? DARK_BACKGROUND : LIGHT_BACKGROUND
+
+      if (themeMeta) {
+        themeMeta.setAttribute('content', isDark ? DARK_THEME_COLOR : LIGHT_THEME_COLOR)
+      }
+
+      const applyBodyBackground = () => {
+        if (!document.body) {
+          return
+        }
+
+        document.body.style.margin = '0'
+        document.body.style.backgroundColor = isDark ? DARK_BACKGROUND : LIGHT_BACKGROUND
+
+        const app = document.getElementById('app')
+        if (app) {
+          app.style.minHeight = '100vh'
+          app.style.backgroundColor = isDark ? DARK_BACKGROUND : LIGHT_BACKGROUND
+        }
+      }
+
+      if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', applyBodyBackground, { once: true })
+      } else {
+        applyBodyBackground()
+      }
+
+      // flex gap 要 Chrome 84，WebView 83 上整条声明失效。探测不到就挂上 no-flex-gap，
+      // 让构建期生成的 margin 回退生效；现代浏览器量出来是 1px，类名不会被加上。
+      const detectFlexGap = () => {
+        const probe = document.createElement('div')
+        probe.style.cssText =
+          'display:flex;flex-direction:column;row-gap:1px;position:absolute;visibility:hidden;top:0;left:0'
+        probe.appendChild(document.createElement('div'))
+        probe.appendChild(document.createElement('div'))
+        document.body.appendChild(probe)
+        if (probe.getBoundingClientRect().height !== 1) {
+          root.classList.add('no-flex-gap')
+        }
+        probe.remove()
+      }
+
+      if (document.body) {
+        detectFlexGap()
+      } else {
+        document.addEventListener('DOMContentLoaded', detectFlexGap, { once: true })
+      }
+    })()
+  </script>
+</head>
+<body style="margin: 0; background: #f4f6f9;">
+  <div id="app"></div>
+  <script type="module" src="/src/main.ts"></script>
+</body>
+</html>

@@ -1,0 +1,67 @@
+[workspace]
+members = ["xtask"]
+exclude = ["device_faker_cli"]
+
+[package]
+name = "device_faker"
+version = "1.7.0"
+edition = "2024"
+authors = ["Seyud"]
+
+[dependencies]
+anyhow = { version = "1.0.102", default-features = false }
+jni = { version = "0.22", default-features = false }
+log = { version = "^0.4", default-features = false }
+serde = { version = "1.0.228", features = ["derive", "std"] }
+# preserve_order：templates 表按 config.toml 的书写顺序解析（底层 IndexMap），
+# 使「同一包名被多个模板声明」时命中结果确定（书写顺序靠前者胜），
+# 而不是 Rust HashMap 的进程级随机迭代顺序。
+# fast_hash：preserve_order 下 toml 的 Map 用 foldhash::fast::RandomState 代替
+# std::collections::hash_map::RandomState。std 的 RandomState 会访问 std 的
+# thread_local!(KEYS)（Android 上即 pthread_key_create，析构位于本模块）；
+# 模块 DlCloseModuleLibrary 卸载后该析构悬空。toml 对 foldhash 关掉了默认 feature（无 std），
+# 所以 foldhash 的每哈希器种子走 AtomicUsize、不碰 TLS。别删 fast_hash，
+# 也别让其它依赖把 foldhash 的 std feature 打开。
+toml = { version = "1.0", features = ["parse", "preserve_order", "fast_hash"] }
+indexmap = { version = "2.13", features = ["serde"] }
+zygisk-api = { git = "https://github.com/Seyud/zygisk-api-rs.git" }
+serde_json = "1.0.149"
+# 系统调用走 rustix：失败返回 Result，没有 MAP_FAILED / -1 这类容易漏判的哨兵值，
+# fd 由 OwnedFd 管理。只开用得到的 feature。
+# 注意：**libc crate 仍在依赖树里**——rustix 在 android 目标上用的是它的 libc 后端
+# （build.rs：`os != "linux"` 即选 libc 后端，只有纯 linux 目标才走 linux_raw 裸 syscall），
+# memmap2 / prop-rs-android / zygisk-api 也各自直接依赖 libc。本 crate 自己不再写
+# `libc::`，但二进制并没有甩掉 libc。
+# dlsym / kill(pid, 0) / pidfd_open / localtime_r 这几个 rustix 在 android 上不提供，
+# 见 src/sys.rs 的 extern 声明。
+rustix = { version = "1.1", default-features = false, features = [
+    "std",
+    "mm",      # mmap / mprotect / munmap（属性区私有副本）
+    "event",   # inotify / epoll / eventfd（配置热加载、会话死亡监视）
+    "fs",      # inotify 的 add_watch 在 fs 下
+    "process", # pidfd_open / prctl(PR_SET_VMA_ANON_NAME) / waitpid
+] }
+prop-rs-android = { git = "https://github.com/KernelSU2/ksu_props", rev = "f5c0e7385634e417092aee53611d9447033045de" }
+# 模块侧 context 路由直接用 prop-rs 的 PropertyContext（纯解析、无 HashMap/TLS）；
+# 不走 prop_rs_android::sys_prop::init()（其 CachedPropertyContext.area_cache 的
+# HashMap::new() 会触发 std RandomState 的 thread_local KEYS → pthread_key 析构残留）。
+prop-rs = { git = "https://github.com/KernelSU2/ksu_props", rev = "f5c0e7385634e417092aee53611d9447033045de" }
+memmap2 = "0.9.11"
+# 前台 UidObserver：root binder 注册 ActivityManager.registerUidObserver，
+# 事件驱动接收 PROCESS_STATE_TOP 变化。
+rsbinder = { version = "0.11", features = ["android_10_plus"] }
+
+[build-dependencies]
+rsbinder-aidl = "0.11"
+
+[lib]
+name = "zygisk"
+crate-type = ["cdylib"]
+
+[profile.release]
+panic = "abort"
+lto = "fat"
+opt-level = 3
+strip = true
+codegen-units = 1
+overflow-checks = false
