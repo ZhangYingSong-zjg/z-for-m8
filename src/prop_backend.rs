@@ -175,7 +175,15 @@ impl PropBackend {
         Ok(BACKEND.get_or_init(|| b))
     }
 
+    /// 运行期解析 bionic 属性后端（仅 64 位 ARM：指令解码按 AArch64 编写）。
+    /// 32 位 ARM 直接返回 Err，由调用方安全降级到原地 COW。
+    #[cfg(not(target_arch = "aarch64"))]
+    pub fn resolve() -> anyhow::Result<Self> {
+        bail!("prop backend private-copy is only implemented for aarch64; using in-place COW");
+    }
+
     /// 运行期解析 bionic 属性后端。失败时返回 `Err`，调用方应降级。
+    #[cfg(target_arch = "aarch64")]
     pub fn resolve() -> anyhow::Result<Self> {
         // maps 文本留在栈上，`maps` 里的所有字段都借用它。
         let maps_text = std::fs::read_to_string(procmaps::SELF_MAPS).unwrap_or_default();

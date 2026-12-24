@@ -62,7 +62,7 @@ jobs:
         with:
           components: rust-src
           toolchain: nightly
-          targets: aarch64-linux-android
+          targets: aarch64-linux-android,armv7-linux-androideabi
 
       - name: Install build dependencies
         run: |
