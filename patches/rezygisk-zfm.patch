@@ -7,7 +7,7 @@ index 984c82d..2074a56 100644
  };
  
 -#define TMP_PATH "/data/adb/rezygisk"
-+#define TMP_PATH "/mnt/z-for-m8/run"
++#define TMP_PATH "/data/local/z-for-m8/run"
  
  static inline const char *rezygiskd_get_path() {
    return TMP_PATH;
@@ -20,7 +20,7 @@ index aa2136a..4a2fabd 100644
  
    struct stat self_stat;
 -  if (stat("/data/adb/modules/rezygisk/lib" LP_SELECT("", "64") "/libzygisk.so", &self_stat) != 0) {
-+  if (stat("/mnt/z-for-m8/lib" LP_SELECT("", "64") "/libzygisk.so", &self_stat) != 0) {
++  if (stat("/data/local/z-for-m8/lib" LP_SELECT("", "64") "/libzygisk.so", &self_stat) != 0) {
      PLOGE("Failed to stat self library");
  
      return;
@@ -33,7 +33,7 @@ index 9eca6a0..0783127 100644
        .perms = PROT_READ,
        .is_private = true,
 -      .path = strdup("/data/adb/modules/rezygisk/lib" LP_SELECT("", "64") "/libzygisk.so")
-+      .path = strdup("/mnt/z-for-m8/lib" LP_SELECT("", "64") "/libzygisk.so")
++      .path = strdup("/data/local/z-for-m8/lib" LP_SELECT("", "64") "/libzygisk.so")
      };
      if (!maps->maps[maps->length - 1].path) {
        LOGE("Failed to duplicate path for ReZygisk");
@@ -86,7 +86,7 @@ index b385e4d..e85c1d4 100644
  
    if (STOPPED_WITH(SIGSTOP, PTRACE_EVENT_STOP)) {
 -    char *lib_path = "/data/adb/modules/rezygisk/lib" LP_SELECT("", "64") "/libzygisk.so";
-+    char *lib_path = "/mnt/z-for-m8/lib" LP_SELECT("", "64") "/libzygisk.so";
++    char *lib_path = "/data/local/z-for-m8/lib" LP_SELECT("", "64") "/libzygisk.so";
      if (!inject_on_main(pid, lib_path, libc_init_resolved, libc_init_got_slot, tango_flag)) {
        LOGE("failed to inject");
  
@@ -99,7 +99,7 @@ index 4d45f6f..8f6bb8f 100644
  
  #define PATH_MODULES_DIR "/data/adb/modules"
 -#define TMP_PATH "/data/adb/rezygisk"
-+#define TMP_PATH "/mnt/z-for-m8/run"
++#define TMP_PATH "/data/local/z-for-m8/run"
  #define CONTROLLER_SOCKET TMP_PATH "/init_monitor"
  #define PATH_CP_NAME TMP_PATH "/" LP_SELECT("cp32.sock", "cp64.sock")
 -#define ZYGISKD_FILE PATH_MODULES_DIR "/rezygisk/bin/zygiskd" LP_SELECT("32", "64")

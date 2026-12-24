@@ -3,6 +3,8 @@ typeattribute zygisk_file mlstrustedobject
 allow zygote zygisk_file sock_file {read write}
 
 allow zygote magisk lnk_file read
+allow zygote system_data_root_file dir search
+allow zygote system_data_file dir search
 allow zygote unlabeled file {read open}
 allow zygote zygote capability sys_chroot
 
