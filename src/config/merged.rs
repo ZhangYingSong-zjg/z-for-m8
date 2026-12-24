@@ -297,7 +297,7 @@ impl MergedAppConfig {
         self.custom_props
             .as_ref()
             .and_then(|props| props.get("ro.serialno"))
-            .filter(|value| has_profile_value(value))
+            .filter(|value| !value.is_empty())
             .cloned()
     }
 

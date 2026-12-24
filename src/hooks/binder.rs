@@ -1672,7 +1672,7 @@ pub(super) fn install(
     let needs = hook_cfg.android_id.is_some()
         || hook_cfg.serial.is_some()
         || hook_cfg.ram_gb.is_some()
-        || hook_cfg.location.is_some()
+        || (hook_cfg.latitude.is_some() && hook_cfg.longitude.is_some())
         || hook_cfg.wifi_mac.is_some()
         || hook_cfg.wifi_ssid.is_some()
         || hook_cfg.wifi_bssid.is_some()
