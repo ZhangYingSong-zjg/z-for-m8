@@ -81,6 +81,8 @@ pub struct DeviceTemplate {
     #[serde(default)]
     pub android_id: Option<String>,
     #[serde(default)]
+    pub imei: Option<String>,
+    #[serde(default)]
     pub wifi_mac: Option<String>,
     #[serde(default)]
     pub bluetooth_mac: Option<String>,
@@ -180,6 +182,8 @@ pub struct AppConfig {
     pub serial: Option<String>,
     #[serde(default)]
     pub android_id: Option<String>,
+    #[serde(default)]
+    pub imei: Option<String>,
     #[serde(default)]
     pub wifi_mac: Option<String>,
     #[serde(default)]

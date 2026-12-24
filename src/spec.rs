@@ -139,6 +139,7 @@ fn app_table(merged: &MergedAppConfig, package: &str) -> toml::Value {
     push_opt(&mut app, "gpu_gl_version", &merged.gpu_gl_version);
     push_opt(&mut app, "serial", &merged.serial);
     push_opt(&mut app, "android_id", &merged.android_id);
+    push_opt(&mut app, "imei", &merged.imei);
     push_opt(&mut app, "wifi_mac", &merged.wifi_mac);
     push_opt(&mut app, "bluetooth_mac", &merged.bluetooth_mac);
     push_opt(&mut app, "oaid", &merged.oaid);

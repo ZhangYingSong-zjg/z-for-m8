@@ -101,7 +101,8 @@ emit_app_block() {
         -v android_id="$ID_ANDROID_ID" -v wifi_mac="$ID_WIFI_MAC" \
         -v wifi_ssid="$ID_WIFI_SSID" -v wifi_bssid="$ID_WIFI_BSSID" \
         -v ip_address="$ID_IP_ADDRESS" -v timezone="$ID_TIMEZONE" \
-        -v latitude="$ID_LATITUDE" -v longitude="$ID_LONGITUDE" '
+        -v latitude="$ID_LATITUDE" -v longitude="$ID_LONGITUDE" \
+        -v imei="$ID_IMEI" -v bluetooth_mac="$ID_BLUETOOTH_MAC" -v oaid="$ID_OAID" '
         function begin_main() { in_main = 0; in_packages = 0; main_n = 0; props_n = 0 }
         /^\[templates\.[A-Za-z0-9_]+\][[:space:]]*$/ {
             s = $0
@@ -133,10 +134,11 @@ emit_app_block() {
                 }
                 # 这些按 App 随机生成的身份/环境字段不允许从模板带过来，避免重复键
                 if ($0 ~ /^serial[[:space:]]*=/ || $0 ~ /^android_id[[:space:]]*=/ || \
-                    $0 ~ /^wifi_mac[[:space:]]*=/ || $0 ~ /^wifi_ssid[[:space:]]*=/ || \
-                    $0 ~ /^wifi_bssid[[:space:]]*=/ || $0 ~ /^ip_address[[:space:]]*=/ || \
-                    $0 ~ /^timezone[[:space:]]*=/ || $0 ~ /^latitude[[:space:]]*=/ || \
-                    $0 ~ /^longitude[[:space:]]*=/) next
+                    $0 ~ /^imei[[:space:]]*=/ || $0 ~ /^bluetooth_mac[[:space:]]*=/ || \
+                    $0 ~ /^oaid[[:space:]]*=/ || $0 ~ /^wifi_mac[[:space:]]*=/ || \
+                    $0 ~ /^wifi_ssid[[:space:]]*=/ || $0 ~ /^wifi_bssid[[:space:]]*=/ || \
+                    $0 ~ /^ip_address[[:space:]]*=/ || $0 ~ /^timezone[[:space:]]*=/ || \
+                    $0 ~ /^latitude[[:space:]]*=/ || $0 ~ /^longitude[[:space:]]*=/) next
                 main[++main_n] = $0
                 next
             }
@@ -155,7 +157,10 @@ emit_app_block() {
             for (i = 1; i <= main_n; i++) print main[i]
             if (serial != "") print "serial = \"" serial "\""
             if (android_id != "") print "android_id = \"" android_id "\""
+            if (imei != "") print "imei = \"" imei "\""
             if (wifi_mac != "") print "wifi_mac = \"" wifi_mac "\""
+            if (bluetooth_mac != "") print "bluetooth_mac = \"" bluetooth_mac "\""
+            if (oaid != "") print "oaid = \"" oaid "\""
             if (wifi_ssid != "") print "wifi_ssid = \"" wifi_ssid "\""
             if (wifi_bssid != "") print "wifi_bssid = \"" wifi_bssid "\""
             if (ip_address != "") print "ip_address = \"" ip_address "\""
@@ -189,7 +194,8 @@ verify_result() {
         -v want_aid="$ID_ANDROID_ID" -v want_wifi="$ID_WIFI_MAC" \
         -v want_ssid="$ID_WIFI_SSID" -v want_bssid="$ID_WIFI_BSSID" \
         -v want_ip="$ID_IP_ADDRESS" -v want_tz="$ID_TIMEZONE" \
-        -v want_lat="$ID_LATITUDE" -v want_lon="$ID_LONGITUDE" '
+        -v want_lat="$ID_LATITUDE" -v want_lon="$ID_LONGITUDE" \
+        -v want_imei="$ID_IMEI" -v want_bt="$ID_BLUETOOTH_MAC" -v want_oaid="$ID_OAID" '
         function val(line, s) {
             s = line
             sub(/^[^=]*=[[:space:]]*/, "", s)
@@ -199,7 +205,7 @@ verify_result() {
         }
         function reset_app() {
             in_app = 0; app_pkg = ""; app_tpl = ""; app_model = ""; app_fp = ""; app_dpi = ""
-            app_ser = ""; app_aid = ""; app_wifi = ""; app_ssid = ""; app_bssid = ""
+            app_ser = ""; app_aid = ""; app_imei = ""; app_bt = ""; app_oaid = ""; app_wifi = ""; app_ssid = ""; app_bssid = ""
             app_ip = ""; app_tz = ""; app_lat = ""; app_lon = ""
             in_app_props = 0; c1 = 0; c2 = 0; ok1 = 0; ok2 = 0
         }
@@ -207,7 +213,7 @@ verify_result() {
             if (in_app && app_pkg == pkg) {
                 app_count++
                 got_tpl = app_tpl; got_model = app_model; got_fp = app_fp; got_dpi = app_dpi
-                got_ser = app_ser; got_aid = app_aid; got_wifi = app_wifi; got_ssid = app_ssid
+                got_ser = app_ser; got_aid = app_aid; got_imei = app_imei; got_bt = app_bt; got_oaid = app_oaid; got_wifi = app_wifi; got_ssid = app_ssid
                 got_bssid = app_bssid; got_ip = app_ip; got_tz = app_tz
                 got_lat = app_lat; got_lon = app_lon
                 got_c1 = c1; got_c2 = c2; got_ok1 = ok1; got_ok2 = ok2
@@ -276,7 +282,10 @@ verify_result() {
             else if ($0 ~ /^dpi[[:space:]]*=/) { app_dpi = val($0) }
             else if ($0 ~ /^serial[[:space:]]*=/) { app_ser = val($0) }
             else if ($0 ~ /^android_id[[:space:]]*=/) { app_aid = val($0) }
+            else if ($0 ~ /^imei[[:space:]]*=/) { app_imei = val($0) }
             else if ($0 ~ /^wifi_mac[[:space:]]*=/) { app_wifi = val($0) }
+            else if ($0 ~ /^bluetooth_mac[[:space:]]*=/) { app_bt = val($0) }
+            else if ($0 ~ /^oaid[[:space:]]*=/) { app_oaid = val($0) }
             else if ($0 ~ /^wifi_ssid[[:space:]]*=/) { app_ssid = val($0) }
             else if ($0 ~ /^wifi_bssid[[:space:]]*=/) { app_bssid = val($0) }
             else if ($0 ~ /^ip_address[[:space:]]*=/) { app_ip = val($0) }
@@ -328,6 +337,9 @@ verify_result() {
                     if (got_ser != ser) bad = 1
                 }
                 if (want_aid != "" && got_aid != want_aid) bad = 1
+                if (want_imei != "" && got_imei != want_imei) bad = 1
+                if (want_bt != "" && got_bt != want_bt) bad = 1
+                if (want_oaid != "" && got_oaid != want_oaid) bad = 1
                 if (want_wifi != "" && got_wifi != want_wifi) bad = 1
                 if (want_ssid != "" && got_ssid != want_ssid) bad = 1
                 if (want_bssid != "" && got_bssid != want_bssid) bad = 1
@@ -457,6 +469,9 @@ edit_config() {
 }
 
 ID_ANDROID_ID=""
+ID_IMEI=""
+ID_BLUETOOTH_MAC=""
+ID_OAID=""
 ID_WIFI_MAC=""
 ID_WIFI_SSID=""
 ID_WIFI_BSSID=""
@@ -486,7 +501,7 @@ case "$cmd" in
         [ -n "$res" ] && echo "$res" || echo "none"
         ;;
     apply)
-        [ -n "${2:-}" ] && [ -n "${3:-}" ] || die "用法: spoofctl apply <package> <template> [seed] [serial] [android_id] [wifi_mac] [wifi_ssid] [wifi_bssid] [ip_address] [timezone] [latitude] [longitude]"
+        [ -n "${2:-}" ] && [ -n "${3:-}" ] || die "用法: spoofctl apply <package> <template> [seed] [serial] [android_id] [wifi_mac] [wifi_ssid] [wifi_bssid] [ip_address] [timezone] [latitude] [longitude] [imei] [bluetooth_mac] [oaid]"
         pkg="$2"
         tpl="$3"
         seed="${4:-}"
@@ -499,6 +514,9 @@ case "$cmd" in
         ID_TIMEZONE="${11:-}"
         ID_LATITUDE="${12:-}"
         ID_LONGITUDE="${13:-}"
+        ID_IMEI="${14:-}"
+        ID_BLUETOOTH_MAC="${15:-}"
+        ID_OAID="${16:-}"
         echo "$pkg" | grep -Eq '^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)+$' || die "包名不合法"
         template_exists "$tpl" || die "模板不存在: $tpl"
         if [ -n "$serial" ]; then
@@ -507,11 +525,29 @@ case "$cmd" in
         if [ -n "$ID_ANDROID_ID" ]; then
             echo "$ID_ANDROID_ID" | grep -Eq '^[0-9a-f]{16}$' || die "android_id 格式应为 16 位小写十六进制"
         fi
-        for _mac in "$ID_WIFI_MAC" "$ID_WIFI_BSSID"; do
+        for _mac in "$ID_WIFI_MAC" "$ID_WIFI_BSSID" "$ID_BLUETOOTH_MAC"; do
             if [ -n "$_mac" ]; then
                 echo "$_mac" | grep -Eq '^([0-9a-f]{2}:){5}[0-9a-f]{2}$' || die "MAC 格式不合法: $_mac"
             fi
         done
+        if [ -n "$ID_IMEI" ]; then
+            echo "$ID_IMEI" | grep -Eq '^[0-9]{15}$' || die "IMEI 格式应为 15 位数字"
+            echo "$ID_IMEI" | awk '
+                {
+                    s = $0
+                    sum = 0
+                    for (i = 1; i <= 15; i++) {
+                        d = substr(s, 16 - i, 1) + 0
+                        if (i % 2 == 0) { d *= 2; if (d > 9) d -= 9 }
+                        sum += d
+                    }
+                    exit !(sum % 10 == 0)
+                }
+            ' || die "IMEI 校验位不合法"
+        fi
+        if [ -n "$ID_OAID" ]; then
+            echo "$ID_OAID" | grep -Eiq '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' || die "OAID 格式应为 UUID"
+        fi
         if [ -n "$ID_WIFI_SSID" ]; then
             echo "$ID_WIFI_SSID" | grep -Eq '^[A-Za-z0-9_.-]{1,32}$' || die "wifi_ssid 格式不合法（仅允许字母数字 _ . -，最长32）"
         fi
@@ -529,7 +565,7 @@ case "$cmd" in
         check_coord longitude "$ID_LONGITUDE" -180 180
         edit_config apply "$pkg" "$tpl" "$serial"
         am force-stop "$pkg" >/dev/null 2>&1
-        echo "applied $pkg -> $tpl seed=${seed:-none} serial=${serial:-none} android_id=${ID_ANDROID_ID:-none} wifi_mac=${ID_WIFI_MAC:-none} ssid=${ID_WIFI_SSID:-none} ip=${ID_IP_ADDRESS:-none} tz=${ID_TIMEZONE:-none} scope=app"
+        echo "applied $pkg -> $tpl seed=${seed:-none} serial=${serial:-none} android_id=${ID_ANDROID_ID:-none} imei=${ID_IMEI:-none} bt_mac=${ID_BLUETOOTH_MAC:-none} oaid=${ID_OAID:-none} wifi_mac=${ID_WIFI_MAC:-none} ssid=${ID_WIFI_SSID:-none} ip=${ID_IP_ADDRESS:-none} tz=${ID_TIMEZONE:-none} scope=app"
         ;;
     remove|restore)
         [ -n "${2:-}" ] || die "用法: spoofctl remove <package>"
@@ -541,7 +577,7 @@ case "$cmd" in
         exit 0
         ;;
     *)
-        echo "用法: spoofctl {templates|current <pkg>|apply <pkg> <tpl> [seed] [serial] [android_id] [wifi_mac] [wifi_ssid] [wifi_bssid] [ip_address] [timezone] [latitude] [longitude]|remove <pkg>}" >&2
+        echo "用法: spoofctl {templates|current <pkg>|apply <pkg> <tpl> [seed] [serial] [android_id] [wifi_mac] [wifi_ssid] [wifi_bssid] [ip_address] [timezone] [latitude] [longitude] [imei] [bluetooth_mac] [oaid]|remove <pkg>}" >&2
         exit 2
         ;;
 esac

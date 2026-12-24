@@ -41,6 +41,7 @@ pub(super) struct BinderConfig {
     pub force_wifi: bool,
     pub android_id: Option<String>,
     pub serial: Option<String>,
+    pub imei: Option<String>,
     pub ram_gb: Option<u32>,
     pub location: Option<(f64, f64)>,
     pub wifi_mac: Option<String>,
@@ -57,6 +58,7 @@ enum ServiceKind {
     Location,
     Wifi,
     DeviceIdentifiers,
+    Telephony,
     Other,
 }
 
@@ -78,6 +80,7 @@ enum MethodAction {
     GetLastLocation,
     GetWifiConnectionInfo,
     DeviceSerial,
+    Imei,
 }
 
 static BINDER_CFG: OnceLock<BinderConfig> = OnceLock::new();
@@ -258,6 +261,11 @@ unsafe extern "C" fn hooked_transact_native(
                         replace_string_reply(jenv, &reply_obj, serial, true);
                     }
                 }
+                MethodAction::Imei => {
+                    if let Some(ref imei) = cfg.imei {
+                        replace_string_reply(jenv, &reply_obj, imei, true);
+                    }
+                }
                 MethodAction::None => {}
             }
             Ok(())
@@ -344,6 +352,7 @@ fn classify_proxy(jenv: &mut Env, proxy: &JObject) -> ServiceKind {
         "android.location.ILocationManager" => ServiceKind::Location,
         "android.net.wifi.IWifiManager" => ServiceKind::Wifi,
         "android.os.IDeviceIdentifiersPolicyService" => ServiceKind::DeviceIdentifiers,
+        "com.android.internal.telephony.ITelephony" => ServiceKind::Telephony,
         _ => ServiceKind::Other,
     };
 
@@ -416,6 +425,15 @@ fn fallback_tx_name(
                 "getSerialForPackage",
             ),
         ],
+        ServiceKind::Telephony => &[
+            (jni_str!("TRANSACTION_getImeiForSlot"), "getImeiForSlot"),
+            (
+                jni_str!("TRANSACTION_getDeviceIdWithFeature"),
+                "getDeviceIdWithFeature",
+            ),
+            (jni_str!("TRANSACTION_getDeviceId"), "getDeviceId"),
+            (jni_str!("TRANSACTION_getMeidForSlot"), "getMeidForSlot"),
+        ],
         _ => &[],
     };
 
@@ -484,6 +502,12 @@ fn resolve_action(
             }
             5u8
         }
+        ServiceKind::Telephony => {
+            if cfg.imei.is_none() {
+                return MethodAction::None;
+            }
+            6u8
+        }
         _ => return MethodAction::None,
     };
 
@@ -502,6 +526,7 @@ fn resolve_action(
         ServiceKind::DeviceIdentifiers => {
             jni_str!("android/os/IDeviceIdentifiersPolicyService$Stub")
         }
+        ServiceKind::Telephony => jni_str!("com/android/internal/telephony/ITelephony$Stub"),
         _ => return MethodAction::None,
     };
 
@@ -557,6 +582,11 @@ fn resolve_action(
         (ServiceKind::Wifi, "getConnectionInfo") => MethodAction::GetWifiConnectionInfo,
         (ServiceKind::DeviceIdentifiers, name) if name.contains("Serial") => {
             MethodAction::DeviceSerial
+        }
+        (ServiceKind::Telephony, name)
+            if name.contains("Imei") || name.starts_with("getDeviceId") || name.contains("Meid") =>
+        {
+            MethodAction::Imei
         }
         _ => MethodAction::None,
     };
@@ -1762,6 +1792,7 @@ pub(super) fn install(
 ) -> bool {
     let needs = hook_cfg.android_id.is_some()
         || hook_cfg.serial.is_some()
+        || hook_cfg.imei.is_some()
         || hook_cfg.ram_gb.is_some()
         || (hook_cfg.latitude.is_some() && hook_cfg.longitude.is_some())
         || hook_cfg.wifi_mac.is_some()
@@ -1778,6 +1809,7 @@ pub(super) fn install(
         force_wifi: hook_cfg.force_wifi,
         android_id: hook_cfg.android_id.clone(),
         serial: hook_cfg.serial.clone(),
+        imei: hook_cfg.imei.clone(),
         ram_gb: hook_cfg.ram_gb,
         location: match (hook_cfg.latitude, hook_cfg.longitude) {
             (Some(lat), Some(lon)) => Some((lat, lon)),
@@ -1808,9 +1840,10 @@ pub(super) fn install(
 
     ORIG_TRANSACT_NATIVE.store(methods[0].fnPtr, Ordering::Release);
     info!(
-        "Installed Zygisk BinderProxy hook: aid={} serial={} wifi={} force_wifi={} ram={:?} loc={}",
+        "Installed Zygisk BinderProxy hook: aid={} serial={} imei={} wifi={} force_wifi={} ram={:?} loc={}",
         cfg.android_id.as_deref().unwrap_or("-"),
         cfg.serial.as_deref().unwrap_or("-"),
+        cfg.imei.as_deref().unwrap_or("-"),
         cfg.wifi_mac.as_deref().unwrap_or("-"),
         cfg.force_wifi,
         cfg.ram_gb,

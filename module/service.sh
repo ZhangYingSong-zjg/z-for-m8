@@ -9,8 +9,15 @@ mkdir -p "$FARM_DIR/logs" "$FARM_DIR/profiles" "$FARM_DIR/archive"
 if [ -f "$MODDIR/farm/farm-agent.sh" ] && [ -f "$MODDIR/farm/spoofctl" ]; then
     cp -f "$MODDIR/farm/farm-agent.sh" "$FARM_DIR/farm-agent.sh"
     cp -f "$MODDIR/farm/spoofctl" "$FARM_DIR/spoofctl"
-    chmod 755 "$FARM_DIR/farm-agent.sh" "$FARM_DIR/spoofctl"
+    [ -f "$MODDIR/farm/oaid-sync" ] && cp -f "$MODDIR/farm/oaid-sync" "$FARM_DIR/oaid-sync"
+    chmod 755 "$FARM_DIR/farm-agent.sh" "$FARM_DIR/spoofctl" "$FARM_DIR/oaid-sync" 2>/dev/null
 fi
+
+# OAID Provider 未安装则补装；随后把当前已配置 App 的 OAID 映射同步给它
+if [ -f "$MODDIR/oaid-provider.apk" ] && command -v pm >/dev/null 2>&1; then
+    pm path com.uodis.opendevice >/dev/null 2>&1 || pm install -r "$MODDIR/oaid-provider.apk" >/dev/null 2>&1
+fi
+[ -x "$FARM_DIR/oaid-sync" ] && "$FARM_DIR/oaid-sync"
 
 # 没有配置或仍是模板占位 Token 时不启动
 [ -f "$FARM_DIR/agent.conf" ] || exit 0

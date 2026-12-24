@@ -1,0 +1,26 @@
+#!/system/bin/sh
+# 把当前设备所有目标 App 的 OAID 映射同步给 com.uodis.opendevice Provider。
+# 映射只包含已配置改参的包；未配置的 App 查询时返回空，保持隔离。
+FARM_DIR="${FARM_DIR:-/data/adb/farm}"
+DEVICE_ID="${DEVICE_ID:-$(getprop ro.serialno)}"
+PROVIDER="com.uodis.opendevice"
+
+command -v pm >/dev/null 2>&1 || exit 0
+pm path "$PROVIDER" >/dev/null 2>&1 || exit 0
+
+PROFILE_DIR="$FARM_DIR/profiles/$DEVICE_ID"
+map=""
+if [ -d "$PROFILE_DIR" ]; then
+    for f in "$PROFILE_DIR"/*.json; do
+        [ -f "$f" ] || continue
+        pkg="${f##*/}"
+        pkg="${pkg%.json}"
+        oaid="$(sed -n 's/.*"oaid"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$f" | head -n 1)"
+        [ -n "$oaid" ] && map="${map}${pkg}=${oaid}
+"
+    done
+fi
+
+b64="$(printf '%s' "$map" | base64 | tr -d '\n')"
+am broadcast -n "$PROVIDER/.OaidMapReceiver" -a com.uodis.opendevice.SET_OAID_MAP \
+    --es map_b64 "$b64" >/dev/null 2>&1

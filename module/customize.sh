@@ -99,8 +99,13 @@ chmod 755 "$FARM_DIR" "$FARM_DIR/logs" "$FARM_DIR/profiles" "$FARM_DIR/archive"
 if [ -f "$MODPATH/farm/farm-agent.sh" ] && [ -f "$MODPATH/farm/spoofctl" ]; then
     cp -f "$MODPATH/farm/farm-agent.sh" "$FARM_DIR/farm-agent.sh"
     cp -f "$MODPATH/farm/spoofctl" "$FARM_DIR/spoofctl"
-    chmod 755 "$FARM_DIR/farm-agent.sh" "$FARM_DIR/spoofctl"
+    [ -f "$MODPATH/farm/oaid-sync" ] && cp -f "$MODPATH/farm/oaid-sync" "$FARM_DIR/oaid-sync"
+    chmod 755 "$FARM_DIR/farm-agent.sh" "$FARM_DIR/spoofctl" "$FARM_DIR/oaid-sync" 2>/dev/null
     tr_print "- 群控代理已部署到: $FARM_DIR" "- Farm agent deployed to: $FARM_DIR"
+fi
+# OAID Provider：普通数据区 App，不改系统分区；安装失败时由 service.sh 开机重试
+if [ -f "$MODPATH/oaid-provider.apk" ] && command -v pm >/dev/null 2>&1; then
+    pm install -r "$MODPATH/oaid-provider.apk" >/dev/null 2>&1 || true
 fi
 if [ ! -f "$FARM_DIR/agent.conf" ] && [ -f "$MODPATH/farm/agent.conf.example" ]; then
     cp -f "$MODPATH/farm/agent.conf.example" "$FARM_DIR/agent.conf"

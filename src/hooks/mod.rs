@@ -18,6 +18,7 @@ pub(super) struct HookConfig {
     pub force_wifi: bool,
     pub serial: Option<String>,
     pub android_id: Option<String>,
+    pub imei: Option<String>,
     pub wifi_mac: Option<String>,
     pub wifi_ssid: Option<String>,
     pub wifi_bssid: Option<String>,
@@ -63,6 +64,9 @@ impl HookConfig {
         let serial_raw = merged.effective_serial();
         let serial = clean_hex(&serial_raw, 8);
         let android_id = clean_hex(&merged.android_id, 16);
+        let imei = clean(&merged.imei).filter(|s| {
+            s.len() == 15 && s.chars().all(|c| c.is_ascii_digit())
+        });
         let wifi_mac = clean_mac(&merged.wifi_mac);
         let wifi_ssid = clean(&merged.wifi_ssid).map(|s| s.trim_matches('"').to_string());
         let wifi_ssid = wifi_ssid.filter(|s| !s.is_empty());
@@ -84,6 +88,7 @@ impl HookConfig {
             force_wifi: false,
             serial,
             android_id,
+            imei,
             wifi_mac,
             wifi_ssid,
             wifi_bssid,
@@ -104,6 +109,7 @@ impl HookConfig {
     pub(super) fn has_any(&self) -> bool {
         self.serial.is_some()
             || self.android_id.is_some()
+            || self.imei.is_some()
             || self.wifi_mac.is_some()
             || self.wifi_ssid.is_some()
             || self.wifi_bssid.is_some()

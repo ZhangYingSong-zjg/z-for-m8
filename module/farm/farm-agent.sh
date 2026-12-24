@@ -17,6 +17,17 @@ FARM_DIR="${FARM_DIR:-/data/adb/farm}"
 LOG="$FARM_DIR/logs/agent.log"
 
 mkdir -p "$FARM_DIR/logs" "$FARM_DIR/profiles/$DEVICE_ID"
+# 单实例保护：避免重复拉起多个 agent 抢同一条命令/同时改 config.toml
+LOCK_DIR="$FARM_DIR/agent.lock"
+if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+    old_pid="$(cat "$LOCK_DIR/pid" 2>/dev/null)"
+    if [ -n "$old_pid" ] && [ "$old_pid" != "$$" ] && kill -0 "$old_pid" 2>/dev/null; then
+        exit 0
+    fi
+    rm -rf "$LOCK_DIR"
+    mkdir "$LOCK_DIR" 2>/dev/null || exit 0
+fi
+echo $$ > "$LOCK_DIR/pid"
 echo $$ > "$FARM_DIR/agent.pid"
 
 log() {
@@ -90,7 +101,10 @@ run_command() {
             tz="${10}"
             lat="${11}"
             lon="${12}"
-            idb64="${13}"
+            imei="${13}"
+            btmac="${14}"
+            oaid="${15}"
+            idb64="${16}"
             if [ -x "$FARM_DIR/spoofctl" ] && [ -n "$pkg" ] && [ -n "$tpl" ]; then
                 mkdir -p "$FARM_DIR/profiles/$DEVICE_ID"
                 tmp_profile="$FARM_DIR/profiles/$DEVICE_ID/$pkg.json.tmp"
@@ -98,12 +112,13 @@ run_command() {
                 if printf '%s' "$idb64" | base64 -d > "$tmp_profile" 2>/dev/null; then
                     prof_ok=1
                 fi
-                out=$("$FARM_DIR/spoofctl" apply "$pkg" "$tpl" "$seed" "$serial" "$aid" "$wmac" "$ssid" "$bssid" "$ip" "$tz" "$lat" "$lon" 2>&1)
+                out=$("$FARM_DIR/spoofctl" apply "$pkg" "$tpl" "$seed" "$serial" "$aid" "$wmac" "$ssid" "$bssid" "$ip" "$tz" "$lat" "$lon" "$imei" "$btmac" "$oaid" 2>&1)
                 code=$?
                 if [ "$code" -eq 0 ]; then
                     if [ "$prof_ok" -eq 1 ]; then
                         mv "$tmp_profile" "$FARM_DIR/profiles/$DEVICE_ID/$pkg.json"
                         out="$out; profile_saved=1 identity_hook=native serial_hook=applied"
+                        [ -x "$FARM_DIR/oaid-sync" ] && "$FARM_DIR/oaid-sync"
                     else
                         rm -f "$tmp_profile"
                         out="$out; warning: profile json write failed"
@@ -122,6 +137,7 @@ run_command() {
                 out=$("$FARM_DIR/spoofctl" remove "$pkg" 2>&1)
                 code=$?
                 rm -f "$FARM_DIR/profiles/$DEVICE_ID/$pkg.json"
+                [ -x "$FARM_DIR/oaid-sync" ] && "$FARM_DIR/oaid-sync"
             else
                 out="spoofctl missing"
                 code=1
