@@ -27,11 +27,21 @@ if [ -f "$OMK/post-fs-data.sh" ]; then
 fi
 
 # 4) 启动内置 ReZygisk monitor（替代独立 Zygisk Next / ReZygisk 模块）
-TMP_PATH=/data/adb/z-for-m8/run
-rm -rf "$TMP_PATH"
-mkdir -p "$TMP_PATH"
-chmod 0555 "$TMP_PATH"
-chcon u:object_r:system_file:s0 "$TMP_PATH" 2>/dev/null
+# 将运行目录与 libzygisk.so 放到 /mnt 临时目录，避免给 zygote 授予 /data/adb 遍历权限而被 DirtySepolicy 检测
+MNT_DIR=/mnt/z-for-m8
+rm -rf "$MNT_DIR"
+mkdir -p "$MNT_DIR/lib64" "$MNT_DIR/lib" "$MNT_DIR/run"
+if [ -f "$MODDIR/lib64/libzygisk.so" ]; then
+    cp "$MODDIR/lib64/libzygisk.so" "$MNT_DIR/lib64/libzygisk.so"
+fi
+if [ -f "$MODDIR/lib/libzygisk.so" ]; then
+    cp "$MODDIR/lib/libzygisk.so" "$MNT_DIR/lib/libzygisk.so"
+fi
+chmod 0755 "$MNT_DIR" "$MNT_DIR/lib64" "$MNT_DIR/lib"
+chmod 0644 "$MNT_DIR/lib64/libzygisk.so" "$MNT_DIR/lib/libzygisk.so" 2>/dev/null
+chmod 0555 "$MNT_DIR/run"
+chcon u:object_r:system_file:s0 "$MNT_DIR" "$MNT_DIR/lib64" "$MNT_DIR/lib" "$MNT_DIR/run" 2>/dev/null
+chcon u:object_r:system_lib_file:s0 "$MNT_DIR/lib64/libzygisk.so" "$MNT_DIR/lib/libzygisk.so" 2>/dev/null
 
 # 确保子模块 .so 可读
 chmod 0644 "$MODDIR/submods/hma/zygisk/"*.so "$MODDIR/submods/omk/zygisk/"*.so 2>/dev/null

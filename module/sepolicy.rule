@@ -13,17 +13,12 @@ allow zygote su {lnk_file file} read
 allow zygote ksu dir search
 allow zygote ksu {lnk_file file} read
 
-allow zygote adb_data_file dir search
-allow zygote adb_data_file file *
 allow zygote proc file {read open}
 allow zygote nsfs file {read open}
 allow zygote zygote process execmem
 allow system_server system_server process execmem
 allow zygote tmpfs file *
 allow zygote appdomain_tmpfs file *
-
-# INFO: Needed for Tango Zygote
-allow zygote system_lib_file file execmod
 
 # oh_my_keymint rules
 allow keystore system_file unix_dgram_socket { getattr read recvfrom }
