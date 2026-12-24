@@ -137,6 +137,10 @@ fn app_table(merged: &MergedAppConfig, package: &str) -> toml::Value {
     push_opt(&mut app, "gpu_vendor", &merged.gpu_vendor);
     push_opt(&mut app, "gpu_renderer", &merged.gpu_renderer);
     push_opt(&mut app, "gpu_gl_version", &merged.gpu_gl_version);
+    push_opt(&mut app, "battery_level", &merged.battery_level);
+    push_opt(&mut app, "battery_temp_c", &merged.battery_temp_c);
+    push_opt(&mut app, "charging", &merged.charging);
+    push_opt(&mut app, "headset", &merged.headset);
     push_opt(&mut app, "serial", &merged.serial);
     push_opt(&mut app, "android_id", &merged.android_id);
     push_opt(&mut app, "imei", &merged.imei);
