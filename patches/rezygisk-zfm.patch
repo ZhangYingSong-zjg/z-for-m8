@@ -1,5 +1,5 @@
 diff --git a/loader/src/include/daemon.h b/loader/src/include/daemon.h
-index 984c82d..2074a56 100644
+index 984c82d..cb11ed1 100644
 --- a/loader/src/include/daemon.h
 +++ b/loader/src/include/daemon.h
 @@ -41,7 +41,7 @@ enum mount_namespace_state {
@@ -12,7 +12,7 @@ index 984c82d..2074a56 100644
  static inline const char *rezygiskd_get_path() {
    return TMP_PATH;
 diff --git a/loader/src/injector/entry.c b/loader/src/injector/entry.c
-index aa2136a..4a2fabd 100644
+index aa2136a..6967a5d 100644
 --- a/loader/src/injector/entry.c
 +++ b/loader/src/injector/entry.c
 @@ -15,7 +15,7 @@ void entry(void *addr, size_t size, int tango_flag, int clear_ptrace_msg) {
@@ -25,7 +25,7 @@ index aa2136a..4a2fabd 100644
  
      return;
 diff --git a/loader/src/injector/hook.c b/loader/src/injector/hook.c
-index 9eca6a0..0783127 100644
+index 9eca6a0..8bc2a7f 100644
 --- a/loader/src/injector/hook.c
 +++ b/loader/src/injector/hook.c
 @@ -640,7 +640,7 @@ static struct maps_info *get_loaded_libraries(void) {
@@ -38,10 +38,66 @@ index 9eca6a0..0783127 100644
      if (!maps->maps[maps->length - 1].path) {
        LOGE("Failed to duplicate path for ReZygisk");
 diff --git a/loader/src/ptracer/monitor.c b/loader/src/ptracer/monitor.c
-index 8bbeacf..610d0e0 100644
+index 8bbeacf..45e5d26 100644
 --- a/loader/src/ptracer/monitor.c
 +++ b/loader/src/ptracer/monitor.c
-@@ -844,7 +844,7 @@ static char post_section[1024];
+@@ -37,6 +37,7 @@ enum ptracer_tracing_state {
+   TRACING,
+   STOPPING,
+   STOPPED,
++  DETACHED,
+   EXITING
+ };
+ 
+@@ -277,6 +278,15 @@ void rezygiskd_listener_callback() {
+         struct rezygiskd_status *status = msg->cmd == ZYGOTE64_INJECTED ? &status64 : &status32;
+         status->zygote_injected = true;
+ 
++        /* INFO: z-for-m8: init ptrace is visible to detectors. Once both zygotes
++                   are injected, release init and keep the daemons running. */
++        if (tracing_state == TRACING && status64.zygote_injected && status32.zygote_injected) {
++          LOGI("Both zygotes injected, releasing init tracer");
++
++          tracing_state = STOPPING;
++          ptrace(PTRACE_INTERRUPT, 1, 0, 0);
++        }
++
+         update_status(NULL);
+ 
+         break;
+@@ -628,7 +638,7 @@ void sigchld_listener_callback() {
+     int pid;
+     while ((pid = waitpid(-1, &sigchld_status, __WALL | WNOHANG)) != 0) {
+       if (pid == -1) {
+-        if (tracing_state == STOPPED && errno == ECHILD) break;
++        if ((tracing_state == STOPPED || tracing_state == DETACHED) && errno == ECHILD) break;
+         PLOGE("waitpid");
+       }
+ 
+@@ -642,9 +652,11 @@ void sigchld_listener_callback() {
+         } else if (STOPPED_WITH(SIGTRAP, PTRACE_EVENT_STOP) && tracing_state == STOPPING) {
+           if (ptrace(PTRACE_DETACH, 1, 0, 0) == -1) PLOGE("failed to detach init");
+ 
+-          tracing_state = STOPPED;
++          tracing_state = DETACHED;
+ 
+-          LOGI("Stopped tracing init");
++          LOGI("Stopped tracing init after zygote injection");
++
++          update_status(NULL);
+ 
+           continue;
+         }
+@@ -827,7 +839,7 @@ static char post_section[1024];
+   if (status ## suffix.supported) {                                                  \
+     strcat(status_text, ", ReZygisk " # suffix "-bit: ");                            \
+                                                                                      \
+-    if (tracing_state != TRACING) strcat(status_text, "❌");                         \
++    if (tracing_state != TRACING && tracing_state != DETACHED) strcat(status_text, "❌");                         \
+     else if (status ## suffix.zygote_injected && status ## suffix.daemon_running)    \
+       strcat(status_text, "✅");                                                     \
+     else strcat(status_text, "⚠️");                                                  \
+@@ -844,7 +856,7 @@ static char post_section[1024];
    }
  
  static bool update_status(const char *message) {
@@ -50,7 +106,19 @@ index 8bbeacf..610d0e0 100644
    if (prop == NULL) {
      PLOGE("failed to open prop");
  
-@@ -885,7 +885,7 @@ static bool update_status(const char *message) {
+@@ -865,6 +877,11 @@ static bool update_status(const char *message) {
+ 
+       break;
+     }
++    case DETACHED: {
++      strcat(status_text, "✅");
++
++      break;
++    }
+     case STOPPING: [[fallthrough]];
+     case STOPPED: {
+       strcat(status_text, "⛔");
+@@ -885,7 +902,7 @@ static bool update_status(const char *message) {
    fclose(prop);
  
    if (environment_information64.root_impl || environment_information32.root_impl) {
@@ -59,7 +127,7 @@ index 8bbeacf..610d0e0 100644
      if (json == NULL) {
        PLOGE("failed to open state.json");
  
-@@ -958,7 +958,7 @@ static bool update_status(const char *message) {
+@@ -958,7 +975,7 @@ static bool update_status(const char *message) {
  
      fclose(json);
    } else {
@@ -68,7 +136,7 @@ index 8bbeacf..610d0e0 100644
        PLOGE("failed to remove state.json");
      }
    }
-@@ -969,7 +969,7 @@ static bool update_status(const char *message) {
+@@ -969,7 +986,7 @@ static bool update_status(const char *message) {
  }
  
  static bool prepare_environment() {
@@ -78,7 +146,7 @@ index 8bbeacf..610d0e0 100644
      PLOGE("failed to open orig prop");
  
 diff --git a/loader/src/ptracer/ptracer.c b/loader/src/ptracer/ptracer.c
-index b385e4d..e85c1d4 100644
+index b385e4d..41ad744 100644
 --- a/loader/src/ptracer/ptracer.c
 +++ b/loader/src/ptracer/ptracer.c
 @@ -202,7 +202,7 @@ bool trace_zygote(int pid, bool tango_flag) {
@@ -91,7 +159,7 @@ index b385e4d..e85c1d4 100644
        LOGE("failed to inject");
  
 diff --git a/zygiskd/src/zygiskd.c b/zygiskd/src/zygiskd.c
-index 4d45f6f..8f6bb8f 100644
+index 4d45f6f..2b76110 100644
 --- a/zygiskd/src/zygiskd.c
 +++ b/zygiskd/src/zygiskd.c
 @@ -39,11 +39,11 @@ struct rzd_info_payload {
