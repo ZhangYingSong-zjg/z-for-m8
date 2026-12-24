@@ -16,7 +16,7 @@ import {
   sanitizeConfigForSave,
 } from '../utils/config'
 
-const CONFIG_PATH = '/data/adb/device_faker/config/config.toml'
+const CONFIG_PATH = '/data/adb/z-for-m8/config/config.toml'
 /**
  * module.prop 的兜底位置（宿主没有 `ksu.moduleInfo()` 时用）。
  *
@@ -26,10 +26,10 @@ const CONFIG_PATH = '/data/adb/device_faker/config/config.toml'
  * 相同，硬编码 `device_faker` 会在这些情况下读到不存在的文件。
  */
 const MODULE_PROP_FALLBACK_PATHS = [
-  '/data/adb/modules/device_faker/module.prop',
-  '/data/adb/modules_update/device_faker/module.prop',
+  '/data/adb/modules/z-for-m8/module.prop',
+  '/data/adb/modules_update/z-for-m8/module.prop',
 ]
-const CONFIG_BACKUP_KEY = 'device_faker_config_backup_v1'
+const CONFIG_BACKUP_KEY = 'z_for_m8_config_backup_v1'
 
 /** 解析 module.prop 的键值行（`key=value`，忽略注释与空行）。 */
 function parseModulePropValue(content: string, key: string): string {
@@ -41,7 +41,7 @@ export const useConfigStore = defineStore('config', () => {
   const config = ref<Config>({})
   // 未知时留空，由 UI 渲染成 `--`（避免把"没读到"显示成假的 0.0.0）
   const moduleVersion = ref('')
-  const moduleAuthor = ref('Seyud')
+  const moduleAuthor = ref('ZhangYingSong-zjg')
   const loading = ref(false)
   const error = ref<string | null>(null)
   const bootstrapping = ref(false)
@@ -89,7 +89,7 @@ export const useConfigStore = defineStore('config', () => {
       const exists = await fileExists(CONFIG_PATH)
       if (!exists && (!content || content.trim().length === 0)) {
         // 创建默认配置
-        await mkdir('/data/adb/device_faker/config')
+        await mkdir('/data/adb/z-for-m8/config')
         config.value = {}
         rebuildTemplateOrder()
         await saveConfig()

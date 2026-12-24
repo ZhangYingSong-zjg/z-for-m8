@@ -4,9 +4,9 @@ exclude = ["device_faker_cli"]
 
 [package]
 name = "device_faker"
-version = "1.7.0"
+version = "0.1.0"
 edition = "2024"
-authors = ["Seyud"]
+authors = ["ZhangYingSong-zjg", "Seyud"]
 
 [dependencies]
 anyhow = { version = "1.0.102", default-features = false }

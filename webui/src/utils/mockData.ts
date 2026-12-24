@@ -29,12 +29,12 @@ fingerprint = "Xiaomi/2509FPN0BC/Xiaomi15Pro:14/UP1A.231005.007/V816.0.3.0.VNBCN
 `
 
 export const mockModuleProp = `
-id=device_faker
-name=Device Faker
-version=1.0.0
-versionCode=100
-author=酷安@瓦力喀/GitHub@Seyud
-description=机型伪装模块
+id=z-for-m8
+name=z-for-m8
+version=v0.1.0
+versionCode=20261224
+author=ZhangYingSong-zjg
+description=小米8深度定制：按设备、按App改参模块（基于device_faker）
 `
 
 export const mockInstalledApps = [

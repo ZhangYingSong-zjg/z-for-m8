@@ -41,7 +41,10 @@ check_zygisk() {
 
 check_zygisk
 
-CONFIG_DIR="/data/adb/device_faker/config"
+BASE_DIR="/data/adb/z-for-m8"
+CONFIG_DIR="$BASE_DIR/config"
+ARCHIVE_DIR="$BASE_DIR/archive"
+LOG_DIR="$BASE_DIR/logs"
 CONFIG_FILE="$CONFIG_DIR/config.toml"
 
 chooseport() {
@@ -57,9 +60,9 @@ chooseport() {
     return 1
 }
 
-tr_print "- 安装 Device Faker 模块" "- Installing Device Faker module"
-mkdir -p "$CONFIG_DIR"
-chmod 755 "$CONFIG_DIR"
+tr_print "- 安装 z-for-m8 模块" "- Installing z-for-m8 module"
+mkdir -p "$CONFIG_DIR" "$ARCHIVE_DIR" "$LOG_DIR"
+chmod 755 "$BASE_DIR" "$CONFIG_DIR" "$ARCHIVE_DIR" "$LOG_DIR"
 
 SHOULD_COPY_CONFIG=true
 
@@ -91,13 +94,13 @@ fi
 rm -f "$MODPATH/config.toml"
 
 tr_print "- 配置文件位置: $CONFIG_FILE" "- Config file location: $CONFIG_FILE"
+tr_print "- 存档目录: $ARCHIVE_DIR" "- Archive directory: $ARCHIVE_DIR"
 tr_print "- 编辑配置文件添加需要伪装的应用" "- Edit config file to add apps for spoofing"
 tr_print "- 修改配置后无需重启，仅需重启对应应用" "- No reboot needed, just restart the target app"
 
 set_perm_recursive "$MODPATH" 0 0 0755 0644
 set_perm_recursive "$MODPATH/zygisk" 0 0 0755 0644
-# TODO(remove-cli): device_faker_cli 已不随模块打包（WebUI 转换已纯前端实现）。
-# 若确认无人再手动使用，可连同 device_faker_cli/ crate 一起删除。
+# 原 device_faker_cli 已不随模块打包（WebUI 转换已纯前端实现）。
 
 tr_print "- 安装完成！" "- Installation complete!"
 tr_print "- 重启设备后生效" "- Reboot device to take effect"

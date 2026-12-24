@@ -302,8 +302,8 @@ fn watch_config_events() {
         | WatchFlags::DELETE;
     let mut watched = false;
     for dir in [
-        "/data/adb/device_faker/config",
-        "/data/adb/device_faker",
+        "/data/adb/z-for-m8/config",
+        "/data/adb/z-for-m8",
         "/data/adb",
     ] {
         if inotify::add_watch(&fd, dir, mask).is_ok() {

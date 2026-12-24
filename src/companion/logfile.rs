@@ -35,12 +35,12 @@ pub(super) fn sync_log_level(debug: bool) {
     // 版本信息，「用户装的是哪个构建」只能靠日志形态反推）。
     if debug {
         BUILD_BANNER_LOGGED.get_or_init(|| {
-            info!("device_faker {}", crate::build_ident());
+            info!("z-for-m8 {}", crate::build_ident());
         });
     }
 }
 
-pub(super) const LOG_PATH: &str = "/data/adb/device_faker/logs/device_faker.log";
+pub(super) const LOG_PATH: &str = "/data/adb/z-for-m8/logs/z-for-m8.log";
 
 pub(super) fn write_log_lines(request: WriteLogRequest) -> anyhow::Result<()> {
     if request.lines.is_empty() {

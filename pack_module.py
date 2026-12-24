@@ -54,7 +54,7 @@ def create_magisk_module_zip():
     
     # 生成带时间戳的 ZIP 文件名
     timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-    zip_filename = f"device_faker_{timestamp}.zip"
+    zip_filename = f"z-for-m8_{timestamp}.zip"
     zip_path = os.path.join(output_dir, zip_filename)
     
     print(f"\n开始打包 Magisk 模块...")

@@ -1,199 +1,227 @@
-# 机型伪装配置文件
-# 为不同的应用配置不同的伪装机型
+# z-for-m8 配置文件
+# 适用：小米 8（dipper）LineageOS 22.2 / Android 15
+# 配置路径：/data/adb/z-for-m8/config/config.toml
+# 修改后只需重启目标 App，无需重启系统
+#
+# 说明：
+# - 下面 5 款是首批小米 Android 15 机型模板，packages 默认为空
+# - 在 WebUI 里给 App 分配模板，或手动把包名填入对应模板的 packages 列表后生效
+# - 同一个包名只能放进一个模板，重复时优先使用书写靠前的模板
+
+debug = false
+default_force_denylist_unmount = false
 
 # ============================================================
-# 全局配置
+# 小米 12S · mayfly · 2206123SC
 # ============================================================
 
-# 全局设置
-#
-# debug = true 可开启详细日志（默认关闭，隐蔽性更好）
-# default_force_denylist_unmount = true 可全局启用 FORCE_DENYLIST_UNMOUNT
+[templates.xiaomi_12s_cn_android15]
+packages = []
+manufacturer = "Xiaomi"
+brand = "Xiaomi"
+marketname = "Xiaomi 12S"
+model = "2206123SC"
+name = "mayfly"
+device = "mayfly"
+product = "mayfly"
+hardware = "qcom"
+board = "taro"
+soc_model = "SM8475"
+fingerprint = "Xiaomi/mayfly/mayfly:15/AQ3A.241006.001/OS2.0.204.0.VLTCNXM:user/release-keys"
+build_id = "AQ3A.241006.001"
+display_id = "AQ3A.241006.001"
+incremental = "OS2.0.204.0.VLTCNXM"
+security_patch = "2025-08-01"
+android_version = "15"
+sdk_int = 35
+dpi = 440
 
-# 调试模式（默认关闭以提高隐蔽性）
-# 设置为 true 后详细日志写入 /data/adb/device_faker/logs/device_faker.log
-# 正常使用时建议设置为 false 或删除此行
-# debug = false
-
-# ============================================================
-# 机型模板定义
-# ============================================================
-# 定义常用机型模板，可以直接在模板中指定包名列表
-
-[templates.redmagic_11_pro]
-packages = [
-    "com.mobilelegends.mi",
-    "com.supercell.brawlstars",
-    "com.blizzard.diablo.immortal",
-    "com.netease.newspike",
-    "com.activision.callofduty.warzone",
-]
-manufacturer = "Nubia"
-brand = "REDMAGIC"
-model = "NX809J"
-device = "REDMAGIC 11 PRO"
-product = "NX809J"
-fingerprint = "REDMAGIC/NX809J-UN/NX809J:16/BP2A.250605.031.A3/20251017.000000:user/release-keys"
-build_id = "BP2A.250605.031.A3"
-
-[templates."一加15"]
-manufacturer = "OnePlus"
-brand = "OnePlus"
-model = "PLK110"
-device = "PLK110"
-product = "PLK110"
-fingerprint = ""
-packages = [ "com.tencent.tmgp.pubgmhd", "com.tencent.tmgp.supercell.clashofclans", "com.tencent.tmgp.speedmobile" ]
-
-[templates.IQOO15]
-manufacturer = "VIVO"
-brand = "VIVO"
-model = "V2505A"
-device = "V2505A"
-product = "V2505A"
-fingerprint = ""
-packages = [ "com.tencent.tmgp.sgame", "com.tencent.tmgp.codev" ]
+[templates.xiaomi_12s_cn_android15.custom_props]
+"ro.build.type" = "user"
+"ro.build.tags" = "release-keys"
+"ro.build.description" = "mayfly-user 15 AQ3A.241006.001 OS2.0.204.0.VLTCNXM release-keys"
+"ro.product.cpu.abilist" = "arm64-v8a,armeabi-v7a,armeabi"
+"ro.product.mod_device" = "mayfly"
+"ro.board.platform" = "taro"
+"ro.soc.manufacturer" = "QTI"
+"ro.sf.lcd_density" = "440"
+"ro.miui.ui.version.name" = "V816"
+"ro.miui.ui.version.code" = "816"
+"ro.mi.os.version.name" = "OS2.0"
+"ro.mi.os.version.code" = "2"
+"ro.mi.os.version.incremental" = "OS2.0.204.0.VLTCNXM"
+"ro.mi.os.version.publish" = "true"
+"ro.mi.os.flavor" = "phone"
+"ro.miui.build.region" = "cn"
 
 # ============================================================
-# 应用配置
+# 小米 13 · fuxi · 2211133C
 # ============================================================
 
-# 方式一：使用模板的包名列表
-# 直接在上面的模板中添加包名到 packages 列表即可
-# 不需要在这里单独配置
+[templates.xiaomi_13_cn_android15]
+packages = []
+manufacturer = "Xiaomi"
+brand = "Xiaomi"
+marketname = "Xiaomi 13"
+model = "2211133C"
+name = "fuxi"
+device = "fuxi"
+product = "fuxi"
+hardware = "qcom"
+board = "kalama"
+soc_model = "SM8550"
+fingerprint = "Xiaomi/fuxi/fuxi:15/AQ3A.240912.001/OS2.0.213.0.VMCCNXM:user/release-keys"
+build_id = "AQ3A.240912.001"
+display_id = "AQ3A.240912.001"
+incremental = "OS2.0.213.0.VMCCNXM"
+security_patch = "2025-09-01"
+android_version = "15"
+sdk_int = 35
+dpi = 420
 
-# 方式二：直接配置
-# 不使用模板，直接指定设备信息
-
-[[apps]]
-package = "com.coolapk.market"
-manufacturer = "Nothing"
-brand = "Nothing"
-marketname = "Nothing Phone (3)"
-model = "A024"
-
-[[apps]]
-package = "com.tencent.tmgp.pubgmhd"
-model = "PLK110"
-brand = "OnePlus"
-manufacturer = "OnePlus"
-
-[[apps]]
-package = "com.tencent.tmgp.sgame"
-model = "V2606A"
-manufacturer = "VIVO"
-brand = "vivo"
-
-[[apps]]
-package = "com.rekoo.pubgm"
-model = "PLK110"
-brand = "OnePlus"
-manufacturer = "OnePlus"
-
-[[apps]]
-package = "com.tencent.tmgp.cf"
-model = "NP05J"
-brand = "NUBIA"
-manufacturer = "NUBIA"
-
-[[apps]]
-package = "com.tencent.lolm"
-model = "PLK110"
-brand = "OnePlus"
-manufacturer = "OnePlus"
-
-[[apps]]
-package = "com.vng.pubgmobile"
-model = "PLK110"
-brand = "OnePlus"
-manufacturer = "OnePlus"
-
-[[apps]]
-package = "com.tencent.tmgp.dfm"
-model = "PLK110"
-brand = "OnePlus"
-manufacturer = "OnePlus"
-
-[[apps]]
-package = "com.tencent.mf.uam"
-model = "PLK110"
-brand = "OnePlus"
-manufacturer = "OnePlus"
-
-[[apps]]
-package = "com.tencent.tmgp.cod"
-model = "PLK110"
-brand = "OnePlus"
-manufacturer = "OnePlus"
-
-[[apps]]
-package = "com.tencent.jkchess"
-model = "PLK110"
-brand = "OnePlus"
-manufacturer = "OnePlus"
-
-[[apps]]
-package = "com.tencent.tmgp.speedmobile"
-model = "PLK110"
-manufacturer = "OnePlus"
-brand = "OnePlus"
-
-[[apps]]
-package = "com.tencent.tmgp.supercell.clashofclans"
-model = "PLK110"
-brand = "OnePlus"
-manufacturer = "OnePlus"
-
-[[apps]]
-package = "com.tencent.tmgp.codev"
-model = "V2505A"
-brand = "VIVO"
-manufacturer = "vivo"
-
-[[apps]]
-package = "flar2.devcheck"
-model = "V2505A"
-brand = "VIVO"
-manufacturer = "vivo"
+[templates.xiaomi_13_cn_android15.custom_props]
+"ro.build.type" = "user"
+"ro.build.tags" = "release-keys"
+"ro.build.description" = "fuxi-user 15 AQ3A.240912.001 OS2.0.213.0.VMCCNXM release-keys"
+"ro.product.cpu.abilist" = "arm64-v8a"
+"ro.product.mod_device" = "fuxi"
+"ro.board.platform" = "kalama"
+"ro.soc.manufacturer" = "QTI"
+"ro.sf.lcd_density" = "420"
+"ro.miui.ui.version.name" = "V816"
+"ro.miui.ui.version.code" = "816"
+"ro.mi.os.version.name" = "OS2.0"
+"ro.mi.os.version.code" = "2"
+"ro.mi.os.version.incremental" = "OS2.0.213.0.VMCCNXM"
+"ro.mi.os.version.publish" = "true"
+"ro.mi.os.flavor" = "phone"
+"ro.miui.build.region" = "cn"
 
 # ============================================================
-# 配置说明
+# 小米 13 Pro · nuwa · 2210132C
 # ============================================================
-#
-# 【架构】按需调度（无需选择模式）
-#
-# 所有应用自动走统一执行流：
-#   ① Build 字段覆写 (JNI)      — 始终执行（如有设备字段）
-#   ② 属性伪装                   — 默认严格 COW：属性写进本进程私有的
-#                                  属性区副本，只影响本进程，绝不降级为
-#                                  全局写入；companion_resetprop = true 时
-#                                  在 COW 之外再由 companion 直写全局属性
-#   ③ DPI 伪装                   — 按需（仅设置 dpi 时）
-#   ④ DlClose                    — 始终执行（零模块驻留）
-#
-# 用户不再需要理解 lite/full/companion 的区别。
-#
-# 【配置方式】
-# 1. 模板包名列表 - 在模板的 packages 中直接添加包名
-# 2. 直接配置 - 使用 [[apps]] 直接指定设备信息
-#
-# 【优先级】
-# 字段优先级：[[apps]] 直接配置 > 模板 packages 列表
-#
-# 【COW 引擎】
-# - 为本进程复制一份属性区（MAP_PRIVATE|MAP_ANONYMOUS 匿名副本），把 bionic
-#   属性后端的 context 节点指向副本，再在副本上改写属性
-# - 覆盖 __system_property_get 和 __system_property_read_callback 的 native 读取
-# - 真实的 /dev/__properties__/* 映射保持只读、原样不动，
-#   /proc/self/maps 里不会留下 rw-p 写映射指纹
-# - 无 GOT/PLT 修改，无 JNI native method 替换
-# - 模块写完即 DlClose，进程里不残留模块映射
-#
-# 【__DELETE__ 标记】
-# 设置属性值为 "__DELETE__" 可通过 companion resetprop 删除该属性
-# （仅在 companion_resetprop = true 时真正执行；默认严格 COW 下会跳过并记 WARN）。
-# 设置属性值为 "__EMPTY__" 将属性值设为空字符串。
-#
-# 【DPI 伪装】
-# 在模板或 [[apps]] 中设置 dpi = 420。
-# 保存原始值，并在应用退后台/退出后自动恢复（切后台约 0.5s 后恢复）。
+
+[templates.xiaomi_13_pro_cn_android15]
+packages = []
+manufacturer = "Xiaomi"
+brand = "Xiaomi"
+marketname = "Xiaomi 13 Pro"
+model = "2210132C"
+name = "nuwa"
+device = "nuwa"
+product = "nuwa"
+hardware = "qcom"
+board = "kalama"
+soc_model = "SM8550"
+fingerprint = "Xiaomi/nuwa/nuwa:15/AQ3A.240912.001/OS2.0.215.0.VMBCNXM:user/release-keys"
+build_id = "AQ3A.240912.001"
+display_id = "AQ3A.240912.001"
+incremental = "OS2.0.215.0.VMBCNXM"
+security_patch = "2025-08-01"
+android_version = "15"
+sdk_int = 35
+dpi = 560
+
+[templates.xiaomi_13_pro_cn_android15.custom_props]
+"ro.build.type" = "user"
+"ro.build.tags" = "release-keys"
+"ro.build.description" = "nuwa-user 15 AQ3A.240912.001 OS2.0.215.0.VMBCNXM release-keys"
+"ro.product.cpu.abilist" = "arm64-v8a"
+"ro.product.mod_device" = "nuwa"
+"ro.board.platform" = "kalama"
+"ro.soc.manufacturer" = "QTI"
+"ro.sf.lcd_density" = "560"
+"ro.miui.ui.version.name" = "V816"
+"ro.miui.ui.version.code" = "816"
+"ro.mi.os.version.name" = "OS2.0"
+"ro.mi.os.version.code" = "2"
+"ro.mi.os.version.incremental" = "OS2.0.215.0.VMBCNXM"
+"ro.mi.os.version.publish" = "true"
+"ro.mi.os.flavor" = "phone"
+"ro.miui.build.region" = "cn"
+
+# ============================================================
+# 小米 14 · houji · 23127PN0CC
+# ============================================================
+
+[templates.xiaomi_14_cn_android15]
+packages = []
+manufacturer = "Xiaomi"
+brand = "Xiaomi"
+marketname = "Xiaomi 14"
+model = "23127PN0CC"
+name = "houji"
+device = "houji"
+product = "houji"
+hardware = "qcom"
+board = "pineapple"
+soc_model = "SM8650"
+fingerprint = "Xiaomi/houji/houji:15/AQ3A.240627.003/OS2.0.212.0.VNCCNXM:user/release-keys"
+build_id = "AQ3A.240627.003"
+display_id = "AQ3A.240627.003"
+incremental = "OS2.0.212.0.VNCCNXM"
+security_patch = "2025-08-01"
+android_version = "15"
+sdk_int = 35
+dpi = 480
+
+[templates.xiaomi_14_cn_android15.custom_props]
+"ro.build.type" = "user"
+"ro.build.tags" = "release-keys"
+"ro.build.description" = "houji-user 15 AQ3A.240627.003 OS2.0.212.0.VNCCNXM release-keys"
+"ro.product.cpu.abilist" = "arm64-v8a"
+"ro.product.mod_device" = "houji"
+"ro.board.platform" = "pineapple"
+"ro.soc.manufacturer" = "QTI"
+"ro.sf.lcd_density" = "480"
+"ro.miui.ui.version.name" = "V816"
+"ro.miui.ui.version.code" = "816"
+"ro.mi.os.version.name" = "OS2.0"
+"ro.mi.os.version.code" = "2"
+"ro.mi.os.version.incremental" = "OS2.0.212.0.VNCCNXM"
+"ro.mi.os.version.publish" = "true"
+"ro.mi.os.flavor" = "phone"
+"ro.miui.build.region" = "cn"
+
+# ============================================================
+# 小米 15 · dada · 24129PN74C
+# ============================================================
+
+[templates.xiaomi_15_cn_android15]
+packages = []
+manufacturer = "Xiaomi"
+brand = "Xiaomi"
+marketname = "Xiaomi 15"
+model = "24129PN74C"
+name = "dada"
+device = "dada"
+product = "dada"
+hardware = "qcom"
+board = "sun"
+soc_model = "SM8750"
+fingerprint = "Xiaomi/dada/dada:15/AQ3A.240812.002/OS2.0.215.0.VOCCNXM:user/release-keys"
+build_id = "AQ3A.240812.002"
+display_id = "AQ3A.240812.002"
+incremental = "OS2.0.215.0.VOCCNXM"
+security_patch = "2025-08-01"
+android_version = "15"
+sdk_int = 35
+dpi = 480
+
+[templates.xiaomi_15_cn_android15.custom_props]
+"ro.build.type" = "user"
+"ro.build.tags" = "release-keys"
+"ro.build.description" = "dada-user 15 AQ3A.240812.002 OS2.0.215.0.VOCCNXM release-keys"
+"ro.product.cpu.abilist" = "arm64-v8a"
+"ro.product.mod_device" = "dada"
+"ro.board.platform" = "sun"
+"ro.soc.manufacturer" = "QTI"
+"ro.sf.lcd_density" = "480"
+"ro.miui.ui.version.name" = "V816"
+"ro.miui.ui.version.code" = "816"
+"ro.mi.os.version.name" = "OS2.0"
+"ro.mi.os.version.code" = "2"
+"ro.mi.os.version.incremental" = "OS2.0.215.0.VOCCNXM"
+"ro.mi.os.version.publish" = "true"
+"ro.mi.os.flavor" = "phone"
+"ro.miui.build.region" = "cn"

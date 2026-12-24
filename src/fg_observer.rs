@@ -266,7 +266,7 @@ fn register_observer(sink: FgSink) -> anyhow::Result<()> {
         // 会丢掉非配置 app 首次进入 TOP 的事件，导致前台门控不恢复 density/props。
         // 正确性优先：全量回调 + on_top_change 的 proc_state==TOP 判断。
         -1,
-        "device_faker",
+        "z-for-m8",
     )?;
 
     // 启动 binder 线程池接收 onUidStateChanged/onUidGone 回调。

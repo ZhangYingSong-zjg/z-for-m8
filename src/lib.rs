@@ -33,11 +33,11 @@ use zygisk_api::{
     raw::ZygiskRaw,
 };
 
-pub(crate) const CONFIG_PATH: &str = "/data/adb/device_faker/config/config.toml";
+pub(crate) const CONFIG_PATH: &str = "/data/adb/z-for-m8/config/config.toml";
 
 /// 版本 banner 用的构建标识，格式为
-/// `v<版本> (<git hash>, built <YYYY-MM-DD HH:MM:SS ±HH:MM>) <上游仓库>`，例如
-/// `v1.7.0 (16e269f, built 2026-10-31 04:28:53 +08:00) <https://github.com/Seyud/device_faker>`。
+/// `v<版本> (<git hash>, built <YYYY-MM-DD HH:MM:SS ±HH:MM>) <仓库地址>`，例如
+/// `v0.1.0 (16e269f, built 2026-12-24 04:28:53 +08:00) <https://github.com/ZhangYingSong-zjg/z-for-m8>`。
 ///
 /// - `DF_GIT_HASH` / `DF_BUILD_EPOCH` 由 `build.rs` 在编译期注入（工作区脏会带 `-dirty`）；
 /// - 时间按**设备本地时区**渲染并附 UTC 偏移——真机上排查「时钟/时区」相关问题时，
@@ -50,7 +50,7 @@ pub(crate) fn build_ident() -> String {
         .and_then(format_epoch_local)
         .unwrap_or_else(|| "unknown".to_string());
 
-    format!("v{version} ({hash}, built {built}) <https://github.com/Seyud/device_faker>")
+    format!("v{version} ({hash}, built {built}) <https://github.com/ZhangYingSong-zjg/z-for-m8>")
 }
 
 /// epoch 秒 → 设备本地时间字符串（`YYYY-MM-DD HH:MM:SS ±HH:MM`），失败返回 `None`。
