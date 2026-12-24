@@ -42,6 +42,7 @@ pub(super) struct BinderConfig {
     pub android_id: Option<String>,
     pub serial: Option<String>,
     pub imei: Option<String>,
+    pub bluetooth_mac: Option<String>,
     pub ram_gb: Option<u32>,
     pub location: Option<(f64, f64)>,
     pub wifi_mac: Option<String>,
@@ -59,6 +60,7 @@ enum ServiceKind {
     Wifi,
     DeviceIdentifiers,
     Telephony,
+    Bluetooth,
     Other,
 }
 
@@ -66,6 +68,7 @@ enum ServiceKind {
 enum ContentCallKind {
     None,
     AndroidId,
+    BluetoothAddress,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -81,6 +84,7 @@ enum MethodAction {
     GetWifiConnectionInfo,
     DeviceSerial,
     Imei,
+    BluetoothAddress,
 }
 
 static BINDER_CFG: OnceLock<BinderConfig> = OnceLock::new();
@@ -211,10 +215,14 @@ unsafe extern "C" fn hooked_transact_native(
             let reply_obj = ManuallyDrop::new(unsafe { JObject::from_raw(jenv, reply) });
             match action {
                 MethodAction::ContentCall => {
-                    if content_call_kind == ContentCallKind::AndroidId
-                        && let Some(ref aid) = cfg.android_id
-                    {
-                        patch_settings_bundle_reply(jenv, &reply_obj, aid);
+                    if content_call_kind == ContentCallKind::AndroidId {
+                        if let Some(ref aid) = cfg.android_id {
+                            patch_settings_bundle_reply(jenv, &reply_obj, aid);
+                        }
+                    } else if content_call_kind == ContentCallKind::BluetoothAddress {
+                        if let Some(ref bt) = cfg.bluetooth_mac {
+                            patch_settings_bundle_reply(jenv, &reply_obj, bt);
+                        }
                     }
                 }
                 MethodAction::GetNetworkCapabilities => {
@@ -264,6 +272,11 @@ unsafe extern "C" fn hooked_transact_native(
                 MethodAction::Imei => {
                     if let Some(ref imei) = cfg.imei {
                         replace_string_reply(jenv, &reply_obj, imei, true);
+                    }
+                }
+                MethodAction::BluetoothAddress => {
+                    if let Some(ref bt) = cfg.bluetooth_mac {
+                        replace_string_reply(jenv, &reply_obj, bt, true);
                     }
                 }
                 MethodAction::None => {}
@@ -353,6 +366,7 @@ fn classify_proxy(jenv: &mut Env, proxy: &JObject) -> ServiceKind {
         "android.net.wifi.IWifiManager" => ServiceKind::Wifi,
         "android.os.IDeviceIdentifiersPolicyService" => ServiceKind::DeviceIdentifiers,
         "com.android.internal.telephony.ITelephony" => ServiceKind::Telephony,
+        "android.bluetooth.IBluetoothManager" => ServiceKind::Bluetooth,
         _ => ServiceKind::Other,
     };
 
@@ -434,6 +448,7 @@ fn fallback_tx_name(
             (jni_str!("TRANSACTION_getDeviceId"), "getDeviceId"),
             (jni_str!("TRANSACTION_getMeidForSlot"), "getMeidForSlot"),
         ],
+        ServiceKind::Bluetooth => &[(jni_str!("TRANSACTION_getAddress"), "getAddress")],
         _ => &[],
     };
 
@@ -457,7 +472,7 @@ fn resolve_action(
     cfg: &BinderConfig,
 ) -> MethodAction {
     if service == ServiceKind::ContentProvider {
-        if cfg.android_id.is_none() {
+        if cfg.android_id.is_none() && cfg.bluetooth_mac.is_none() {
             return MethodAction::None;
         }
         return if code == resolve_call_tx_code(jenv) {
@@ -508,6 +523,12 @@ fn resolve_action(
             }
             6u8
         }
+        ServiceKind::Bluetooth => {
+            if cfg.bluetooth_mac.is_none() {
+                return MethodAction::None;
+            }
+            7u8
+        }
         _ => return MethodAction::None,
     };
 
@@ -527,6 +548,7 @@ fn resolve_action(
             jni_str!("android/os/IDeviceIdentifiersPolicyService$Stub")
         }
         ServiceKind::Telephony => jni_str!("com/android/internal/telephony/ITelephony$Stub"),
+        ServiceKind::Bluetooth => jni_str!("android/bluetooth/IBluetoothManager$Stub"),
         _ => return MethodAction::None,
     };
 
@@ -588,6 +610,7 @@ fn resolve_action(
         {
             MethodAction::Imei
         }
+        (ServiceKind::Bluetooth, "getAddress") => MethodAction::BluetoothAddress,
         _ => MethodAction::None,
     };
 
@@ -634,6 +657,9 @@ fn read_parcel_string(jenv: &mut Env, parcel: &JObject) -> Option<String> {
 fn match_settings_method_arg(method: &str, arg: &str, cfg: &BinderConfig) -> ContentCallKind {
     if method == "GET_secure" && cfg.android_id.is_some() && arg == "android_id" {
         return ContentCallKind::AndroidId;
+    }
+    if method == "GET_secure" && cfg.bluetooth_mac.is_some() && arg == "bluetooth_address" {
+        return ContentCallKind::BluetoothAddress;
     }
     ContentCallKind::None
 }
@@ -1793,6 +1819,7 @@ pub(super) fn install(
     let needs = hook_cfg.android_id.is_some()
         || hook_cfg.serial.is_some()
         || hook_cfg.imei.is_some()
+        || hook_cfg.bluetooth_mac.is_some()
         || hook_cfg.ram_gb.is_some()
         || (hook_cfg.latitude.is_some() && hook_cfg.longitude.is_some())
         || hook_cfg.wifi_mac.is_some()
@@ -1810,6 +1837,7 @@ pub(super) fn install(
         android_id: hook_cfg.android_id.clone(),
         serial: hook_cfg.serial.clone(),
         imei: hook_cfg.imei.clone(),
+        bluetooth_mac: hook_cfg.bluetooth_mac.clone(),
         ram_gb: hook_cfg.ram_gb,
         location: match (hook_cfg.latitude, hook_cfg.longitude) {
             (Some(lat), Some(lon)) => Some((lat, lon)),
@@ -1840,10 +1868,11 @@ pub(super) fn install(
 
     ORIG_TRANSACT_NATIVE.store(methods[0].fnPtr, Ordering::Release);
     info!(
-        "Installed Zygisk BinderProxy hook: aid={} serial={} imei={} wifi={} force_wifi={} ram={:?} loc={}",
+        "Installed Zygisk BinderProxy hook: aid={} serial={} imei={} bt={} wifi={} force_wifi={} ram={:?} loc={}",
         cfg.android_id.as_deref().unwrap_or("-"),
         cfg.serial.as_deref().unwrap_or("-"),
         cfg.imei.as_deref().unwrap_or("-"),
+        cfg.bluetooth_mac.as_deref().unwrap_or("-"),
         cfg.wifi_mac.as_deref().unwrap_or("-"),
         cfg.force_wifi,
         cfg.ram_gb,

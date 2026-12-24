@@ -19,6 +19,7 @@ pub(super) struct HookConfig {
     pub serial: Option<String>,
     pub android_id: Option<String>,
     pub imei: Option<String>,
+    pub bluetooth_mac: Option<String>,
     pub wifi_mac: Option<String>,
     pub wifi_ssid: Option<String>,
     pub wifi_bssid: Option<String>,
@@ -67,6 +68,7 @@ impl HookConfig {
         let imei = clean(&merged.imei).filter(|s| {
             s.len() == 15 && s.chars().all(|c| c.is_ascii_digit())
         });
+        let bluetooth_mac = clean_mac(&merged.bluetooth_mac);
         let wifi_mac = clean_mac(&merged.wifi_mac);
         let wifi_ssid = clean(&merged.wifi_ssid).map(|s| s.trim_matches('"').to_string());
         let wifi_ssid = wifi_ssid.filter(|s| !s.is_empty());
@@ -89,6 +91,7 @@ impl HookConfig {
             serial,
             android_id,
             imei,
+            bluetooth_mac,
             wifi_mac,
             wifi_ssid,
             wifi_bssid,
@@ -110,6 +113,7 @@ impl HookConfig {
         self.serial.is_some()
             || self.android_id.is_some()
             || self.imei.is_some()
+            || self.bluetooth_mac.is_some()
             || self.wifi_mac.is_some()
             || self.wifi_ssid.is_some()
             || self.wifi_bssid.is_some()
@@ -150,9 +154,11 @@ pub(crate) fn install(
 
     if active {
         info!(
-            "Hooks active: serial={} aid={} wifi_mac={} ssid={} bssid={} ip={} tz={} loc={} ram={:?} gpu={}",
+            "Hooks active: serial={} aid={} imei={} bt_mac={} wifi_mac={} ssid={} bssid={} ip={} tz={} loc={} ram={:?} gpu={}",
             cfg.serial.as_deref().unwrap_or("-"),
             cfg.android_id.as_deref().unwrap_or("-"),
+            cfg.imei.as_deref().unwrap_or("-"),
+            cfg.bluetooth_mac.as_deref().unwrap_or("-"),
             cfg.wifi_mac.as_deref().unwrap_or("-"),
             cfg.wifi_ssid.as_deref().unwrap_or("-"),
             cfg.wifi_bssid.as_deref().unwrap_or("-"),
