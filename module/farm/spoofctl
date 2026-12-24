@@ -1,0 +1,547 @@
+#!/system/bin/sh
+# spoofctl v0.3 — 按 App 独立改参：
+# 每个 App 生成自己的 [[apps]] 完整配置块（从模板复制全部字段 + custom_props 里的随机序列号），
+# 不再把序列号写在模板层导致同模板多个 App 串号。
+# 只用 shell + awk，不改系统分区；先备份、再改写、再校验，失败自动回滚。
+
+CONFIG="${ZFM_CONFIG:-/data/adb/z-for-m8/config/config.toml}"
+FARM_DIR="${FARM_DIR:-/data/adb/farm}"
+
+die() {
+    echo "spoofctl: $*" >&2
+    exit 1
+}
+
+templates() {
+    awk '
+        /^\[templates\.[A-Za-z0-9_]+\][[:space:]]*$/ {
+            s = $0
+            sub(/^\[templates\./, "", s)
+            sub(/\][[:space:]]*$/, "", s)
+            print s
+        }
+    ' "$CONFIG"
+}
+
+template_exists() {
+    templates | grep -Fxq "$1"
+}
+
+# 读取某包当前绑定的模板：优先 [[apps]] 块里的 # farm_template 注释，其次模板 packages 列表
+current_for() {
+    pkg="$1"
+    res="$(awk -v pkg="$pkg" '
+        function val(line, s) {
+            s = line
+            sub(/^[^=]*=[[:space:]]*/, "", s)
+            sub(/[[:space:]]*$/, "", s)
+            if (s ~ /^".*"$/) { sub(/^"/, "", s); sub(/"$/, "", s) }
+            return s
+        }
+        function flush_app() {
+            if (in_app && app_pkg == pkg && app_tpl != "") { print app_tpl; found = 1 }
+            in_app = 0; app_pkg = ""; app_tpl = ""
+        }
+        BEGIN { in_app = 0; app_pkg = ""; app_tpl = ""; found = 0 }
+        /^\[\[apps\]\][[:space:]]*$/ {
+            flush_app()
+            in_app = 1; app_pkg = ""; app_tpl = ""
+            next
+        }
+        in_app && /^# farm_template[[:space:]]*=/ {
+            s = $0
+            sub(/^#[[:space:]]*farm_template[[:space:]]*=[[:space:]]*/, "", s)
+            sub(/[[:space:]]*$/, "", s)
+            app_tpl = s
+            next
+        }
+        in_app && /^package[[:space:]]*=/ { app_pkg = val($0); next }
+        in_app && /^\[apps\.custom_props\][[:space:]]*$/ { next }
+        in_app && /^\[/ { flush_app() }
+        END {
+            flush_app()
+            if (found) exit 0
+            exit 1
+        }
+    ' "$CONFIG" 2>/dev/null)"
+    if [ -n "$res" ]; then
+        echo "$res"
+        return 0
+    fi
+    awk -v pkg="$pkg" '
+        /^\[templates\.[A-Za-z0-9_]+\][[:space:]]*$/ {
+            s = $0
+            sub(/^\[templates\./, "", s)
+            sub(/\][[:space:]]*$/, "", s)
+            cur = s
+            next
+        }
+        /^\[/ { cur = ""; next }
+        cur != "" && /^packages[[:space:]]*=/ {
+            line = $0
+            while (match(line, /"[^"]*"/)) {
+                tok = substr(line, RSTART + 1, RLENGTH - 2)
+                line = substr(line, RSTART + RLENGTH)
+                if (tok == pkg) {
+                    print cur
+                    exit
+                }
+            }
+        }
+    ' "$CONFIG"
+}
+
+# 从模板生成一个完整的 [[apps]] 块
+# 身份/网络/位置字段来自 apply 分支设置的全局变量（由总控按 seed 随机生成并下发）
+emit_app_block() {
+    tpl="$1"
+    pkg="$2"
+    serial="$3"
+    awk -v tpl="$tpl" -v pkg="$pkg" -v serial="$serial" \
+        -v android_id="$ID_ANDROID_ID" -v wifi_mac="$ID_WIFI_MAC" \
+        -v wifi_ssid="$ID_WIFI_SSID" -v wifi_bssid="$ID_WIFI_BSSID" \
+        -v ip_address="$ID_IP_ADDRESS" -v timezone="$ID_TIMEZONE" \
+        -v latitude="$ID_LATITUDE" -v longitude="$ID_LONGITUDE" '
+        function begin_main() { in_main = 0; in_packages = 0; main_n = 0; props_n = 0 }
+        /^\[templates\.[A-Za-z0-9_]+\][[:space:]]*$/ {
+            s = $0
+            sub(/^\[templates\./, "", s)
+            sub(/\][[:space:]]*$/, "", s)
+            if (s == tpl) { in_main = 1 } else { in_main = 0 }
+            in_props = 0
+            next
+        }
+        /^\[templates\.[A-Za-z0-9_]+\.custom_props\][[:space:]]*$/ {
+            s = $0
+            sub(/^\[templates\./, "", s)
+            sub(/\.custom_props\][[:space:]]*$/, "", s)
+            if (s == tpl) { in_props = 1 } else { in_props = 0 }
+            in_main = 0
+            next
+        }
+        /^\[/ { in_main = 0; in_props = 0; in_packages = 0; next }
+        {
+            if (in_packages) {
+                if ($0 ~ /\]/) in_packages = 0
+                next
+            }
+            if (in_main) {
+                if ($0 ~ /^[[:space:]]*$/) next
+                if ($0 ~ /^packages[[:space:]]*=/) {
+                    if ($0 !~ /\]/) in_packages = 1
+                    next
+                }
+                # 这些按 App 随机生成的身份/环境字段不允许从模板带过来，避免重复键
+                if ($0 ~ /^serial[[:space:]]*=/ || $0 ~ /^android_id[[:space:]]*=/ || \
+                    $0 ~ /^wifi_mac[[:space:]]*=/ || $0 ~ /^wifi_ssid[[:space:]]*=/ || \
+                    $0 ~ /^wifi_bssid[[:space:]]*=/ || $0 ~ /^ip_address[[:space:]]*=/ || \
+                    $0 ~ /^timezone[[:space:]]*=/ || $0 ~ /^latitude[[:space:]]*=/ || \
+                    $0 ~ /^longitude[[:space:]]*=/) next
+                main[++main_n] = $0
+                next
+            }
+            if (in_props) {
+                if ($0 ~ /^[[:space:]]*$/) next
+                if ($0 ~ /^"ro\.(boot\.)?serialno"[[:space:]]*=/) next
+                props[++props_n] = $0
+                next
+            }
+        }
+        END {
+            if (main_n == 0) exit 1
+            print "[[apps]]"
+            print "# farm_template = " tpl
+            print "package = \"" pkg "\""
+            for (i = 1; i <= main_n; i++) print main[i]
+            if (serial != "") print "serial = \"" serial "\""
+            if (android_id != "") print "android_id = \"" android_id "\""
+            if (wifi_mac != "") print "wifi_mac = \"" wifi_mac "\""
+            if (wifi_ssid != "") print "wifi_ssid = \"" wifi_ssid "\""
+            if (wifi_bssid != "") print "wifi_bssid = \"" wifi_bssid "\""
+            if (ip_address != "") print "ip_address = \"" ip_address "\""
+            if (timezone != "") print "timezone = \"" timezone "\""
+            if (latitude != "") print "latitude = " latitude
+            if (longitude != "") print "longitude = " longitude
+            if (serial != "" || props_n > 0) {
+                print ""
+                print "[apps.custom_props]"
+                if (serial != "") {
+                    print "\"ro.serialno\" = \"" serial "\""
+                    print "\"ro.boot.serialno\" = \"" serial "\""
+                }
+                for (i = 1; i <= props_n; i++) print props[i]
+            }
+        }
+    ' "$CONFIG"
+}
+
+# 校验新配置：
+# - 模板 packages 列表里不能再有该包名
+# - apply: 恰好一个该包的 [[apps]] 块，模板标记、model/fingerprint/dpi 与模板一致，序列号属性唯一且等于 serial
+# - remove: 没有该包的 [[apps]] 块
+verify_result() {
+    cfg="$1"
+    mode="$2"
+    tpl="$3"
+    pkg="$4"
+    serial="$5"
+    awk -v mode="$mode" -v tpl="$tpl" -v pkg="$pkg" -v ser="$serial" \
+        -v want_aid="$ID_ANDROID_ID" -v want_wifi="$ID_WIFI_MAC" \
+        -v want_ssid="$ID_WIFI_SSID" -v want_bssid="$ID_WIFI_BSSID" \
+        -v want_ip="$ID_IP_ADDRESS" -v want_tz="$ID_TIMEZONE" \
+        -v want_lat="$ID_LATITUDE" -v want_lon="$ID_LONGITUDE" '
+        function val(line, s) {
+            s = line
+            sub(/^[^=]*=[[:space:]]*/, "", s)
+            sub(/[[:space:]]*$/, "", s)
+            if (s ~ /^".*"$/) { sub(/^"/, "", s); sub(/"$/, "", s) }
+            return s
+        }
+        function reset_app() {
+            in_app = 0; app_pkg = ""; app_tpl = ""; app_model = ""; app_fp = ""; app_dpi = ""
+            app_ser = ""; app_aid = ""; app_wifi = ""; app_ssid = ""; app_bssid = ""
+            app_ip = ""; app_tz = ""; app_lat = ""; app_lon = ""
+            in_app_props = 0; c1 = 0; c2 = 0; ok1 = 0; ok2 = 0
+        }
+        function flush_app() {
+            if (in_app && app_pkg == pkg) {
+                app_count++
+                got_tpl = app_tpl; got_model = app_model; got_fp = app_fp; got_dpi = app_dpi
+                got_ser = app_ser; got_aid = app_aid; got_wifi = app_wifi; got_ssid = app_ssid
+                got_bssid = app_bssid; got_ip = app_ip; got_tz = app_tz
+                got_lat = app_lat; got_lon = app_lon
+                got_c1 = c1; got_c2 = c2; got_ok1 = ok1; got_ok2 = ok2
+            }
+            reset_app()
+        }
+        BEGIN {
+            cur_tpl = ""; in_tpl_packages = 0; tpl_has_pkg = 0
+            reset_app()
+            tpl_model = ""; tpl_fp = ""; tpl_dpi = ""; tpl_found = 0
+            app_count = 0
+        }
+        /^\[templates\.[A-Za-z0-9_]+\][[:space:]]*$/ {
+            flush_app()
+            s = $0
+            sub(/^\[templates\./, "", s)
+            sub(/\][[:space:]]*$/, "", s)
+            cur_tpl = s
+            in_tpl_packages = 0
+            if (s == tpl) tpl_found = 1
+            next
+        }
+        /^\[templates\.[A-Za-z0-9_]+\.custom_props\][[:space:]]*$/ {
+            flush_app()
+            cur_tpl = ""
+            in_tpl_packages = 0
+            next
+        }
+        /^\[\[apps\]\][[:space:]]*$/ {
+            flush_app()
+            in_app = 1
+            next
+        }
+        in_app && /^\[apps\.custom_props\][[:space:]]*$/ {
+            in_app_props = 1
+            next
+        }
+        in_app && /^\[/ {
+            flush_app()
+            # 继续按普通表头处理
+            if ($0 ~ /^\[templates\./) {
+                # 极少见：apps 块出现在模板之前；不重复解析，直接跳过
+                next
+            }
+            next
+        }
+        in_app {
+            if ($0 ~ /^package[[:space:]]*=/) { app_pkg = val($0); next }
+            if ($0 ~ /^# farm_template[[:space:]]*=/) {
+                s = $0
+                sub(/^#[[:space:]]*farm_template[[:space:]]*=[[:space:]]*/, "", s)
+                sub(/[[:space:]]*$/, "", s)
+                app_tpl = s
+                next
+            }
+            if (in_app_props) {
+                if ($0 ~ /^"ro\.serialno"[[:space:]]*=/) {
+                    c1++
+                    if (val($0) == ser) ok1 = 1
+                } else if ($0 ~ /^"ro\.boot\.serialno"[[:space:]]*=/) {
+                    c2++
+                    if (val($0) == ser) ok2 = 1
+                }
+            } else if ($0 ~ /^model[[:space:]]*=/) { app_model = val($0) }
+            else if ($0 ~ /^fingerprint[[:space:]]*=/) { app_fp = val($0) }
+            else if ($0 ~ /^dpi[[:space:]]*=/) { app_dpi = val($0) }
+            else if ($0 ~ /^serial[[:space:]]*=/) { app_ser = val($0) }
+            else if ($0 ~ /^android_id[[:space:]]*=/) { app_aid = val($0) }
+            else if ($0 ~ /^wifi_mac[[:space:]]*=/) { app_wifi = val($0) }
+            else if ($0 ~ /^wifi_ssid[[:space:]]*=/) { app_ssid = val($0) }
+            else if ($0 ~ /^wifi_bssid[[:space:]]*=/) { app_bssid = val($0) }
+            else if ($0 ~ /^ip_address[[:space:]]*=/) { app_ip = val($0) }
+            else if ($0 ~ /^timezone[[:space:]]*=/) { app_tz = val($0) }
+            else if ($0 ~ /^latitude[[:space:]]*=/) { app_lat = val($0) }
+            else if ($0 ~ /^longitude[[:space:]]*=/) { app_lon = val($0) }
+            next
+        }
+        cur_tpl != "" {
+            if (in_tpl_packages) {
+                line = $0
+                while (match(line, /"[^"]*"/)) {
+                    tok = substr(line, RSTART + 1, RLENGTH - 2)
+                    line = substr(line, RSTART + RLENGTH)
+                    if (tok == pkg) tpl_has_pkg = 1
+                }
+                if ($0 ~ /\]/) in_tpl_packages = 0
+                next
+            }
+            if ($0 ~ /^packages[[:space:]]*=/) {
+                line = $0
+                while (match(line, /"[^"]*"/)) {
+                    tok = substr(line, RSTART + 1, RLENGTH - 2)
+                    line = substr(line, RSTART + RLENGTH)
+                    if (tok == pkg) tpl_has_pkg = 1
+                }
+                if ($0 !~ /\]/) in_tpl_packages = 1
+                next
+            }
+            if (cur_tpl == tpl) {
+                if ($0 ~ /^model[[:space:]]*=/) tpl_model = val($0)
+                else if ($0 ~ /^fingerprint[[:space:]]*=/) tpl_fp = val($0)
+                else if ($0 ~ /^dpi[[:space:]]*=/) tpl_dpi = val($0)
+            }
+        }
+        END {
+            flush_app()
+            bad = 0
+            if (tpl_has_pkg) bad = 1
+            if (mode == "apply") {
+                if (!tpl_found) bad = 1
+                if (app_count != 1) bad = 1
+                if (got_tpl != tpl) bad = 1
+                if (got_model != tpl_model || tpl_model == "") bad = 1
+                if (got_fp != tpl_fp || tpl_fp == "") bad = 1
+                if (tpl_dpi != "" && got_dpi != tpl_dpi) bad = 1
+                if (ser != "") {
+                    if (got_c1 != 1 || got_c2 != 1 || !got_ok1 || !got_ok2) bad = 1
+                    if (got_ser != ser) bad = 1
+                }
+                if (want_aid != "" && got_aid != want_aid) bad = 1
+                if (want_wifi != "" && got_wifi != want_wifi) bad = 1
+                if (want_ssid != "" && got_ssid != want_ssid) bad = 1
+                if (want_bssid != "" && got_bssid != want_bssid) bad = 1
+                if (want_ip != "" && got_ip != want_ip) bad = 1
+                if (want_tz != "" && got_tz != want_tz) bad = 1
+                if (want_lat != "") {
+                    if (got_lat == "" || (got_lat + 0) != (want_lat + 0)) bad = 1
+                }
+                if (want_lon != "") {
+                    if (got_lon == "" || (got_lon + 0) != (want_lon + 0)) bad = 1
+                }
+            } else {
+                if (app_count != 0) bad = 1
+            }
+            exit bad
+        }
+    ' "$cfg"
+}
+
+edit_config() {
+    mode="$1"
+    pkg="$2"
+    tpl="$3"
+    serial="$4"
+    mkdir -p "$FARM_DIR/archive" || die "无法创建归档目录"
+    bak="$FARM_DIR/archive/config-$(date +%s).toml"
+    cp "$CONFIG" "$bak" || die "备份配置失败"
+    tmp="${CONFIG}.tmp.$$"
+    block="${CONFIG}.appblock.$$"
+
+    # 现有配置：把包名从所有模板 packages 列表移除；丢掉该包旧的 [[apps]] 块（整块，包括 [apps.custom_props]）
+    awk -v pkg="$pkg" '
+        function emit_packages(line,   s, out, i, cnt, arr, tok) {
+            cnt = 0
+            s = line
+            while (match(s, /"[^"]*"/)) {
+                tok = substr(s, RSTART + 1, RLENGTH - 2)
+                s = substr(s, RSTART + RLENGTH)
+                if (tok != pkg) { cnt++; arr[cnt] = tok }
+            }
+            out = "packages = ["
+            for (i = 1; i <= cnt; i++) out = out (i == 1 ? " " : ", ") "\"" arr[i] "\""
+            out = out " ]"
+            print out
+        }
+        function flush_app(   i) {
+            if (in_app) {
+                if (!app_is_target) {
+                    for (i = 1; i <= app_n; i++) print appbuf[i]
+                }
+                app_n = 0; app_is_target = 0; in_app = 0
+            }
+        }
+        BEGIN { cur_tpl = ""; in_app = 0; app_n = 0; app_is_target = 0 }
+        /^\[\[apps\]\][[:space:]]*$/ {
+            flush_app()
+            in_app = 1; app_n = 1; app_is_target = 0; appbuf[app_n] = $0
+            next
+        }
+        in_app {
+            if ($0 ~ /^\[apps\.custom_props\][[:space:]]*$/) {
+                appbuf[++app_n] = $0
+                next
+            }
+            if ($0 ~ /^\[/) {
+                flush_app()
+                # 继续按普通表头处理
+            } else {
+                if ($0 ~ /^package[[:space:]]*=/) {
+                    s = $0
+                    sub(/^[^=]*=[[:space:]]*/, "", s)
+                    if (s ~ /^".*"$/) { sub(/^"/, "", s); sub(/"$/, "", s) }
+                    if (s == pkg) app_is_target = 1
+                }
+                appbuf[++app_n] = $0
+                next
+            }
+        }
+        /^\[templates\.[A-Za-z0-9_]+\][[:space:]]*$/ {
+            s = $0
+            sub(/^\[templates\./, "", s)
+            sub(/\][[:space:]]*$/, "", s)
+            cur_tpl = s
+            print
+            next
+        }
+        /^\[/ {
+            cur_tpl = ""
+            print
+            next
+        }
+        cur_tpl != "" && /^packages[[:space:]]*=/ {
+            emit_packages($0)
+            next
+        }
+        { print }
+        END { flush_app() }
+    ' "$CONFIG" > "$tmp" || { rm -f "$tmp"; die "生成新配置失败"; }
+
+    if [ "$mode" = "apply" ]; then
+        if ! emit_app_block "$tpl" "$pkg" "$serial" > "$block"; then
+            rm -f "$tmp" "$block"
+            die "模板字段读取失败: $tpl"
+        fi
+        {
+            echo ""
+            cat "$block"
+        } >> "$tmp" || { rm -f "$tmp" "$block"; die "写入新配置块失败"; }
+        rm -f "$block"
+    fi
+
+    if ! verify_result "$tmp" "$mode" "$tpl" "$pkg" "$serial"; then
+        rm -f "$tmp"
+        die "新配置校验失败，原配置未改动"
+    fi
+
+    cp "$CONFIG" "${CONFIG}.rollback.$$" || { rm -f "$tmp"; die "保存回滚点失败"; }
+    cat "$tmp" > "$CONFIG" || { rm -f "$tmp"; cp "${CONFIG}.rollback.$$" "$CONFIG"; die "写入配置失败，已回滚"; }
+    rm -f "$tmp"
+    if ! verify_result "$CONFIG" "$mode" "$tpl" "$pkg" "$serial"; then
+        cp "${CONFIG}.rollback.$$" "$CONFIG"
+        rm -f "${CONFIG}.rollback.$$"
+        die "落盘后校验失败，已回滚"
+    fi
+    rm -f "${CONFIG}.rollback.$$"
+    echo "backup=$bak"
+}
+
+ID_ANDROID_ID=""
+ID_WIFI_MAC=""
+ID_WIFI_SSID=""
+ID_WIFI_BSSID=""
+ID_IP_ADDRESS=""
+ID_TIMEZONE=""
+ID_LATITUDE=""
+ID_LONGITUDE=""
+
+check_coord() {
+    cname="$1"
+    cval="$2"
+    clo="$3"
+    chi="$4"
+    [ -z "$cval" ] && return 0
+    echo "$cval" | grep -Eq '^-?[0-9]+(\.[0-9]+)?$' || die "$cname 格式不合法"
+    awk -v v="$cval" -v lo="$clo" -v hi="$chi" 'BEGIN { exit !((v + 0) >= lo && (v + 0) <= hi) }' || die "$cname 超出范围"
+}
+
+cmd="${1:-}"
+case "$cmd" in
+    templates)
+        templates
+        ;;
+    current)
+        [ -n "${2:-}" ] || die "用法: spoofctl current <package>"
+        res="$(current_for "$2")"
+        [ -n "$res" ] && echo "$res" || echo "none"
+        ;;
+    apply)
+        [ -n "${2:-}" ] && [ -n "${3:-}" ] || die "用法: spoofctl apply <package> <template> [seed] [serial] [android_id] [wifi_mac] [wifi_ssid] [wifi_bssid] [ip_address] [timezone] [latitude] [longitude]"
+        pkg="$2"
+        tpl="$3"
+        seed="${4:-}"
+        serial="${5:-}"
+        ID_ANDROID_ID="${6:-}"
+        ID_WIFI_MAC="${7:-}"
+        ID_WIFI_SSID="${8:-}"
+        ID_WIFI_BSSID="${9:-}"
+        ID_IP_ADDRESS="${10:-}"
+        ID_TIMEZONE="${11:-}"
+        ID_LATITUDE="${12:-}"
+        ID_LONGITUDE="${13:-}"
+        echo "$pkg" | grep -Eq '^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)+$' || die "包名不合法"
+        template_exists "$tpl" || die "模板不存在: $tpl"
+        if [ -n "$serial" ]; then
+            echo "$serial" | grep -Eq '^[0-9a-f]{8}$' || die "序列号格式应为 8 位小写十六进制"
+        fi
+        if [ -n "$ID_ANDROID_ID" ]; then
+            echo "$ID_ANDROID_ID" | grep -Eq '^[0-9a-f]{16}$' || die "android_id 格式应为 16 位小写十六进制"
+        fi
+        for _mac in "$ID_WIFI_MAC" "$ID_WIFI_BSSID"; do
+            if [ -n "$_mac" ]; then
+                echo "$_mac" | grep -Eq '^([0-9a-f]{2}:){5}[0-9a-f]{2}$' || die "MAC 格式不合法: $_mac"
+            fi
+        done
+        if [ -n "$ID_WIFI_SSID" ]; then
+            echo "$ID_WIFI_SSID" | grep -Eq '^[A-Za-z0-9_.-]{1,32}$' || die "wifi_ssid 格式不合法（仅允许字母数字 _ . -，最长32）"
+        fi
+        if [ -n "$ID_IP_ADDRESS" ]; then
+            echo "$ID_IP_ADDRESS" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$' || die "ip_address 格式不合法"
+            echo "$ID_IP_ADDRESS" | awk -F. '{ for (i = 1; i <= 4; i++) if ($i + 0 < 0 || $i + 0 > 255) exit 1 }' || die "ip_address 数值超出范围"
+        fi
+        if [ -n "$ID_TIMEZONE" ]; then
+            echo "$ID_TIMEZONE" | grep -Eq '^[A-Za-z0-9_+/-]+$' || die "timezone 格式不合法"
+        fi
+        if [ -n "$ID_LATITUDE" ] && [ -z "$ID_LONGITUDE" ] || [ -z "$ID_LATITUDE" ] && [ -n "$ID_LONGITUDE" ]; then
+            die "latitude 与 longitude 必须同时提供"
+        fi
+        check_coord latitude "$ID_LATITUDE" -90 90
+        check_coord longitude "$ID_LONGITUDE" -180 180
+        edit_config apply "$pkg" "$tpl" "$serial"
+        am force-stop "$pkg" >/dev/null 2>&1
+        echo "applied $pkg -> $tpl seed=${seed:-none} serial=${serial:-none} android_id=${ID_ANDROID_ID:-none} wifi_mac=${ID_WIFI_MAC:-none} ssid=${ID_WIFI_SSID:-none} ip=${ID_IP_ADDRESS:-none} tz=${ID_TIMEZONE:-none} scope=app"
+        ;;
+    remove|restore)
+        [ -n "${2:-}" ] || die "用法: spoofctl remove <package>"
+        pkg="$2"
+        echo "$pkg" | grep -Eq '^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)+$' || die "包名不合法"
+        edit_config remove "$pkg" "" ""
+        am force-stop "$pkg" >/dev/null 2>&1
+        echo "removed $pkg"
+        exit 0
+        ;;
+    *)
+        echo "用法: spoofctl {templates|current <pkg>|apply <pkg> <tpl> [seed] [serial] [android_id] [wifi_mac] [wifi_ssid] [wifi_bssid] [ip_address] [timezone] [latitude] [longitude]|remove <pkg>}" >&2
+        exit 2
+        ;;
+esac

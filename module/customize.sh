@@ -91,6 +91,23 @@ if [ "$SHOULD_COPY_CONFIG" = true ]; then
 fi
 
 
+
+# ── 群控手机端代理（合并进本模块，安装时一并部署）──
+FARM_DIR="/data/adb/farm"
+mkdir -p "$FARM_DIR/logs" "$FARM_DIR/profiles" "$FARM_DIR/archive"
+chmod 755 "$FARM_DIR" "$FARM_DIR/logs" "$FARM_DIR/profiles" "$FARM_DIR/archive"
+if [ -f "$MODPATH/farm/farm-agent.sh" ] && [ -f "$MODPATH/farm/spoofctl" ]; then
+    cp -f "$MODPATH/farm/farm-agent.sh" "$FARM_DIR/farm-agent.sh"
+    cp -f "$MODPATH/farm/spoofctl" "$FARM_DIR/spoofctl"
+    chmod 755 "$FARM_DIR/farm-agent.sh" "$FARM_DIR/spoofctl"
+    tr_print "- 群控代理已部署到: $FARM_DIR" "- Farm agent deployed to: $FARM_DIR"
+fi
+if [ ! -f "$FARM_DIR/agent.conf" ] && [ -f "$MODPATH/farm/agent.conf.example" ]; then
+    cp -f "$MODPATH/farm/agent.conf.example" "$FARM_DIR/agent.conf"
+    chmod 600 "$FARM_DIR/agent.conf"
+    tr_print "- 已生成群控配置模板: $FARM_DIR/agent.conf（请填写总控地址和 Token）" "- Farm config template created: $FARM_DIR/agent.conf (fill server URL and token)"
+fi
+
 rm -f "$MODPATH/config.toml"
 
 tr_print "- 配置文件位置: $CONFIG_FILE" "- Config file location: $CONFIG_FILE"
