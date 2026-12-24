@@ -22,6 +22,7 @@ use crate::procmaps;
 use crate::sys;
 
 use super::HookConfig;
+use super::power::{HeadsetMode, PowerSpoof};
 
 const GL_VENDOR: u32 = 0x1F00;
 const GL_RENDERER: u32 = 0x1F01;
@@ -36,6 +37,7 @@ struct GpuConfig {
 struct NativeConfig {
     wifi_mac_bytes: Option<Vec<u8>>,
     meminfo_bytes: Option<Vec<u8>>,
+    power_files: Vec<(&'static [u8], Vec<u8>)>,
     ram_gb: Option<u32>,
     gpu: Option<GpuConfig>,
     need_vfs: bool,
@@ -172,7 +174,55 @@ fn maybe_virtual_fs_fd(dirfd: c_int, path_bytes: &[u8], flags: c_int) -> Option<
     {
         return sys::memfd_create_bytes(c"", mac);
     }
+    for (path, data) in &cfg.power_files {
+        if effective_path == *path {
+            return sys::memfd_create_bytes(c"", data);
+        }
+    }
     None
+}
+
+/// 把电源与外设状态映射成 sysfs 假文件；只提供状态快照，不模拟充放电曲线。
+fn build_power_files(power: &PowerSpoof) -> Vec<(&'static [u8], Vec<u8>)> {
+    let mut files = Vec::new();
+    if let Some(level) = power.battery_level {
+        files.push((
+            &b"/sys/class/power_supply/battery/capacity"[..],
+            format!("{level}\n").into_bytes(),
+        ));
+    }
+    if let Some(temp) = power.battery_temp_decic {
+        files.push((
+            &b"/sys/class/power_supply/battery/temp"[..],
+            format!("{temp}\n").into_bytes(),
+        ));
+    }
+    if let Some(charging) = power.charging {
+        files.push((
+            &b"/sys/class/power_supply/battery/status"[..],
+            charging.sysfs_status().as_bytes().to_vec(),
+        ));
+        let online = if charging.plugged() != 0 { "1\n" } else { "0\n" };
+        files.push((
+            &b"/sys/class/power_supply/usb/online"[..],
+            online.as_bytes().to_vec(),
+        ));
+        files.push((
+            &b"/sys/class/power_supply/ac/online"[..],
+            online.as_bytes().to_vec(),
+        ));
+    }
+    if let Some(headset) = power.headset {
+        let state = match headset {
+            HeadsetMode::Plugged => "1\n",
+            HeadsetMode::Unplugged => "0\n",
+        };
+        files.push((
+            &b"/sys/class/switch/h2w/state"[..],
+            state.as_bytes().to_vec(),
+        ));
+    }
+    files
 }
 
 unsafe fn openat_impl(
@@ -659,6 +709,7 @@ pub(super) fn install(
         .as_deref()
         .map(|m| format!("{m}\n").into_bytes());
     let meminfo_bytes = hook_cfg.ram_gb.map(build_meminfo);
+    let power_files = build_power_files(&hook_cfg.power);
 
     let gpu = if hook_cfg.gpu_renderer.is_some()
         || hook_cfg.gpu_vendor.is_some()
@@ -689,7 +740,7 @@ pub(super) fn install(
         None
     };
 
-    let need_vfs = wifi_mac_bytes.is_some() || meminfo_bytes.is_some();
+    let need_vfs = wifi_mac_bytes.is_some() || meminfo_bytes.is_some() || !power_files.is_empty();
     let need_getifaddrs = wifi_mac_bytes.is_some();
     let need_sysinfo = hook_cfg.ram_gb.is_some();
     let need_platform_gl = gpu.is_some();
@@ -700,6 +751,7 @@ pub(super) fn install(
     let _ = NATIVE_CFG.set(NativeConfig {
         wifi_mac_bytes,
         meminfo_bytes,
+        power_files,
         ram_gb: hook_cfg.ram_gb,
         gpu,
         need_vfs,

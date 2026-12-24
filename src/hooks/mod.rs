@@ -3,6 +3,7 @@
 
 mod binder;
 mod native;
+mod power;
 mod timezone;
 
 use std::net::Ipv4Addr;
@@ -31,6 +32,7 @@ pub(super) struct HookConfig {
     pub gpu_vendor: Option<String>,
     pub gpu_renderer: Option<String>,
     pub gpu_gl_version: Option<String>,
+    pub power: power::PowerSpoof,
 }
 
 fn clean(value: &Option<String>) -> Option<String> {
@@ -103,6 +105,12 @@ impl HookConfig {
             gpu_vendor: clean(&merged.gpu_vendor),
             gpu_renderer: clean(&merged.gpu_renderer),
             gpu_gl_version: clean(&merged.gpu_gl_version),
+            power: power::PowerSpoof::from_fields(
+                &merged.battery_level,
+                &merged.battery_temp_c,
+                &merged.charging,
+                &merged.headset,
+            ),
         };
         // 工作室机器无 SIM、通过网卡联网：只要该 App 有任意改参配置，就统一按 Wi-Fi 呈现。
         cfg.force_wifi = cfg.has_any();
@@ -124,6 +132,7 @@ impl HookConfig {
             || self.gpu_vendor.is_some()
             || self.gpu_renderer.is_some()
             || self.gpu_gl_version.is_some()
+            || self.power.any()
     }
 }
 
@@ -154,7 +163,7 @@ pub(crate) fn install(
 
     if active {
         info!(
-            "Hooks active: serial={} aid={} imei={} bt_mac={} wifi_mac={} ssid={} bssid={} ip={} tz={} loc={} ram={:?} gpu={}",
+            "Hooks active: serial={} aid={} imei={} bt_mac={} wifi_mac={} ssid={} bssid={} ip={} tz={} loc={} ram={:?} gpu={} power={}",
             cfg.serial.as_deref().unwrap_or("-"),
             cfg.android_id.as_deref().unwrap_or("-"),
             cfg.imei.as_deref().unwrap_or("-"),
@@ -166,7 +175,8 @@ pub(crate) fn install(
             cfg.timezone.as_deref().unwrap_or("-"),
             cfg.latitude.is_some(),
             cfg.ram_gb,
-            cfg.gpu_renderer.as_deref().unwrap_or("-")
+            cfg.gpu_renderer.as_deref().unwrap_or("-"),
+            cfg.power.any()
         );
     } else {
         warn!("Hook config present but no hook was installed");

@@ -142,6 +142,67 @@ impl RawEnv {
         }
     }
 
+    /// 把 Java `String[]` 静态字段整体替换为给定字符串数组（用于 Build.SUPPORTED_ABIS 等）。
+    pub(crate) fn set_static_string_array_field(
+        &self,
+        class: jni_sys::jclass,
+        field_name: &CStr,
+        values: &[&str],
+    ) -> bool {
+        let Some(field) =
+            self.get_static_field_id(class, field_name, c"[Ljava/lang/String;")
+        else {
+            return false;
+        };
+        let Some(string_cls) = self.find_class(c"java/lang/String") else {
+            return false;
+        };
+        let interface = self.interface();
+        // SAFETY: NewObjectArray 返回局部引用；长度来自 Rust slice。
+        let array = unsafe {
+            (interface.v1_2.NewObjectArray)(
+                self.env,
+                values.len() as jni_sys::jsize,
+                string_cls,
+                ptr::null_mut(),
+            )
+        };
+        if array.is_null() {
+            self.clear_exception();
+            self.delete_local_ref(string_cls);
+            return false;
+        }
+        for (i, value) in values.iter().enumerate() {
+            let Some(jstr) = self.new_string(value) else {
+                self.delete_local_ref(array);
+                self.delete_local_ref(string_cls);
+                return false;
+            };
+            unsafe {
+                // SAFETY: array 和 jstr 都是当前 JNI 栈帧内的合法局部引用。
+                (interface.v1_2.SetObjectArrayElement)(
+                    self.env,
+                    array,
+                    i as jni_sys::jsize,
+                    jstr,
+                );
+            }
+            self.delete_local_ref(jstr);
+        }
+        unsafe {
+            // SAFETY: class/field 已获取，array 是 String[] 局部引用。
+            (interface.v1_2.SetStaticObjectField)(
+                self.env,
+                class,
+                field,
+                array as jni_sys::jobject,
+            );
+        }
+        self.delete_local_ref(array);
+        self.delete_local_ref(string_cls);
+        true
+    }
+
     /// 释放局部引用。
     pub(crate) fn delete_local_ref(&self, object: jni_sys::jobject) {
         if object.is_null() {

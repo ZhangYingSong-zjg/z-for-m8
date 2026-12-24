@@ -75,6 +75,18 @@ pub struct DeviceTemplate {
     /// 模板 OpenGL ES 版本串
     #[serde(default)]
     pub gpu_gl_version: Option<String>,
+    /// 电源与外设状态（默认跟真实）：电量 real / 固定值 "80" / 范围随机 "60-90"
+    #[serde(default)]
+    pub battery_level: Option<String>,
+    /// 电池温度（摄氏度）：real / "32.5" / "28-36"
+    #[serde(default)]
+    pub battery_temp_c: Option<String>,
+    /// 充电状态：real / charging / discharging / full / not_charging
+    #[serde(default)]
+    pub charging: Option<String>,
+    /// 耳机状态：real / plugged / unplugged
+    #[serde(default)]
+    pub headset: Option<String>,
     /// 按 App 独立的身份标识（由 spoofctl 从 profile 写入）
     #[serde(default)]
     pub serial: Option<String>,
@@ -177,6 +189,18 @@ pub struct AppConfig {
     /// 模板 OpenGL ES 版本串
     #[serde(default)]
     pub gpu_gl_version: Option<String>,
+    /// 电源与外设状态（默认跟真实）：电量 real / 固定值 "80" / 范围随机 "60-90"
+    #[serde(default)]
+    pub battery_level: Option<String>,
+    /// 电池温度（摄氏度）：real / "32.5" / "28-36"
+    #[serde(default)]
+    pub battery_temp_c: Option<String>,
+    /// 充电状态：real / charging / discharging / full / not_charging
+    #[serde(default)]
+    pub charging: Option<String>,
+    /// 耳机状态：real / plugged / unplugged
+    #[serde(default)]
+    pub headset: Option<String>,
     /// 按 App 独立的身份标识（由 spoofctl 从 profile 写入）
     #[serde(default)]
     pub serial: Option<String>,

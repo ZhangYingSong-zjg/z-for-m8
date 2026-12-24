@@ -53,6 +53,7 @@ pub fn fake_build_fields(
 
         fake_attestation_fields(&jenv, build_class, merged_config)?;
         fake_version_fields(&jenv, merged_config)?;
+        fake_abi_fields(&jenv, build_class, merged_config)?;
 
         Ok(())
     })();
@@ -138,6 +139,58 @@ fn set_attestation_field(
         set_build_field(env, build_class, field_name, value)?;
     }
 
+    Ok(())
+}
+
+/// 伪装 ABI 字段：小米 8 支持 32 位，而小米 13/14/15 模板是纯 64 位。
+/// 属性里的 `ro.product.cpu.abilist` 只影响后续 getprop，不会改掉 zygote 预初始化的
+/// Build.SUPPORTED_ABIS / CPU_ABI 等静态字段，所以这里按模板显式重写。
+fn fake_abi_fields(
+    env: &RawEnv,
+    build_class: jni_sys::jclass,
+    merged_config: &MergedAppConfig,
+) -> anyhow::Result<()> {
+    let Some(props) = &merged_config.custom_props else {
+        return Ok(());
+    };
+    let Some(raw) = props.get("ro.product.cpu.abilist") else {
+        return Ok(());
+    };
+    if raw.as_str() == "__DELETE__" || raw.as_str() == "__EMPTY__" {
+        return Ok(());
+    }
+    let abis: Vec<&str> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .collect();
+    if abis.is_empty() {
+        return Ok(());
+    }
+
+    if let Some(first) = abis.first() {
+        set_build_field(env, build_class, c"CPU_ABI", first)?;
+    }
+    set_build_field(
+        env,
+        build_class,
+        c"CPU_ABI2",
+        abis.get(1).copied().unwrap_or(""),
+    )?;
+
+    let abis32: Vec<&str> = abis
+        .iter()
+        .copied()
+        .filter(|abi| !abi.contains("64"))
+        .collect();
+    let abis64: Vec<&str> = abis
+        .iter()
+        .copied()
+        .filter(|abi| abi.contains("64"))
+        .collect();
+    let _ = env.set_static_string_array_field(build_class, c"SUPPORTED_ABIS", &abis);
+    let _ = env.set_static_string_array_field(build_class, c"SUPPORTED_32_BIT_ABIS", &abis32);
+    let _ = env.set_static_string_array_field(build_class, c"SUPPORTED_64_BIT_ABIS", &abis64);
     Ok(())
 }
 

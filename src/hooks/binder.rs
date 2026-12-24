@@ -21,6 +21,7 @@ use log::{debug, info};
 use zygisk_api::api::{V4, ZygiskApi};
 
 use super::HookConfig;
+use super::power::PowerSpoof;
 
 const TRANSACTION_INTERFACE: i32 = 1_598_968_902;
 const TRANSACTION_PING: i32 = 1_599_098_439;
@@ -49,6 +50,7 @@ pub(super) struct BinderConfig {
     pub wifi_ssid: Option<String>,
     pub wifi_bssid: Option<String>,
     pub ip_address: Option<String>,
+    pub power: PowerSpoof,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -61,6 +63,8 @@ enum ServiceKind {
     DeviceIdentifiers,
     Telephony,
     Bluetooth,
+    Battery,
+    BatteryStats,
     Other,
 }
 
@@ -85,6 +89,9 @@ enum MethodAction {
     DeviceSerial,
     Imei,
     BluetoothAddress,
+    RegisterReceiver,
+    BatteryProperty,
+    BatteryCharging,
 }
 
 static BINDER_CFG: OnceLock<BinderConfig> = OnceLock::new();
@@ -163,6 +170,7 @@ unsafe extern "C" fn hooked_transact_native(
 
     let mut action = MethodAction::None;
     let mut content_call_kind = ContentCallKind::None;
+    let mut battery_prop_id: i32 = -1;
 
     let mut unowned = unsafe { EnvUnowned::from_raw(raw_env) };
     unowned
@@ -180,6 +188,12 @@ unsafe extern "C" fn hooked_transact_native(
                 let data_obj = ManuallyDrop::new(unsafe { JObject::from_raw(jenv, data) });
                 content_call_kind = classify_settings_call(jenv, &data_obj, cfg);
                 if content_call_kind == ContentCallKind::None {
+                    return Ok(());
+                }
+            } else if act == MethodAction::BatteryProperty {
+                let data_obj = ManuallyDrop::new(unsafe { JObject::from_raw(jenv, data) });
+                battery_prop_id = read_parcel_call_int(jenv, &data_obj).unwrap_or(-1);
+                if battery_prop_id < 0 {
                     return Ok(());
                 }
             }
@@ -279,6 +293,21 @@ unsafe extern "C" fn hooked_transact_native(
                         replace_string_reply(jenv, &reply_obj, bt, true);
                     }
                 }
+                MethodAction::RegisterReceiver => {
+                    if cfg.power.has_battery_or_headset() {
+                        patch_receiver_intent_reply(jenv, &reply_obj, &cfg.power);
+                    }
+                }
+                MethodAction::BatteryProperty => {
+                    if battery_prop_id >= 0 {
+                        patch_battery_property_reply(jenv, &reply_obj, battery_prop_id, &cfg.power);
+                    }
+                }
+                MethodAction::BatteryCharging => {
+                    if let Some(mode) = cfg.power.charging {
+                        patch_battery_charging_reply(jenv, &reply_obj, mode.is_charging());
+                    }
+                }
                 MethodAction::None => {}
             }
             Ok(())
@@ -367,6 +396,8 @@ fn classify_proxy(jenv: &mut Env, proxy: &JObject) -> ServiceKind {
         "android.os.IDeviceIdentifiersPolicyService" => ServiceKind::DeviceIdentifiers,
         "com.android.internal.telephony.ITelephony" => ServiceKind::Telephony,
         "android.bluetooth.IBluetoothManager" => ServiceKind::Bluetooth,
+        "android.os.IBatteryPropertiesRegistrar" => ServiceKind::Battery,
+        "com.android.internal.app.IBatteryStats" => ServiceKind::BatteryStats,
         _ => ServiceKind::Other,
     };
 
@@ -426,7 +457,19 @@ fn fallback_tx_name(
                 "getAllNetworkInfo",
             ),
         ],
-        ServiceKind::Activity => &[(jni_str!("TRANSACTION_getMemoryInfo"), "getMemoryInfo")],
+        ServiceKind::Activity => &[
+            (jni_str!("TRANSACTION_getMemoryInfo"), "getMemoryInfo"),
+            (
+                jni_str!("TRANSACTION_registerReceiver"),
+                "registerReceiver",
+            ),
+            (
+                jni_str!("TRANSACTION_registerReceiverWithFeature"),
+                "registerReceiverWithFeature",
+            ),
+        ],
+        ServiceKind::Battery => &[(jni_str!("TRANSACTION_getProperty"), "getProperty")],
+        ServiceKind::BatteryStats => &[(jni_str!("TRANSACTION_isCharging"), "isCharging")],
         ServiceKind::Location => &[(jni_str!("TRANSACTION_getLastLocation"), "getLastLocation")],
         ServiceKind::Wifi => &[(
             jni_str!("TRANSACTION_getConnectionInfo"),
@@ -490,7 +533,7 @@ fn resolve_action(
             1u8
         }
         ServiceKind::Activity => {
-            if cfg.ram_gb.is_none() {
+            if cfg.ram_gb.is_none() && !cfg.power.has_battery_or_headset() {
                 return MethodAction::None;
             }
             2u8
@@ -529,6 +572,18 @@ fn resolve_action(
             }
             7u8
         }
+        ServiceKind::Battery => {
+            if cfg.power.battery_level.is_none() && cfg.power.charging.is_none() {
+                return MethodAction::None;
+            }
+            8u8
+        }
+        ServiceKind::BatteryStats => {
+            if cfg.power.charging.is_none() {
+                return MethodAction::None;
+            }
+            9u8
+        }
         _ => return MethodAction::None,
     };
 
@@ -549,6 +604,8 @@ fn resolve_action(
         }
         ServiceKind::Telephony => jni_str!("com/android/internal/telephony/ITelephony$Stub"),
         ServiceKind::Bluetooth => jni_str!("android/bluetooth/IBluetoothManager$Stub"),
+        ServiceKind::Battery => jni_str!("android/os/IBatteryPropertiesRegistrar$Stub"),
+        ServiceKind::BatteryStats => jni_str!("com/android/internal/app/IBatteryStats$Stub"),
         _ => return MethodAction::None,
     };
 
@@ -600,6 +657,11 @@ fn resolve_action(
         ) => MethodAction::GetActiveNetworkInfo,
         (ServiceKind::Connectivity, "getAllNetworkInfo") => MethodAction::GetAllNetworkInfo,
         (ServiceKind::Activity, "getMemoryInfo") => MethodAction::GetMemoryInfo,
+        (ServiceKind::Activity, name) if name.starts_with("registerReceiver") => {
+            MethodAction::RegisterReceiver
+        }
+        (ServiceKind::Battery, "getProperty") => MethodAction::BatteryProperty,
+        (ServiceKind::BatteryStats, "isCharging") => MethodAction::BatteryCharging,
         (ServiceKind::Location, "getLastLocation") => MethodAction::GetLastLocation,
         (ServiceKind::Wifi, "getConnectionInfo") => MethodAction::GetWifiConnectionInfo,
         (ServiceKind::DeviceIdentifiers, name) if name.contains("Serial") => {
@@ -801,6 +863,382 @@ fn clear_and_write_no_exception(jenv: &mut Env, reply: &JObject) {
     );
     reset_reply_cursor(jenv, reply);
     let _ = jenv.call_method(reply, jni_str!("writeNoException"), jni_sig!("()V"), &[]);
+}
+
+/// 读取 Binder data Parcel 里接口令牌后的第一个 int（BatteryProperties.getProperty 的 id）。
+fn read_parcel_call_int(jenv: &mut Env, parcel: &JObject) -> Option<i32> {
+    let pos = jenv
+        .call_method(parcel, jni_str!("dataPosition"), jni_sig!("()I"), &[])
+        .and_then(|v| v.i())
+        .ok()?;
+    let _ = jenv.call_method(
+        parcel,
+        jni_str!("setDataPosition"),
+        jni_sig!("(I)V"),
+        &[JValue::Int(0)],
+    );
+    let result = match jenv.call_method(
+        parcel,
+        jni_str!("readInterfaceToken"),
+        jni_sig!("()Ljava/lang/CharSequence;"),
+        &[],
+    ) {
+        Ok(_) => jenv
+            .call_method(parcel, jni_str!("readInt"), jni_sig!("()I"), &[])
+            .and_then(|v| v.i())
+            .ok(),
+        Err(_) => None,
+    };
+    let _ = jenv.call_method(
+        parcel,
+        jni_str!("setDataPosition"),
+        jni_sig!("(I)V"),
+        &[JValue::Int(pos)],
+    );
+    if result.is_none() {
+        jenv.exception_clear();
+    }
+    result
+}
+
+fn bundle_put_int(jenv: &mut Env, bundle: &JObject, key: &str, value: i32) {
+    let Ok(k) = jenv.new_string(key) else {
+        jenv.exception_clear();
+        return;
+    };
+    let _ = jenv.call_method(
+        bundle,
+        jni_str!("putInt"),
+        jni_sig!("(Ljava/lang/String;I)V"),
+        &[JValue::Object(&k), JValue::Int(value)],
+    );
+    jenv.exception_clear();
+}
+
+fn bundle_put_bool(jenv: &mut Env, bundle: &JObject, key: &str, value: bool) {
+    let Ok(k) = jenv.new_string(key) else {
+        jenv.exception_clear();
+        return;
+    };
+    let _ = jenv.call_method(
+        bundle,
+        jni_str!("putBoolean"),
+        jni_sig!("(Ljava/lang/String;Z)V"),
+        &[JValue::Object(&k), JValue::Bool(value)],
+    );
+    jenv.exception_clear();
+}
+
+fn bundle_put_string(jenv: &mut Env, bundle: &JObject, key: &str, value: Option<&str>) {
+    let Ok(k) = jenv.new_string(key) else {
+        jenv.exception_clear();
+        return;
+    };
+    let v = match value {
+        Some(s) => match jenv.new_string(s) {
+            Ok(s) => Some(s),
+            Err(_) => {
+                jenv.exception_clear();
+                return;
+            }
+        },
+        None => None,
+    };
+    let null_obj = JObject::null();
+    let obj: &JObject = match &v {
+        Some(s) => s,
+        None => &null_obj,
+    };
+    let _ = jenv.call_method(
+        bundle,
+        jni_str!("putString"),
+        jni_sig!("(Ljava/lang/String;Ljava/lang/String;)V"),
+        &[JValue::Object(&k), JValue::Object(obj)],
+    );
+    jenv.exception_clear();
+}
+
+fn patch_battery_intent(jenv: &mut Env, intent: &JObject, power: &PowerSpoof) -> bool {
+    if power.battery_level.is_none() && power.battery_temp_decic.is_none() && power.charging.is_none()
+    {
+        return false;
+    }
+    let extras = match jenv
+        .call_method(intent, jni_str!("getExtras"), jni_sig!("()Landroid/os/Bundle;"), &[])
+        .and_then(|v| v.l())
+    {
+        Ok(obj) if !obj.is_null() => obj,
+        _ => {
+            jenv.exception_clear();
+            return false;
+        }
+    };
+    bundle_put_bool(jenv, &extras, "present", true);
+    bundle_put_int(jenv, &extras, "health", 2);
+    if let Some(level) = power.battery_level {
+        bundle_put_int(jenv, &extras, "level", i32::from(level));
+        bundle_put_int(jenv, &extras, "scale", 100);
+        bundle_put_int(jenv, &extras, "voltage", 3800 + i32::from(level) * 4);
+    }
+    if let Some(temp) = power.battery_temp_decic {
+        bundle_put_int(jenv, &extras, "temperature", temp);
+    }
+    if let Some(charging) = power.charging {
+        bundle_put_int(jenv, &extras, "status", charging.status());
+        bundle_put_int(jenv, &extras, "plugged", charging.plugged());
+    }
+    true
+}
+
+fn patch_headset_intent(jenv: &mut Env, intent: &JObject, power: &PowerSpoof) -> bool {
+    let Some(mode) = power.headset else {
+        return false;
+    };
+    let extras = match jenv
+        .call_method(intent, jni_str!("getExtras"), jni_sig!("()Landroid/os/Bundle;"), &[])
+        .and_then(|v| v.l())
+    {
+        Ok(obj) if !obj.is_null() => obj,
+        _ => {
+            jenv.exception_clear();
+            return false;
+        }
+    };
+    let plugged = matches!(mode, super::power::HeadsetMode::Plugged);
+    bundle_put_int(jenv, &extras, "state", if plugged { 1 } else { 0 });
+    bundle_put_int(jenv, &extras, "microphone", if plugged { 1 } else { 0 });
+    bundle_put_string(
+        jenv,
+        &extras,
+        "name",
+        if plugged { Some("Wired Headset") } else { None },
+    );
+    true
+}
+
+/// 改写 registerReceiver 返回的 sticky Intent（电量/温度/充电状态/耳机状态）。
+fn patch_receiver_intent_reply(jenv: &mut Env, reply: &JObject, power: &PowerSpoof) {
+    reset_reply_cursor(jenv, reply);
+    if jenv
+        .call_method(reply, jni_str!("readException"), jni_sig!("()V"), &[])
+        .is_err()
+    {
+        jenv.exception_clear();
+        reset_reply_cursor(jenv, reply);
+        return;
+    }
+    let Ok(present) = jenv
+        .call_method(reply, jni_str!("readInt"), jni_sig!("()I"), &[])
+        .and_then(|v| v.i())
+    else {
+        jenv.exception_clear();
+        reset_reply_cursor(jenv, reply);
+        return;
+    };
+    if present == 0 {
+        reset_reply_cursor(jenv, reply);
+        return;
+    }
+    let Ok(intent_cls) = jenv.find_class(jni_str!("android/content/Intent")) else {
+        jenv.exception_clear();
+        reset_reply_cursor(jenv, reply);
+        return;
+    };
+    let Ok(creator_obj) = jenv
+        .get_static_field(
+            &intent_cls,
+            jni_str!("CREATOR"),
+            jni_sig!("Landroid/os/Parcelable$Creator;"),
+        )
+        .and_then(|v| v.l())
+    else {
+        jenv.exception_clear();
+        reset_reply_cursor(jenv, reply);
+        return;
+    };
+    let Ok(intent_obj) = jenv
+        .call_method(
+            &creator_obj,
+            jni_str!("createFromParcel"),
+            jni_sig!("(Landroid/os/Parcel;)Ljava/lang/Object;"),
+            &[JValue::Object(reply)],
+        )
+        .and_then(|v| v.l())
+    else {
+        jenv.exception_clear();
+        reset_reply_cursor(jenv, reply);
+        return;
+    };
+    let action = match jenv
+        .call_method(
+            &intent_obj,
+            jni_str!("getAction"),
+            jni_sig!("()Ljava/lang/String;"),
+            &[],
+        )
+        .and_then(|v| v.l())
+    {
+        Ok(obj) if !obj.is_null() => {
+            let jstr = unsafe { JString::from_raw(jenv, obj.into_raw()) };
+            jstr.try_to_string(jenv).ok()
+        }
+        _ => {
+            jenv.exception_clear();
+            None
+        }
+    };
+    let patched = match action.as_deref() {
+        Some("android.intent.action.BATTERY_CHANGED") => {
+            patch_battery_intent(jenv, &intent_obj, power)
+        }
+        Some("android.intent.action.HEADSET_PLUG") => patch_headset_intent(jenv, &intent_obj, power),
+        _ => false,
+    };
+    if !patched {
+        reset_reply_cursor(jenv, reply);
+        return;
+    }
+    clear_and_write_no_exception(jenv, reply);
+    let _ = jenv.call_method(
+        reply,
+        jni_str!("writeInt"),
+        jni_sig!("(I)V"),
+        &[JValue::Int(1)],
+    );
+    let _ = jenv.call_method(
+        &intent_obj,
+        jni_str!("writeToParcel"),
+        jni_sig!("(Landroid/os/Parcel;I)V"),
+        &[JValue::Object(reply), JValue::Int(0)],
+    );
+    jenv.exception_clear();
+    reset_reply_cursor(jenv, reply);
+}
+
+/// 改写 BatteryManager.getIntProperty/getLongProperty 的 Binder 回包。
+fn patch_battery_property_reply(
+    jenv: &mut Env,
+    reply: &JObject,
+    prop_id: i32,
+    power: &PowerSpoof,
+) {
+    let new_value: Option<i64> = match prop_id {
+        4 => power.battery_level.map(i64::from),
+        6 => power.charging.map(|m| i64::from(m.status())),
+        _ => None,
+    };
+    let Some(new_value) = new_value else {
+        return;
+    };
+    reset_reply_cursor(jenv, reply);
+    if jenv
+        .call_method(reply, jni_str!("readException"), jni_sig!("()V"), &[])
+        .is_err()
+    {
+        jenv.exception_clear();
+        reset_reply_cursor(jenv, reply);
+        return;
+    }
+    let Ok(result) = jenv
+        .call_method(reply, jni_str!("readInt"), jni_sig!("()I"), &[])
+        .and_then(|v| v.i())
+    else {
+        jenv.exception_clear();
+        reset_reply_cursor(jenv, reply);
+        return;
+    };
+    let Ok(present) = jenv
+        .call_method(reply, jni_str!("readInt"), jni_sig!("()I"), &[])
+        .and_then(|v| v.i())
+    else {
+        jenv.exception_clear();
+        reset_reply_cursor(jenv, reply);
+        return;
+    };
+    if result != 0 || present == 0 {
+        reset_reply_cursor(jenv, reply);
+        return;
+    }
+    let Ok(bp_cls) = jenv.find_class(jni_str!("android/os/BatteryProperty")) else {
+        jenv.exception_clear();
+        reset_reply_cursor(jenv, reply);
+        return;
+    };
+    let Ok(creator_obj) = jenv
+        .get_static_field(
+            &bp_cls,
+            jni_str!("CREATOR"),
+            jni_sig!("Landroid/os/Parcelable$Creator;"),
+        )
+        .and_then(|v| v.l())
+    else {
+        jenv.exception_clear();
+        reset_reply_cursor(jenv, reply);
+        return;
+    };
+    let Ok(prop_obj) = jenv
+        .call_method(
+            &creator_obj,
+            jni_str!("createFromParcel"),
+            jni_sig!("(Landroid/os/Parcel;)Ljava/lang/Object;"),
+            &[JValue::Object(reply)],
+        )
+        .and_then(|v| v.l())
+    else {
+        jenv.exception_clear();
+        reset_reply_cursor(jenv, reply);
+        return;
+    };
+    let _ = jenv.call_method(
+        &prop_obj,
+        jni_str!("setLong"),
+        jni_sig!("(J)V"),
+        &[JValue::Long(new_value)],
+    );
+    jenv.exception_clear();
+    clear_and_write_no_exception(jenv, reply);
+    let _ = jenv.call_method(
+        reply,
+        jni_str!("writeInt"),
+        jni_sig!("(I)V"),
+        &[JValue::Int(result)],
+    );
+    let _ = jenv.call_method(
+        reply,
+        jni_str!("writeInt"),
+        jni_sig!("(I)V"),
+        &[JValue::Int(1)],
+    );
+    let _ = jenv.call_method(
+        &prop_obj,
+        jni_str!("writeToParcel"),
+        jni_sig!("(Landroid/os/Parcel;I)V"),
+        &[JValue::Object(reply), JValue::Int(0)],
+    );
+    jenv.exception_clear();
+    reset_reply_cursor(jenv, reply);
+}
+
+/// 改写 BatteryManager.isCharging() 走到的 IBatteryStats.isCharging() 回包。
+fn patch_battery_charging_reply(jenv: &mut Env, reply: &JObject, charging: bool) {
+    reset_reply_cursor(jenv, reply);
+    if jenv
+        .call_method(reply, jni_str!("readException"), jni_sig!("()V"), &[])
+        .is_err()
+    {
+        jenv.exception_clear();
+        reset_reply_cursor(jenv, reply);
+        return;
+    }
+    clear_and_write_no_exception(jenv, reply);
+    let _ = jenv.call_method(
+        reply,
+        jni_str!("writeInt"),
+        jni_sig!("(I)V"),
+        &[JValue::Int(if charging { 1 } else { 0 })],
+    );
+    jenv.exception_clear();
+    reset_reply_cursor(jenv, reply);
 }
 
 fn patch_settings_bundle_reply(jenv: &mut Env, reply: &JObject, new_val: &str) {
@@ -1826,7 +2264,8 @@ pub(super) fn install(
         || hook_cfg.wifi_ssid.is_some()
         || hook_cfg.wifi_bssid.is_some()
         || hook_cfg.ip_address.is_some()
-        || hook_cfg.force_wifi;
+        || hook_cfg.force_wifi
+        || hook_cfg.power.any();
     if !needs {
         return false;
     }
@@ -1847,6 +2286,7 @@ pub(super) fn install(
         wifi_ssid: hook_cfg.wifi_ssid.clone(),
         wifi_bssid: hook_cfg.wifi_bssid.clone(),
         ip_address: hook_cfg.ip_address.clone(),
+        power: hook_cfg.power.clone(),
     };
     let _ = BINDER_CFG.set(cfg.clone());
     let _ = PROCESS_START.set(std::time::Instant::now());
@@ -1868,7 +2308,7 @@ pub(super) fn install(
 
     ORIG_TRANSACT_NATIVE.store(methods[0].fnPtr, Ordering::Release);
     info!(
-        "Installed Zygisk BinderProxy hook: aid={} serial={} imei={} bt={} wifi={} force_wifi={} ram={:?} loc={}",
+        "Installed Zygisk BinderProxy hook: aid={} serial={} imei={} bt={} wifi={} force_wifi={} ram={:?} loc={} power={}",
         cfg.android_id.as_deref().unwrap_or("-"),
         cfg.serial.as_deref().unwrap_or("-"),
         cfg.imei.as_deref().unwrap_or("-"),
@@ -1876,7 +2316,8 @@ pub(super) fn install(
         cfg.wifi_mac.as_deref().unwrap_or("-"),
         cfg.force_wifi,
         cfg.ram_gb,
-        cfg.location.is_some()
+        cfg.location.is_some(),
+        cfg.power.any()
     );
     true
 }
