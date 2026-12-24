@@ -405,7 +405,8 @@ unsafe extern "C" fn hooked_getifaddrs(ifap: *mut *mut libc::ifaddrs) -> c_int {
                     let sll = node.ifa_addr.cast::<libc::sockaddr_ll>();
                     unsafe {
                         (*sll).sll_halen = 6;
-                        (*sll).sll_addr[..6].copy_from_slice(&mac);
+                        let dst = std::ptr::addr_of_mut!((*sll).sll_addr) as *mut u8;
+                        std::ptr::copy_nonoverlapping(mac.as_ptr(), dst, mac.len().min(8));
                     }
                 }
             }
