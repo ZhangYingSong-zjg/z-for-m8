@@ -52,10 +52,10 @@ prop-rs = { git = "https://github.com/KernelSU2/ksu_props", rev = "f5c0e7385634e
 memmap2 = "0.9.11"
 # 前台 UidObserver：root binder 注册 ActivityManager.registerUidObserver，
 # 事件驱动接收 PROCESS_STATE_TOP 变化。
-rsbinder = { version = "0.11", features = ["android_10_plus"] }
+rsbinder = { version = "0.12", features = ["android_10_plus"] }
 
 [build-dependencies]
-rsbinder-aidl = "0.11"
+rsbinder-aidl = "0.12"
 
 [lib]
 name = "zygisk"
