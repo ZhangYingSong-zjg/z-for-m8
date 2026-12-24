@@ -86,6 +86,7 @@ static PROXY_CACHE: OnceLock<Mutex<HashMap<(i64, i32), ServiceKind>>> = OnceLock
 static TX_CACHE: OnceLock<Mutex<HashMap<(u8, i32), MethodAction>>> = OnceLock::new();
 static CALL_TX_CODE: OnceLock<i32> = OnceLock::new();
 static HAS_ATTRIBUTION_SOURCE: OnceLock<bool> = OnceLock::new();
+static PROCESS_START: OnceLock<std::time::Instant> = OnceLock::new();
 
 thread_local! {
     static IN_HOOK: Cell<bool> = const { Cell::new(false) };
@@ -181,6 +182,22 @@ unsafe extern "C" fn hooked_transact_native(
         .resolve::<ThrowRuntimeExAndDefault>();
 
     let orig_ret = unsafe { call_orig(raw_env, thiz, code, data, reply, flags) };
+
+    // 进程刚启动后的前 10 秒：处理完 Binder 事务后检查时区是否被 ActivityThread 重置，
+    // 被重置则立刻设回本 App 的目标时区（见 timezone::ensure_default 注释）。
+    if PROCESS_START
+        .get()
+        .is_some_and(|t| t.elapsed().as_secs_f32() < 10.0)
+    {
+        let mut unowned_tz = unsafe { EnvUnowned::from_raw(raw_env) };
+        unowned_tz
+            .with_env(|jenv| -> Result<(), jni::errors::Error> {
+                super::timezone::ensure_default(jenv);
+                Ok(())
+            })
+            .resolve::<ThrowRuntimeExAndDefault>();
+    }
+
     if !orig_ret || action == MethodAction::None {
         return orig_ret;
     }
@@ -199,12 +216,12 @@ unsafe extern "C" fn hooked_transact_native(
                 }
                 MethodAction::GetNetworkCapabilities => {
                     if cfg.force_wifi {
-                        patch_network_capabilities_reply(jenv, &reply_obj);
+                        patch_network_capabilities_reply(jenv, &reply_obj, cfg);
                     }
                 }
                 MethodAction::GetAllNetworkCapabilities => {
                     if cfg.force_wifi {
-                        patch_all_network_capabilities_reply(jenv, &reply_obj);
+                        patch_all_network_capabilities_reply(jenv, &reply_obj, cfg);
                     }
                 }
                 MethodAction::GetActiveNetworkInfo => {
@@ -643,16 +660,15 @@ fn classify_settings_call(
         return ContentCallKind::None;
     }
 
-    let after_iface_pos = jenv
-        .call_method(data_obj, jni_str!("dataPosition"), jni_sig!("()I"), &[])
-        .and_then(|v| v.i())
-        .unwrap_or(0);
-    jenv.exception_clear();
-
     let mut result = ContentCallKind::None;
 
     if has_attribution_source_class(jenv) {
-        if let Ok(attr_cls) = jenv.find_class(jni_str!("android/content/AttributionSource"))
+        // 注意：不能通过 AttributionSource.CREATOR 解析——它在构造时会检查
+        // Binder.isDirectlyHandlingTransaction()，而我们在调用原 transactNative
+        // 之前解析，会直接抛 SecurityException。改用它内部的 AttributionSourceState
+        // CREATOR（Parcel 字节布局与 AttributionSource.writeToParcel 完全一致，无校验）。
+        if let Ok(attr_cls) =
+            jenv.find_class(jni_str!("android/content/AttributionSourceState"))
             && let Ok(creator_obj) = jenv
                 .get_static_field(
                     &attr_cls,
@@ -680,36 +696,6 @@ fn classify_settings_call(
                 }
             } else {
                 jenv.exception_clear();
-            }
-
-            if result == ContentCallKind::None {
-                let _ = jenv.call_method(
-                    data_obj,
-                    jni_str!("setDataPosition"),
-                    jni_sig!("(I)V"),
-                    &[JValue::Int(after_iface_pos)],
-                );
-                jenv.exception_clear();
-                if jenv
-                    .call_method(
-                        data_obj,
-                        jni_str!("readTypedObject"),
-                        jni_sig!("(Landroid/os/Parcelable$Creator;)Ljava/lang/Object;"),
-                        &[JValue::Object(&creator_obj)],
-                    )
-                    .is_ok()
-                {
-                    if let (Some(authority), Some(method), Some(arg)) = (
-                        read_parcel_string(jenv, data_obj),
-                        read_parcel_string(jenv, data_obj),
-                        read_parcel_string(jenv, data_obj),
-                    ) && authority == "settings"
-                    {
-                        result = match_settings_method_arg(&method, &arg, cfg);
-                    }
-                } else {
-                    jenv.exception_clear();
-                }
             }
         } else {
             jenv.exception_clear();
@@ -825,10 +811,15 @@ fn patch_settings_bundle_reply(jenv: &mut Env, reply: &JObject, new_val: &str) {
     debug!("BinderProxy patched settings value -> {new_val}");
 }
 
-fn scrub_network_capabilities(jenv: &mut Env, caps_obj: &JObject) -> bool {
+fn scrub_network_capabilities(
+    jenv: &mut Env,
+    caps_obj: &JObject,
+    cfg: &BinderConfig,
+) -> bool {
     if caps_obj.is_null() {
         return false;
     }
+    let mut changed = false;
     let Ok(transports) = jenv
         .get_field(caps_obj, jni_str!("mTransportTypes"), jni_sig!("J"))
         .and_then(|v| v.j())
@@ -840,26 +831,42 @@ fn scrub_network_capabilities(jenv: &mut Env, caps_obj: &JObject) -> bool {
     next &= !(1i64 << TRANSPORT_ETHERNET);
     next &= !(1i64 << TRANSPORT_CELLULAR);
     next |= 1i64 << TRANSPORT_WIFI;
-    if next == transports {
-        return false;
-    }
-    if jenv
-        .set_field(
-            caps_obj,
-            jni_str!("mTransportTypes"),
-            jni_sig!("J"),
-            JValue::Long(next),
-        )
-        .is_err()
-    {
-        jenv.exception_clear();
-        return false;
+    if next != transports {
+        if jenv
+            .set_field(
+                caps_obj,
+                jni_str!("mTransportTypes"),
+                jni_sig!("J"),
+                JValue::Long(next),
+            )
+            .is_err()
+        {
+            jenv.exception_clear();
+            return false;
+        }
+        changed = true;
     }
     jenv.exception_clear();
-    true
+
+    // 同时改写 NetworkCapabilities 里的 TransportInfo（Android 12+ 为 WifiInfo），
+    // 避免 App 通过 getTransportInfo() 拿到真实 SSID/BSSID/IP/MAC。
+    if let Ok(ti) = jenv
+        .get_field(
+            caps_obj,
+            jni_str!("mTransportInfo"),
+            jni_sig!("Landroid/net/TransportInfo;"),
+        )
+        .and_then(|v| v.l())
+    {
+        if !ti.is_null() && patch_wifi_info_object(jenv, &ti, cfg) {
+            changed = true;
+        }
+    }
+    jenv.exception_clear();
+    changed
 }
 
-fn patch_network_capabilities_reply(jenv: &mut Env, reply: &JObject) {
+fn patch_network_capabilities_reply(jenv: &mut Env, reply: &JObject, cfg: &BinderConfig) {
     reset_reply_cursor(jenv, reply);
     if jenv
         .call_method(reply, jni_str!("readException"), jni_sig!("()V"), &[])
@@ -914,7 +921,7 @@ fn patch_network_capabilities_reply(jenv: &mut Env, reply: &JObject) {
         return;
     };
 
-    if !scrub_network_capabilities(jenv, &caps_obj) {
+    if !scrub_network_capabilities(jenv, &caps_obj, cfg) {
         reset_reply_cursor(jenv, reply);
         return;
     }
@@ -936,7 +943,7 @@ fn patch_network_capabilities_reply(jenv: &mut Env, reply: &JObject) {
     reset_reply_cursor(jenv, reply);
 }
 
-fn patch_all_network_capabilities_reply(jenv: &mut Env, reply: &JObject) {
+fn patch_all_network_capabilities_reply(jenv: &mut Env, reply: &JObject, cfg: &BinderConfig) {
     reset_reply_cursor(jenv, reply);
     if jenv
         .call_method(reply, jni_str!("readException"), jni_sig!("()V"), &[])
@@ -1007,7 +1014,7 @@ fn patch_all_network_capabilities_reply(jenv: &mut Env, reply: &JObject) {
                 &[JValue::Object(&arr_obj), JValue::Int(i)],
             )
             .and_then(|v| v.l())
-            && scrub_network_capabilities(jenv, &item)
+            && scrub_network_capabilities(jenv, &item, cfg)
         {
             changed = true;
         }
@@ -1516,6 +1523,165 @@ fn patch_location_reply(jenv: &mut Env, reply: &JObject, lat: f64, lon: f64) {
     reset_reply_cursor(jenv, reply);
 }
 
+/// 改写一个 WifiInfo 对象的身份字段（getConnectionInfo 的 Parcel 回包与
+/// NetworkCapabilities.mTransportInfo 复用同一逻辑）。成功改写至少一项返回 true。
+fn patch_wifi_info_object(jenv: &mut Env, wi_obj: &JObject, cfg: &BinderConfig) -> bool {
+    if wi_obj.is_null() {
+        return false;
+    }
+    let mut changed = false;
+
+    if let Some(mac) = cfg.wifi_mac.as_deref()
+        && let Ok(mac_str) = jenv.new_string(mac)
+    {
+        if jenv
+            .set_field(
+                wi_obj,
+                jni_str!("mMacAddress"),
+                jni_sig!("Ljava/lang/String;"),
+                JValue::Object(&mac_str),
+            )
+            .is_ok()
+        {
+            changed = true;
+        }
+        jenv.exception_clear();
+    }
+
+    if let Some(ssid) = cfg.wifi_ssid.as_deref() {
+        let plain = ssid.trim_matches('"');
+        let mut set_ssid = false;
+        if let Ok(ssid_str) = jenv.new_string(plain) {
+            // Android 11+：WifiInfo 不再有 mSSID 字符串，而是 mWifiSsid: WifiSsid 对象。
+            if let Ok(ws_cls) = jenv.find_class(jni_str!("android/net/wifi/WifiSsid")) {
+                if let Ok(ws_obj) = jenv
+                    .call_static_method(
+                        &ws_cls,
+                        jni_str!("fromUtf8Text"),
+                        jni_sig!("(Ljava/lang/CharSequence;)Landroid/net/wifi/WifiSsid;"),
+                        &[JValue::Object(&ssid_str)],
+                    )
+                    .and_then(|v| v.l())
+                {
+                    if !ws_obj.is_null()
+                        && jenv
+                            .set_field(
+                                wi_obj,
+                                jni_str!("mWifiSsid"),
+                                jni_sig!("Landroid/net/wifi/WifiSsid;"),
+                                JValue::Object(&ws_obj),
+                            )
+                            .is_ok()
+                    {
+                        changed = true;
+                        set_ssid = true;
+                    }
+                    jenv.exception_clear();
+                } else {
+                    jenv.exception_clear();
+                }
+            } else {
+                jenv.exception_clear();
+            }
+        }
+        // 旧版本兼容：部分 ROM 仍保存 mSSID 字符串。
+        if !set_ssid {
+            let quoted = format!("\"{plain}\"");
+            if let Ok(q) = jenv.new_string(&quoted)
+                && jenv
+                    .set_field(
+                        wi_obj,
+                        jni_str!("mSSID"),
+                        jni_sig!("Ljava/lang/String;"),
+                        JValue::Object(&q),
+                    )
+                    .is_ok()
+            {
+                changed = true;
+            }
+            jenv.exception_clear();
+        }
+    }
+
+    if let Some(bssid) = cfg.wifi_bssid.as_deref()
+        && let Ok(bssid_str) = jenv.new_string(bssid)
+    {
+        if jenv
+            .set_field(
+                wi_obj,
+                jni_str!("mBSSID"),
+                jni_sig!("Ljava/lang/String;"),
+                JValue::Object(&bssid_str),
+            )
+            .is_ok()
+        {
+            changed = true;
+        }
+        jenv.exception_clear();
+    }
+
+    if let Some(ip) = cfg.ip_address.as_deref() {
+        // Android 12+：mIpAddress 类型是 java.net.InetAddress（不是 int）。
+        if let Ok(ip_str) = jenv.new_string(ip) {
+            if let Ok(inet_cls) = jenv.find_class(jni_str!("java/net/InetAddress")) {
+                if let Ok(addr_obj) = jenv
+                    .call_static_method(
+                        &inet_cls,
+                        jni_str!("getByName"),
+                        jni_sig!("(Ljava/lang/String;)Ljava/net/InetAddress;"),
+                        &[JValue::Object(&ip_str)],
+                    )
+                    .and_then(|v| v.l())
+                {
+                    if !addr_obj.is_null()
+                        && jenv
+                            .set_field(
+                                wi_obj,
+                                jni_str!("mIpAddress"),
+                                jni_sig!("Ljava/net/InetAddress;"),
+                                JValue::Object(&addr_obj),
+                            )
+                            .is_ok()
+                    {
+                        changed = true;
+                    }
+                    jenv.exception_clear();
+                } else {
+                    jenv.exception_clear();
+                }
+            } else {
+                jenv.exception_clear();
+            }
+        }
+    }
+
+    let _ = jenv.set_field(
+        wi_obj,
+        jni_str!("mNetworkId"),
+        jni_sig!("I"),
+        JValue::Int(101),
+    );
+    jenv.exception_clear();
+    let _ = jenv.set_field(wi_obj, jni_str!("mRssi"), jni_sig!("I"), JValue::Int(-45));
+    jenv.exception_clear();
+    let _ = jenv.set_field(
+        wi_obj,
+        jni_str!("mLinkSpeed"),
+        jni_sig!("I"),
+        JValue::Int(866),
+    );
+    jenv.exception_clear();
+    let _ = jenv.set_field(
+        wi_obj,
+        jni_str!("mFrequency"),
+        jni_sig!("I"),
+        JValue::Int(5180),
+    );
+    jenv.exception_clear();
+
+    changed
+}
+
 fn patch_wifi_info_reply(jenv: &mut Env, reply: &JObject, cfg: &BinderConfig) {
     reset_reply_cursor(jenv, reply);
     if jenv
@@ -1569,77 +1735,7 @@ fn patch_wifi_info_reply(jenv: &mut Env, reply: &JObject, cfg: &BinderConfig) {
         return;
     };
 
-    if let Some(mac) = cfg.wifi_mac.as_deref()
-        && let Ok(mac_str) = jenv.new_string(mac)
-    {
-        let _ = jenv.set_field(
-            &wi_obj,
-            jni_str!("mMacAddress"),
-            jni_sig!("Ljava/lang/String;"),
-            JValue::Object(&mac_str),
-        );
-        jenv.exception_clear();
-    }
-    if let Some(ssid) = cfg.wifi_ssid.as_deref() {
-        let quoted = format!("\"{}\"", ssid.trim_matches('"'));
-        if let Ok(ssid_str) = jenv.new_string(&quoted) {
-            let _ = jenv.set_field(
-                &wi_obj,
-                jni_str!("mSSID"),
-                jni_sig!("Ljava/lang/String;"),
-                JValue::Object(&ssid_str),
-            );
-            jenv.exception_clear();
-        }
-    }
-    if let Some(bssid) = cfg.wifi_bssid.as_deref()
-        && let Ok(bssid_str) = jenv.new_string(bssid)
-    {
-        let _ = jenv.set_field(
-            &wi_obj,
-            jni_str!("mBSSID"),
-            jni_sig!("Ljava/lang/String;"),
-            JValue::Object(&bssid_str),
-        );
-        jenv.exception_clear();
-    }
-    if let Some(ip) = cfg.ip_address.as_deref().and_then(parse_ipv4) {
-        let _ = jenv.set_field(
-            &wi_obj,
-            jni_str!("mIpAddress"),
-            jni_sig!("I"),
-            JValue::Int(ip),
-        );
-        jenv.exception_clear();
-    }
-    let _ = jenv.set_field(
-        &wi_obj,
-        jni_str!("mNetworkId"),
-        jni_sig!("I"),
-        JValue::Int(101),
-    );
-    jenv.exception_clear();
-    let _ = jenv.set_field(
-        &wi_obj,
-        jni_str!("mRssi"),
-        jni_sig!("I"),
-        JValue::Int(-45),
-    );
-    jenv.exception_clear();
-    let _ = jenv.set_field(
-        &wi_obj,
-        jni_str!("mLinkSpeed"),
-        jni_sig!("I"),
-        JValue::Int(866),
-    );
-    jenv.exception_clear();
-    let _ = jenv.set_field(
-        &wi_obj,
-        jni_str!("mFrequency"),
-        jni_sig!("I"),
-        JValue::Int(5180),
-    );
-    jenv.exception_clear();
+    patch_wifi_info_object(jenv, &wi_obj, cfg);
 
     clear_and_write_no_exception(jenv, reply);
     let _ = jenv.call_method(
@@ -1656,11 +1752,6 @@ fn patch_wifi_info_reply(jenv: &mut Env, reply: &JObject, cfg: &BinderConfig) {
     );
     jenv.exception_clear();
     reset_reply_cursor(jenv, reply);
-}
-
-fn parse_ipv4(s: &str) -> Option<i32> {
-    let addr: std::net::Ipv4Addr = s.parse().ok()?;
-    Some(u32::from(addr) as i32)
 }
 
 /// 安装 BinderProxy 原生 method hook；成功返回 true。
@@ -1698,6 +1789,7 @@ pub(super) fn install(
         ip_address: hook_cfg.ip_address.clone(),
     };
     let _ = BINDER_CFG.set(cfg.clone());
+    let _ = PROCESS_START.set(std::time::Instant::now());
 
     let mut methods = [JNINativeMethod {
         name: c"transactNative".as_ptr() as *mut c_char,

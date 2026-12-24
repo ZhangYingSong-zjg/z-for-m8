@@ -624,24 +624,27 @@ fn register_plt_hooks_for_unseen(api: &mut ZygiskApi<V4>) -> usize {
         return 0;
     }
 
+    // Zygisk Next 的 plt_hook_commit 有时会返回 Err（部分库/符号提交失败），
+    // 但前面已成功打上的 PLT 桩仍然生效、slot 里也会填好原函数指针。
+    // 因此无论 commit 返回什么都必须回收 orig 指针，否则 hook 被调用时拿不到原函数
+    // （getifaddrs 会直接返回 -1 且 errno 残留 ENOTSOCK，sysinfo/glGetString 退化）。
     let mut plt_hooked = 0usize;
     if let Err(err) = api.plt_hook_commit() {
-        warn!("native hook plt_hook_commit failed: {err:?}");
-    } else {
-        for (atomic, hook_fn, slot) in slots {
-            let orig = *slot;
-            if !orig.is_null() && orig != hook_fn {
-                plt_hooked += 1;
-                let _ = atomic.compare_exchange(
-                    core::ptr::null_mut(),
-                    orig as *mut c_void,
-                    Ordering::Release,
-                    Ordering::Acquire,
-                );
-            }
-        }
-        debug!("native hook PLT committed ({plt_hooked} symbols)");
+        warn!("native hook plt_hook_commit returned error (continuing with populated slots): {err:?}");
     }
+    for (atomic, hook_fn, slot) in slots {
+        let orig = *slot;
+        if !orig.is_null() && orig != hook_fn {
+            plt_hooked += 1;
+            let _ = atomic.compare_exchange(
+                core::ptr::null_mut(),
+                orig as *mut c_void,
+                Ordering::Release,
+                Ordering::Acquire,
+            );
+        }
+    }
+    debug!("native hook PLT pass collected {plt_hooked} original pointers");
     plt_hooked
 }
 
