@@ -30,6 +30,8 @@ fi
 # 将运行目录与 libzygisk.so 放到 /mnt 临时目录，避免给 zygote 授予 /data/adb 遍历权限而被 DirtySepolicy 检测
 MNT_DIR=/mnt/z-for-m8
 rm -rf "$MNT_DIR"
+mkdir -p "$MNT_DIR"
+mount -t tmpfs -o mode=0755,size=16m tmpfs "$MNT_DIR" 2>/dev/null || true
 mkdir -p "$MNT_DIR/lib64" "$MNT_DIR/lib" "$MNT_DIR/run"
 if [ -f "$MODDIR/lib64/libzygisk.so" ]; then
     cp "$MODDIR/lib64/libzygisk.so" "$MNT_DIR/lib64/libzygisk.so"
