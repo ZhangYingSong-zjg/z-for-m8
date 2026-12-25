@@ -14,6 +14,12 @@ if [ -n "$RP" ] && [ -x "$RP" ]; then
     "$RP" -n ro.build.tags release-keys 2>/dev/null
 fi
 
+# 1.1) ROM 痕迹伪装：清掉全局 LineageOS 属性，并让 SuSFS 对普通 App 隐藏 Lineage 文件
+#      （只隐藏 uid>=10000 的 App 进程；system_server/SystemUI 不受影响）
+if [ -f "$MODDIR/rom-hide.sh" ]; then
+    sh "$MODDIR/rom-hide.sh" "$RP" >/dev/null 2>&1
+fi
+
 # 2) 修正内置 ReZygisk 文件权限与 SELinux 上下文
 chmod 0755 "$MODDIR/bin/"* 2>/dev/null
 chmod 0644 "$MODDIR/lib64/libzygisk.so" "$MODDIR/lib/libzygisk.so" 2>/dev/null
