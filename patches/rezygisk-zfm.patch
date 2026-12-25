@@ -25,7 +25,7 @@ index aa2136a..6967a5d 100644
  
      return;
 diff --git a/loader/src/injector/hook.c b/loader/src/injector/hook.c
-index 9eca6a0..99ee9d7 100644
+index 9eca6a0..ec02120 100644
 --- a/loader/src/injector/hook.c
 +++ b/loader/src/injector/hook.c
 @@ -244,6 +244,25 @@ struct FileDescriptorInfo {
@@ -54,13 +54,14 @@ index 9eca6a0..99ee9d7 100644
  DCL_HOOK_FUNC(void, _ZNK18FileDescriptorInfo14ReopenOrDetach, void *_this, void *fail_fn) {
    const int fd = *(const int *)((uintptr_t)_this + offsetof(struct FileDescriptorInfo, fd));
    const void *file_path_std_string = (const void *)((uintptr_t)_this + offsetof(struct FileDescriptorInfo, file_path_storage));
-@@ -256,7 +275,13 @@ DCL_HOOK_FUNC(void, _ZNK18FileDescriptorInfo14ReopenOrDetach, void *_this, void
+@@ -256,7 +275,14 @@ DCL_HOOK_FUNC(void, _ZNK18FileDescriptorInfo14ReopenOrDetach, void *_this, void
    if (strncmp(file_path, "/memfd:/boot-image-methods.art", strlen("/memfd:/boot-image-methods.art")) == 0)
      goto bypass_fd_check;
  
 -  if (access(file_path, F_OK) == -1) {
-+  if (is_lineage_hidden_path(file_path)) {
-+    LOGW("z-for-m8: detaching hidden Lineage fd %s", file_path);
++  int uid = (int)getuid();
++  if (uid >= 10000 && is_lineage_hidden_path(file_path)) {
++    LOGW("z-for-m8: detaching hidden Lineage fd (uid=%d) %s", uid, file_path);
 +    close(fd);
 +    return;
 +  }
@@ -69,13 +70,14 @@ index 9eca6a0..99ee9d7 100644
      LOGD("Failed to open file %s, detaching it", file_path);
  
      close(fd);
-@@ -281,7 +306,13 @@ DCL_HOOK_FUNC(void, _ZNK18FileDescriptorInfo10ReopenFile, void *_this, void *fai
+@@ -281,7 +307,14 @@ DCL_HOOK_FUNC(void, _ZNK18FileDescriptorInfo10ReopenFile, void *_this, void *fai
    if (strncmp(file_path, "/memfd:/boot-image-methods.art", strlen("/memfd:/boot-image-methods.art")) == 0)
      goto bypass_fd_check;
  
 -  if (access(file_path, F_OK) == -1) {
-+  if (is_lineage_hidden_path(file_path)) {
-+    LOGW("z-for-m8: detaching hidden Lineage fd %s", file_path);
++  int uid = (int)getuid();
++  if (uid >= 10000 && is_lineage_hidden_path(file_path)) {
++    LOGW("z-for-m8: detaching hidden Lineage fd (uid=%d) %s", uid, file_path);
 +    close(fd);
 +    return;
 +  }
@@ -84,7 +86,7 @@ index 9eca6a0..99ee9d7 100644
      LOGD("Failed to open file %s, detaching it", file_path);
  
      close(fd);
-@@ -640,7 +671,7 @@ static struct maps_info *get_loaded_libraries(void) {
+@@ -640,7 +673,7 @@ static struct maps_info *get_loaded_libraries(void) {
        .inode = self_ino,
        .perms = PROT_READ,
        .is_private = true,
