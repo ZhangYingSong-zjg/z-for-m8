@@ -44,7 +44,7 @@ chcon u:object_r:system_file:s0 "$MNT_DIR" "$MNT_DIR/lib64" "$MNT_DIR/lib" "$MNT
 chcon u:object_r:system_lib_file:s0 "$MNT_DIR/lib64/libzygisk.so" "$MNT_DIR/lib/libzygisk.so" 2>/dev/null
 
 # 确保子模块 .so 可读
-chmod 0644 "$MODDIR/submods/hma/zygisk/"*.so "$MODDIR/submods/omk/zygisk/"*.so 2>/dev/null
+chmod 0644 "$MODDIR/submods/hma/zygisk/"*.so "$MODDIR/submods/hma/lib/arm64-v8a/"*.so "$MODDIR/submods/omk/zygisk/"*.so 2>/dev/null
 
 # 4.1) 把启用模块镜像到 zygote 可读目录：zygote 的 SELinux 域无权穿越 /data/adb，
 #      直接按 /data/adb/modules/... 路径加载会让所有 Zygisk 模块(含 HMA)静默加载失败
