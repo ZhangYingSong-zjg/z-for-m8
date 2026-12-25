@@ -622,7 +622,7 @@ unsafe extern "C" fn hooked_jni_linux_access(
             })
             .resolve::<ThrowRuntimeExAndDefault>();
         if hidden {
-            return 0;
+            return false;
         }
     }
     let orig_ptr = ORIG_LINUX_ACCESS.load(Ordering::Acquire);
@@ -631,7 +631,7 @@ unsafe extern "C" fn hooked_jni_linux_access(
             unsafe { core::mem::transmute(orig_ptr) };
         return unsafe { orig(raw_env, _thiz, path, mode) };
     }
-    0
+    false
 }
 
 unsafe extern "C" fn hooked_access(pathname: *const c_char, mode: c_int) -> c_int {

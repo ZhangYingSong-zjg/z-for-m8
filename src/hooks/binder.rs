@@ -2393,7 +2393,7 @@ fn patch_wifi_info_reply(jenv: &mut Env, reply: &JObject, cfg: &BinderConfig) {
 
 /// 读取 android.os.IServiceManager$Stub.TRANSACTION_listServices 的真实值（Android 版本间可能变化）。
 fn init_service_manager_list_code(env: &mut EnvUnowned) {
-    let env_copy = unsafe { EnvUnowned::from_raw(env.as_raw()) };
+    let mut env_copy = unsafe { EnvUnowned::from_raw(env.as_raw()) };
     env_copy
         .with_env(|jenv| -> Result<(), jni::errors::Error> {
             if let Ok(stub) = jenv.find_class(jni_str!("android/os/IServiceManager$Stub"))
