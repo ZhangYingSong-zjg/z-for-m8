@@ -177,7 +177,7 @@ ensure_hma_config() {
     fi
     [ -n "$hdir" ] || return 0
 
-    if [ ! -f "$hdir/config.json" ]; then
+    if [ ! -f "$hdir/config.json" ] || ! cmp -s "$init_cfg" "$hdir/config.json"; then
         cp -f "$init_cfg" "$hdir/config.json" 2>/dev/null || return 0
         chown system:system "$hdir" "$hdir/config.json" 2>/dev/null
         chmod 700 "$hdir" 2>/dev/null
