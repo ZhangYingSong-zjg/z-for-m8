@@ -12,9 +12,7 @@ use jni::EnvUnowned;
 use log::{info, warn};
 use zygisk_api::api::{V4, ZygiskApi};
 
-use crate::collections::{HashMap, HashSet};
 use crate::config::MergedAppConfig;
-use crate::cow_props;
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct HookConfig {
@@ -202,31 +200,7 @@ pub(crate) fn install(
 /// 未配置改参的普通第三方 App：只安装 ROM 痕迹隐藏的 Binder 服务名过滤。
 /// 文件隐藏交给 SuSFS；不再挂全局 PLT/JNI 文件 hook，避免内存页重映射和 zygote fork 崩溃。
 /// 返回 true 表示模块需要保持常驻。
-pub(crate) fn install_rom_hide(
-    api: &mut ZygiskApi<V4>,
-    env: &mut EnvUnowned,
-    package_name: &str,
-) -> bool {
-    // Duck Detector 自己也是被检测目标：只在其进程内把 USB 调试属性伪装成 mtp，
-    // 清掉 System Properties 里 persist.sys.usb.config=adb 的复核信号，不影响真实 ADB。
-    if package_name == "com.eltavine.duckdetector" {
-        let mut prop_map: HashMap<String, String> = HashMap::default();
-        prop_map.insert("persist.sys.usb.config".to_string(), "mtp".to_string());
-        let mut explicit: HashSet<String> = HashSet::default();
-        explicit.insert("persist.sys.usb.config".to_string());
-        match cow_props::apply_cow_spoof(&prop_map, &explicit) {
-            Ok(unfound) if unfound.is_empty() => {
-                info!("Duck USB property disguised: persist.sys.usb.config=mtp");
-            }
-            Ok(unfound) => {
-                warn!("Duck USB property COW missed {} entries", unfound.len());
-            }
-            Err(e) => {
-                warn!("Duck USB property COW failed: {e:#}");
-            }
-        }
-    }
-
+pub(crate) fn install_rom_hide(api: &mut ZygiskApi<V4>, env: &mut EnvUnowned) -> bool {
     let cfg = HookConfig::rom_hide_only();
     let active = binder::install(api, env, &cfg);
     if active {

@@ -18,12 +18,20 @@ while [ "$(getprop sys.boot_completed 2>/dev/null)" != "1" ] && [ "$i" -lt 60 ];
 done
 
 # 对 user 0 卸载：只影响当前用户，系统分区里的 APK 不动，可 install-existing 恢复
+# pm uninstall 不会立刻杀正在运行的进程，再补一轮 root kill 防止残留 UID 被检测
+kill_pkg_procs() {
+    for pid in $(pidof "$1" 2>/dev/null); do
+        kill -9 "$pid" >/dev/null 2>&1
+    done
+}
+
 for pkg in \
     org.lineageos.pocketmode \
     org.lineageos.audiofx; do
     pm uninstall --user 0 "$pkg" >/dev/null 2>&1
     am force-stop --user 0 "$pkg" >/dev/null 2>&1
-    log "uninstall user0 $pkg"
+    kill_pkg_procs "$pkg"
+    log "uninstall user0+kill $pkg"
 done
 
 for pkg in \
@@ -48,6 +56,7 @@ for pkg in \
     org.lineageos.updater \
     org.lineageos.settingsconfig; do
     am force-stop --user 0 "$pkg" >/dev/null 2>&1
+    kill_pkg_procs "$pkg"
 done
 log "rom-pkgs done"
 exit 0

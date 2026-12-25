@@ -171,7 +171,7 @@ impl MyModule {
         let config = match load_config_for(api, &package_with_user, &package_name) {
             Ok(Some(cfg)) => cfg,
             Ok(None) => {
-                if ordinary_app && hooks::install_rom_hide(api, env, &package_name) {
+                if ordinary_app && hooks::install_rom_hide(api, env) {
                     KEEP_RESIDENT.store(true, Ordering::Release);
                 } else {
                     api.set_option(ZygiskOption::DlCloseModuleLibrary);
@@ -180,7 +180,7 @@ impl MyModule {
             }
             Err(err) => {
                 error!("Failed to load config: {err:#}");
-                if ordinary_app && hooks::install_rom_hide(api, env, &package_name) {
+                if ordinary_app && hooks::install_rom_hide(api, env) {
                     KEEP_RESIDENT.store(true, Ordering::Release);
                 } else {
                     api.set_option(ZygiskOption::DlCloseModuleLibrary);
@@ -226,7 +226,7 @@ impl MyModule {
             if config.debug {
                 info!("App {package_name} (user {user_id}) not in config, unloading module");
             }
-            if ordinary_app && hooks::install_rom_hide(api, env, &package_name) {
+            if ordinary_app && hooks::install_rom_hide(api, env) {
                 KEEP_RESIDENT.store(true, Ordering::Release);
             } else {
                 api.set_option(ZygiskOption::DlCloseModuleLibrary);
