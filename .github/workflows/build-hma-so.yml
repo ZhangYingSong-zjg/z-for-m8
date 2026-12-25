@@ -1,0 +1,46 @@
+name: Build HMA-OSS UID Fail-Open Native
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout z-for-m8 patches
+        uses: actions/checkout@v7
+
+      - name: Setup Android NDK
+        uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: r30
+          add-to-path: true
+
+      - name: Clone HMA-OSS UID source and apply fail-open patch
+        run: |
+          set -euo pipefail
+          git clone https://github.com/Subtle-profound/HMA-OSS-oss-179-UID-6.0.git /tmp/hma-uid
+          git -C /tmp/hma-uid checkout a71a89d
+          git -C /tmp/hma-uid apply "$GITHUB_WORKSPACE/patches/hma-uid-failopen.patch"
+
+      - name: Build arm64 zygisk native library
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          set -euo pipefail
+          cd /tmp/hma-uid
+          python3 build_uid_native.py
+          ls -l uid-native/build/arm64-v8a.so
+
+      - name: Upload native library
+        uses: actions/upload-artifact@v7
+        with:
+          name: hma-uid-failopen-so
+          path: /tmp/hma-uid/uid-native/build/arm64-v8a.so
+          if-no-files-found: error

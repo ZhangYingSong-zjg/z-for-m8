@@ -38,7 +38,7 @@ index 9eca6a0..8bc2a7f 100644
      if (!maps->maps[maps->length - 1].path) {
        LOGE("Failed to duplicate path for ReZygisk");
 diff --git a/loader/src/ptracer/monitor.c b/loader/src/ptracer/monitor.c
-index 8bbeacf..45e5d26 100644
+index 8bbeacf..8a7593b 100644
 --- a/loader/src/ptracer/monitor.c
 +++ b/loader/src/ptracer/monitor.c
 @@ -37,6 +37,7 @@ enum ptracer_tracing_state {
@@ -65,7 +65,37 @@ index 8bbeacf..45e5d26 100644
          update_status(NULL);
  
          break;
-@@ -628,7 +638,7 @@ void sigchld_listener_callback() {
+@@ -476,13 +486,14 @@ static bool ensure_daemon_created(bool is_64bit) {
+   return true;
+ }
+ 
+-#define CHECK_DAEMON_EXIT(abi)                                    \
++#define CHECK_DAEMON_EXIT(abi, is_64)                             \
+   if (status##abi.supported && pid == status##abi.daemon_pid) {   \
+     char status_str[64];                                          \
+     parse_status(sigchld_status, status_str, sizeof(status_str)); \
+                                                                   \
+     LOGW("daemon" #abi " pid %d exited: %s", pid, status_str);    \
+     status##abi.daemon_running = false;                           \
++    status##abi.daemon_pid = -1;                                  \
+                                                                   \
+     if (!status##abi.daemon_error_info) {                         \
+       status##abi.daemon_error_info = strdup(status_str);         \
+@@ -493,6 +504,13 @@ static bool ensure_daemon_created(bool is_64bit) {
+       }                                                           \
+     }                                                             \
+                                                                   \
++    if (ensure_daemon_created(is_64)) {                           \
++      LOGI("restarted ReZygiskd" #abi);                           \
++    } else {                                                      \
++      LOGE("failed to restart ReZygiskd" #abi);                   \
++    }                                                             \
++    update_status(NULL);                                          \
++                                                                  \
+     continue;                                                     \
+   }
+ 
+@@ -628,7 +646,7 @@ void sigchld_listener_callback() {
      int pid;
      while ((pid = waitpid(-1, &sigchld_status, __WALL | WNOHANG)) != 0) {
        if (pid == -1) {
@@ -74,7 +104,7 @@ index 8bbeacf..45e5d26 100644
          PLOGE("waitpid");
        }
  
-@@ -642,9 +652,11 @@ void sigchld_listener_callback() {
+@@ -642,9 +660,11 @@ void sigchld_listener_callback() {
          } else if (STOPPED_WITH(SIGTRAP, PTRACE_EVENT_STOP) && tracing_state == STOPPING) {
            if (ptrace(PTRACE_DETACH, 1, 0, 0) == -1) PLOGE("failed to detach init");
  
@@ -88,7 +118,18 @@ index 8bbeacf..45e5d26 100644
  
            continue;
          }
-@@ -827,7 +839,7 @@ static char post_section[1024];
+@@ -668,8 +688,8 @@ void sigchld_listener_callback() {
+         continue;
+       }
+ 
+-      CHECK_DAEMON_EXIT(64)
+-      CHECK_DAEMON_EXIT(32)
++      CHECK_DAEMON_EXIT(64, true)
++      CHECK_DAEMON_EXIT(32, false)
+ 
+       pid_t state = 0;
+       for (size_t i = 0; i < sigchld_process_count; i++) {
+@@ -827,7 +847,7 @@ static char post_section[1024];
    if (status ## suffix.supported) {                                                  \
      strcat(status_text, ", ReZygisk " # suffix "-bit: ");                            \
                                                                                       \
@@ -97,7 +138,7 @@ index 8bbeacf..45e5d26 100644
      else if (status ## suffix.zygote_injected && status ## suffix.daemon_running)    \
        strcat(status_text, "✅");                                                     \
      else strcat(status_text, "⚠️");                                                  \
-@@ -844,7 +856,7 @@ static char post_section[1024];
+@@ -844,7 +864,7 @@ static char post_section[1024];
    }
  
  static bool update_status(const char *message) {
@@ -106,7 +147,7 @@ index 8bbeacf..45e5d26 100644
    if (prop == NULL) {
      PLOGE("failed to open prop");
  
-@@ -865,6 +877,11 @@ static bool update_status(const char *message) {
+@@ -865,6 +885,11 @@ static bool update_status(const char *message) {
  
        break;
      }
@@ -118,7 +159,7 @@ index 8bbeacf..45e5d26 100644
      case STOPPING: [[fallthrough]];
      case STOPPED: {
        strcat(status_text, "⛔");
-@@ -885,7 +902,7 @@ static bool update_status(const char *message) {
+@@ -885,7 +910,7 @@ static bool update_status(const char *message) {
    fclose(prop);
  
    if (environment_information64.root_impl || environment_information32.root_impl) {
@@ -127,7 +168,7 @@ index 8bbeacf..45e5d26 100644
      if (json == NULL) {
        PLOGE("failed to open state.json");
  
-@@ -958,7 +975,7 @@ static bool update_status(const char *message) {
+@@ -958,7 +983,7 @@ static bool update_status(const char *message) {
  
      fclose(json);
    } else {
@@ -136,7 +177,7 @@ index 8bbeacf..45e5d26 100644
        PLOGE("failed to remove state.json");
      }
    }
-@@ -969,7 +986,7 @@ static bool update_status(const char *message) {
+@@ -969,7 +994,7 @@ static bool update_status(const char *message) {
  }
  
  static bool prepare_environment() {
@@ -159,7 +200,7 @@ index b385e4d..41ad744 100644
        LOGE("failed to inject");
  
 diff --git a/zygiskd/src/zygiskd.c b/zygiskd/src/zygiskd.c
-index 4d45f6f..465ed4a 100644
+index 4d45f6f..87ae6c1 100644
 --- a/zygiskd/src/zygiskd.c
 +++ b/zygiskd/src/zygiskd.c
 @@ -38,12 +38,12 @@ struct rzd_info_payload {
@@ -330,7 +371,35 @@ index 4d45f6f..465ed4a 100644
  }
  
  static void free_modules(struct Context *restrict context) {
-@@ -523,7 +522,7 @@ void zygiskd_start(char *restrict argv[]) {
+@@ -372,7 +371,10 @@ void zygiskd_start(char *restrict argv[]) {
+     if (client_fd == -1) {
+       LOGE("accept: %s", strerror(errno));
+ 
+-      break;
++      if (errno == EINTR) continue;
++
++      usleep(10000);
++      continue;
+     }
+ 
+     uint8_t action8 = 0;
+@@ -382,13 +384,13 @@ void zygiskd_start(char *restrict argv[]) {
+ 
+       close(client_fd);
+ 
+-      break;
++      continue;
+     } else if (len == 0) {
+       LOGI("Client disconnected");
+ 
+       close(client_fd);
+ 
+-      break;
++      continue;
+     }
+ 
+     enum DaemonSocketAction action = (enum DaemonSocketAction)action8;
+@@ -523,7 +525,7 @@ void zygiskd_start(char *restrict argv[]) {
  
          for (size_t i = 0; i < clen; i++) {
            char lib_path[PATH_MAX];

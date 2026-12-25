@@ -1,0 +1,30 @@
+diff --git a/uid-native/runtime/main.cpp b/uid-native/runtime/main.cpp
+index a1d6ae7..a1e1fc3 100644
+--- a/uid-native/runtime/main.cpp
++++ b/uid-native/runtime/main.cpp
+@@ -51,7 +51,11 @@ void ZygoteLoaderModule::preAppSpecialize(zygisk::AppSpecializeArgs *args) {
+         return;
+     }
+ 
+-    RAIIFD module_dir = api->getModuleDir(); // keep alive during preSpecialize
++    RAIIFD<true> module_dir = api->getModuleDir(); // keep alive during preSpecialize
++    if (!module_dir.isValid()) {
++        LOGD("skip injecting into %s: module directory unavailable", process_name);
++        return;
++    }
+     tryLoadDex(module_dir, package_name, process_name);
+     callJavaPreSpecialize();
+ }
+@@ -62,7 +66,11 @@ void ZygoteLoaderModule::postAppSpecialize(const zygisk::AppSpecializeArgs *args
+ }
+ 
+ void ZygoteLoaderModule::preServerSpecialize(zygisk::ServerSpecializeArgs *args) {
+-    RAIIFD module_dir = api->getModuleDir(); // keep alive during preSpecialize
++    RAIIFD<true> module_dir = api->getModuleDir(); // keep alive during preSpecialize
++    if (!module_dir.isValid()) {
++        LOGD("skip injecting into system_server: module directory unavailable");
++        return;
++    }
+     tryLoadDex(module_dir, PACKAGE_SYSTEM_SERVER, PROCESS_SYSTEM_SERVER);
+     callJavaPreSpecialize();
+ }
