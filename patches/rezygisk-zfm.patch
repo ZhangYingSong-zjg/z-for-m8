@@ -25,7 +25,7 @@ index aa2136a..6967a5d 100644
  
      return;
 diff --git a/loader/src/injector/hook.c b/loader/src/injector/hook.c
-index 9eca6a0..ec02120 100644
+index 9eca6a0..96d466c 100644
 --- a/loader/src/injector/hook.c
 +++ b/loader/src/injector/hook.c
 @@ -244,6 +244,25 @@ struct FileDescriptorInfo {
@@ -95,6 +95,23 @@ index 9eca6a0..ec02120 100644
      };
      if (!maps->maps[maps->length - 1].path) {
        LOGE("Failed to duplicate path for ReZygisk");
+@@ -1480,6 +1513,16 @@ static void rz_cleanup(struct zygisk_context *ctx) {
+ 
+   if (!is_zygote_child(ctx)) return;
+ 
++  /* INFO: z-for-m8: a child zygote (e.g. an app's zygotePreloadName process) is
++             itself a long-lived zygote server. Do NOT restore PLT hooks or unload
++             libzygisk there, otherwise its later forks hit the original
++             FileDescriptorInfo::ReopenOrDetach and abort when SuSFS hides a path. */
++  if (ctx->args.app->is_child_zygote && *ctx->args.app->is_child_zygote) {
++    LOGI("z-for-m8: child zygote (uid=%d), keeping zygisk hooks loaded", *ctx->args.app->uid);
++
++    return;
++  }
++
+   should_unmap_zygisk = true;
+ 
+   /* INFO: Restore all ART pages that were stashed by ReZygisk before restoring the JNI hooks. */
 diff --git a/loader/src/ptracer/monitor.c b/loader/src/ptracer/monitor.c
 index 8bbeacf..8a7593b 100644
 --- a/loader/src/ptracer/monitor.c
