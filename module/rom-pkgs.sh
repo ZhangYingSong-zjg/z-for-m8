@@ -1,6 +1,8 @@
 #!/system/bin/sh
-# z-for-m8：等系统启动完成后，禁用仍在后台运行的 Lineage/Proton 隐藏包，
+# z-for-m8：等系统启动完成后，处理仍在后台运行的 Lineage/Proton 包，
 # 避免 App 侧检测到「包被 HMA 隐藏了但对应 UID 还在运行」的 UID 不一致警告。
+# pocketmode / audiofx 两个包虽然禁用但仍会被拉起，直接对 user 0 卸载（可恢复）；
+# 其余隐藏包保持禁用 + 强制停止。
 LOG_DIR="/data/adb/z-for-m8/logs"
 LOG="$LOG_DIR/rom-hide.log"
 mkdir -p "$LOG_DIR" 2>/dev/null
@@ -15,6 +17,15 @@ while [ "$(getprop sys.boot_completed 2>/dev/null)" != "1" ] && [ "$i" -lt 60 ];
     i=$((i + 1))
 done
 
+# 对 user 0 卸载：只影响当前用户，系统分区里的 APK 不动，可 install-existing 恢复
+for pkg in \
+    org.lineageos.pocketmode \
+    org.lineageos.audiofx; do
+    pm uninstall --user 0 "$pkg" >/dev/null 2>&1
+    am force-stop --user 0 "$pkg" >/dev/null 2>&1
+    log "uninstall user0 $pkg"
+done
+
 for pkg in \
     org.lineageos.twelve \
     org.lineageos.pocketmode \
@@ -23,7 +34,7 @@ for pkg in \
     org.lineageos.updater \
     org.lineageos.settingsconfig; do
     pm disable-user --user 0 "$pkg" >/dev/null 2>&1
-    am force-stop "$pkg" >/dev/null 2>&1
+    am force-stop --user 0 "$pkg" >/dev/null 2>&1
     log "disable+stop $pkg"
 done
 
@@ -36,7 +47,7 @@ for pkg in \
     org.protonaosp.deviceconfig \
     org.lineageos.updater \
     org.lineageos.settingsconfig; do
-    am force-stop "$pkg" >/dev/null 2>&1
+    am force-stop --user 0 "$pkg" >/dev/null 2>&1
 done
 log "rom-pkgs done"
 exit 0

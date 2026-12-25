@@ -25,10 +25,48 @@ index aa2136a..6967a5d 100644
  
      return;
 diff --git a/loader/src/injector/hook.c b/loader/src/injector/hook.c
-index 9eca6a0..8bc2a7f 100644
+index 9eca6a0..a404a1c 100644
 --- a/loader/src/injector/hook.c
 +++ b/loader/src/injector/hook.c
-@@ -640,7 +640,7 @@ static struct maps_info *get_loaded_libraries(void) {
+@@ -244,6 +244,19 @@ struct FileDescriptorInfo {
+      - https://android.googlesource.com/platform/frameworks/base/+/refs/tags/android-14.0.0_r1/core/jni/fd_utils.cpp#544
+      - https://android.googlesource.com/platform/frameworks/base/+/refs/tags/android-14.0.0_r1/core/jni/com_android_internal_os_Zygote.cpp#2329
+ */
++/* INFO: z-for-m8: SuSFS hides selected paths from app_zygote at open() time.
++           access(F_OK) can still succeed on this kernel, so the upstream access()
++           pre-check misses the hidden file and ReopenOrDetach later aborts zygote
++           with a fatal open() failure. Probe with a real open() instead. */
++static bool path_reopen_probe_fails(const char *file_path) {
++  int probe_fd = open(file_path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
++  if (probe_fd >= 0) {
++    close(probe_fd);
++    return false;
++  }
++  return true;
++}
++
+ DCL_HOOK_FUNC(void, _ZNK18FileDescriptorInfo14ReopenOrDetach, void *_this, void *fail_fn) {
+   const int fd = *(const int *)((uintptr_t)_this + offsetof(struct FileDescriptorInfo, fd));
+   const void *file_path_std_string = (const void *)((uintptr_t)_this + offsetof(struct FileDescriptorInfo, file_path_storage));
+@@ -256,7 +269,7 @@ DCL_HOOK_FUNC(void, _ZNK18FileDescriptorInfo14ReopenOrDetach, void *_this, void
+   if (strncmp(file_path, "/memfd:/boot-image-methods.art", strlen("/memfd:/boot-image-methods.art")) == 0)
+     goto bypass_fd_check;
+ 
+-  if (access(file_path, F_OK) == -1) {
++  if (path_reopen_probe_fails(file_path)) {
+     LOGD("Failed to open file %s, detaching it", file_path);
+ 
+     close(fd);
+@@ -281,7 +294,7 @@ DCL_HOOK_FUNC(void, _ZNK18FileDescriptorInfo10ReopenFile, void *_this, void *fai
+   if (strncmp(file_path, "/memfd:/boot-image-methods.art", strlen("/memfd:/boot-image-methods.art")) == 0)
+     goto bypass_fd_check;
+ 
+-  if (access(file_path, F_OK) == -1) {
++  if (path_reopen_probe_fails(file_path)) {
+     LOGD("Failed to open file %s, detaching it", file_path);
+ 
+     close(fd);
+@@ -640,7 +653,7 @@ static struct maps_info *get_loaded_libraries(void) {
        .inode = self_ino,
        .perms = PROT_READ,
        .is_private = true,
