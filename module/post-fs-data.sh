@@ -46,6 +46,21 @@ chcon u:object_r:system_lib_file:s0 "$MNT_DIR/lib64/libzygisk.so" "$MNT_DIR/lib/
 # 确保子模块 .so 可读
 chmod 0644 "$MODDIR/submods/hma/zygisk/"*.so "$MODDIR/submods/omk/zygisk/"*.so 2>/dev/null
 
+# 4.1) 把启用模块镜像到 zygote 可读目录：zygote 的 SELinux 域无权穿越 /data/adb，
+#      直接按 /data/adb/modules/... 路径加载会让所有 Zygisk 模块(含 HMA)静默加载失败
+MODS_DST="$MNT_DIR/mods"
+mkdir -p "$MODS_DST"
+for m in /data/adb/modules/*; do
+    [ -d "$m" ] || continue
+    [ -f "$m/disable" ] && continue
+    [ -f "$m/remove" ] && continue
+    name="${m##*/}"
+    cp -r "$m" "$MODS_DST/$name" 2>/dev/null
+done
+chmod -R u=rwX,go=rX "$MODS_DST" 2>/dev/null
+chcon -R u:object_r:system_file:s0 "$MODS_DST" 2>/dev/null
+find "$MODS_DST" -type f -name '*.so' -exec chcon u:object_r:system_lib_file:s0 {} + 2>/dev/null
+
 cd "$MODDIR" || exit 0
 if [ -x "$MODDIR/bin/zygisk-ptrace64" ]; then
     "$MODDIR/bin/zygisk-ptrace64" monitor >/dev/null 2>&1 &

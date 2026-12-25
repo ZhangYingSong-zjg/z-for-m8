@@ -159,14 +159,16 @@ index b385e4d..41ad744 100644
        LOGE("failed to inject");
  
 diff --git a/zygiskd/src/zygiskd.c b/zygiskd/src/zygiskd.c
-index 4d45f6f..2b76110 100644
+index 4d45f6f..465ed4a 100644
 --- a/zygiskd/src/zygiskd.c
 +++ b/zygiskd/src/zygiskd.c
-@@ -39,11 +39,11 @@ struct rzd_info_payload {
+@@ -38,12 +38,12 @@ struct rzd_info_payload {
+   char data[0];
  } __attribute__((packed));
  
- #define PATH_MODULES_DIR "/data/adb/modules"
+-#define PATH_MODULES_DIR "/data/adb/modules"
 -#define TMP_PATH "/data/adb/rezygisk"
++#define PATH_MODULES_DIR "/data/local/z-for-m8/mods"
 +#define TMP_PATH "/data/local/z-for-m8/run"
  #define CONTROLLER_SOCKET TMP_PATH "/init_monitor"
  #define PATH_CP_NAME TMP_PATH "/" LP_SELECT("cp32.sock", "cp64.sock")
@@ -191,7 +193,7 @@ index 4d45f6f..2b76110 100644
 -    LOGE("Failed opening modules directory: %s.", PATH_MODULES_DIR);
 +static void add_module(struct Context *restrict context, const char *name) {
 +  char so_path[PATH_MAX];
-+  snprintf(so_path, sizeof(so_path), "/data/adb/modules/%s/zygisk/" ARCH_STR ".so", name);
++  snprintf(so_path, sizeof(so_path), PATH_MODULES_DIR "/%s/zygisk/" ARCH_STR ".so", name);
  
 -    return;
 -  }
@@ -199,7 +201,7 @@ index 4d45f6f..2b76110 100644
  
 -  LOGI("Loading modules for architecture: " ARCH_STR);
 +  char disabled[PATH_MAX];
-+  snprintf(disabled, sizeof(disabled), "/data/adb/modules/%s/disable", name);
++  snprintf(disabled, sizeof(disabled), PATH_MODULES_DIR "/%s/disable", name);
  
 -  struct dirent *entry;
 -  while ((entry = readdir(dir)) != NULL) {
@@ -328,3 +330,12 @@ index 4d45f6f..2b76110 100644
  }
  
  static void free_modules(struct Context *restrict context) {
+@@ -523,7 +522,7 @@ void zygiskd_start(char *restrict argv[]) {
+ 
+         for (size_t i = 0; i < clen; i++) {
+           char lib_path[PATH_MAX];
+-          snprintf(lib_path, PATH_MAX, "/data/adb/modules/%s/zygisk/" ARCH_STR ".so", context.modules[i].name);
++          snprintf(lib_path, PATH_MAX, PATH_MODULES_DIR "/%s/zygisk/" ARCH_STR ".so", context.modules[i].name);
+ 
+           if (write_string(client_fd, lib_path) == -1) {
+             LOGE("Failed writing module path.");
