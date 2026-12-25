@@ -75,10 +75,46 @@ sanitize_props() {
     done
 }
 
+# 这些路径是 zygote 进程已经打开的 fd 的来源（platform-res + overlay + resource-cache idmap）。
+# 若用 SuSFS 全局隐藏，AppZygote fork 后按路径重开 fd 会失败并崩溃（Duck 会报 SELinux paradox）；
+# 所以不交给 SuSFS，改由 z-for-m8 的 Zygisk 原生 hook 只在普通 App 进程内隐藏。
+is_zygote_open_path() {
+    case "$1" in
+        /system/framework/org.lineageos.platform-res.apk|\
+        /vendor/overlay/framework-res__lineage_dipper__auto_generated_rro_vendor.apk|\
+        /product/overlay/framework-res__lineage_dipper__auto_generated_rro_product.apk|\
+        /vendor/overlay/org.lineageos.platform-res__lineage_dipper__auto_generated_rro_vendor.apk|\
+        /data/resource-cache/vendor@overlay@framework-res__lineage_dipper__auto_generated_rro_vendor.apk@idmap|\
+        /data/resource-cache/product@overlay@framework-res__lineage_dipper__auto_generated_rro_product.apk@idmap|\
+        /data/resource-cache/vendor@overlay@org.lineageos.platform-res__lineage_dipper__auto_generated_rro_vendor.apk@idmap)
+            return 0 ;;
+    esac
+    return 1
+}
+
+# 清掉旧版本脚本写入 .susfs.json 的上述路径，避免下次开机仍被内核加载
+susfs_unpersist_zygote_paths() {
+    [ -n "$SUSFS" ] && [ -x "$SUSFS" ] || return 0
+    for oldp in \
+        /system/framework/org.lineageos.platform-res.apk \
+        /vendor/overlay/framework-res__lineage_dipper__auto_generated_rro_vendor.apk \
+        /product/overlay/framework-res__lineage_dipper__auto_generated_rro_product.apk \
+        /vendor/overlay/org.lineageos.platform-res__lineage_dipper__auto_generated_rro_vendor.apk \
+        "/data/resource-cache/vendor@overlay@framework-res__lineage_dipper__auto_generated_rro_vendor.apk@idmap" \
+        "/data/resource-cache/product@overlay@framework-res__lineage_dipper__auto_generated_rro_product.apk@idmap" \
+        "/data/resource-cache/vendor@overlay@org.lineageos.platform-res__lineage_dipper__auto_generated_rro_vendor.apk@idmap"; do
+        "$SUSFS" config sus_path remove "$oldp" >/dev/null 2>&1
+    done
+    log "unpersist zygote-open paths done"
+}
+
 # ── 2) SuSFS 隐藏 Lineage 文件（只对 ordinary app 进程生效）──
 susfs_hide() {
     p="$1"
     [ -n "$p" ] || return 0
+    if is_zygote_open_path "$p"; then
+        return 0
+    fi
     [ -e "$p" ] || return 0
     [ -n "$SUSFS" ] && [ -x "$SUSFS" ] || return 0
 
@@ -127,7 +163,33 @@ hide_paths() {
     done
 }
 
+ensure_hma_config() {
+    init_cfg="/data/adb/modules/z-for-m8/rom-hide/hma-config.json"
+    [ -f "$init_cfg" ] || return 0
+
+    hdir=""
+    for d in /data/misc/hide_my_applist*; do
+        [ -d "$d" ] && hdir="$d" && break
+    done
+    if [ -z "$hdir" ]; then
+        hdir="/data/misc/hide_my_applist_zform8"
+        mkdir -p "$hdir" 2>/dev/null
+    fi
+    [ -n "$hdir" ] || return 0
+
+    if [ ! -f "$hdir/config.json" ]; then
+        cp -f "$init_cfg" "$hdir/config.json" 2>/dev/null || return 0
+        chown system:system "$hdir" "$hdir/config.json" 2>/dev/null
+        chmod 700 "$hdir" 2>/dev/null
+        chmod 600 "$hdir/config.json" 2>/dev/null
+        chcon u:object_r:system_data_file:s0 "$hdir" "$hdir/config.json" 2>/dev/null
+        log "seeded HMA config $hdir/config.json"
+    fi
+}
+
 sanitize_props
+susfs_unpersist_zygote_paths
 hide_paths
+ensure_hma_config
 log "rom-hide done"
 exit 0

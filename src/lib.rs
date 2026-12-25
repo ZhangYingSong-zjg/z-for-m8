@@ -152,6 +152,15 @@ impl MyModule {
         let package_name = Self::extract_package_name(env, args)?;
         let user_id = Self::extract_android_user_id(args);
         let package_with_user = format!("{package_name}@{user_id}");
+        let uid = *args.uid as u32;
+
+        // AppZygote 辅助进程（如 xxx_zygote）会保留 zygote 继承下来的资源 fd，
+        // 并在 fork 后按路径重开；这类进程不装文件隐藏 hook，避免我们自己把重开路径藏掉。
+        if is_zygote_helper_process() {
+            api.set_option(ZygiskOption::DlCloseModuleLibrary);
+            return Ok(());
+        }
+        let ordinary_app = is_ordinary_app_uid(uid);
 
         // companion 侧现在自己管理会话状态和恢复逻辑；
         // Zygisk 模块侧不再需要跨应用恢复（ACTIVE_RESET_SESSION 已移除）。
@@ -159,12 +168,20 @@ impl MyModule {
         let config = match load_config_for(api, &package_with_user, &package_name) {
             Ok(Some(cfg)) => cfg,
             Ok(None) => {
-                api.set_option(ZygiskOption::DlCloseModuleLibrary);
+                if ordinary_app && hooks::install_rom_hide(api, env) {
+                    KEEP_RESIDENT.store(true, Ordering::Release);
+                } else {
+                    api.set_option(ZygiskOption::DlCloseModuleLibrary);
+                }
                 return Ok(());
             }
             Err(err) => {
                 error!("Failed to load config: {err:#}");
-                api.set_option(ZygiskOption::DlCloseModuleLibrary);
+                if ordinary_app && hooks::install_rom_hide(api, env) {
+                    KEEP_RESIDENT.store(true, Ordering::Release);
+                } else {
+                    api.set_option(ZygiskOption::DlCloseModuleLibrary);
+                }
                 return Ok(());
             }
         };
@@ -206,7 +223,11 @@ impl MyModule {
             if config.debug {
                 info!("App {package_name} (user {user_id}) not in config, unloading module");
             }
-            api.set_option(ZygiskOption::DlCloseModuleLibrary);
+            if ordinary_app && hooks::install_rom_hide(api, env) {
+                KEEP_RESIDENT.store(true, Ordering::Release);
+            } else {
+                api.set_option(ZygiskOption::DlCloseModuleLibrary);
+            }
             return Ok(());
         };
 
@@ -383,6 +404,21 @@ impl MyModule {
 
         Ok(nice_name)
     }
+}
+
+/// 普通第三方 App 的 UID（含工作资料/多用户；排除 system 和 isolated 进程）。
+fn is_ordinary_app_uid(uid: u32) -> bool {
+    let app_id = uid % 100_000;
+    uid >= 10_000 && (10_000..90_000).contains(&app_id)
+}
+
+/// 判断当前进程是否是 AppZygote 辅助进程（进程名以 `_zygote` 结尾）。
+fn is_zygote_helper_process() -> bool {
+    let Ok(data) = std::fs::read("/proc/self/cmdline") else {
+        return false;
+    };
+    let name = data.split(|&b| b == 0).next().unwrap_or(&[]);
+    String::from_utf8_lossy(name).ends_with("_zygote")
 }
 
 /// 从 companion 取某个包的预渲染 spec（内存，不落盘），按 `pkg@uid` → 裸包名顺序尝试。

@@ -5,6 +5,20 @@ FARM_DIR=/data/adb/farm
 
 mkdir -p "$FARM_DIR/logs" "$FARM_DIR/profiles" "$FARM_DIR/archive"
 
+# 0) libstagefright NoMount 重定向：让普通 App 读不到带 lineage 符号的原生库副本
+if [ -x /data/adb/ksu/bin/ksud ]; then
+    /data/adb/ksu/bin/ksud nomount hot-load z-for-m8 >/dev/null 2>&1
+fi
+
+# 0.1) 延迟禁用/停止仍在后台运行的 Lineage/Proton 隐藏包
+if [ -f "$MODDIR/rom-pkgs.sh" ]; then
+    if command -v setsid >/dev/null 2>&1; then
+        setsid sh "$MODDIR/rom-pkgs.sh" >/dev/null 2>&1 &
+    else
+        sh "$MODDIR/rom-pkgs.sh" >/dev/null 2>&1 &
+    fi
+fi
+
 # 1) 内置 KeyMint (oh_my_keymint) 服务：启动 keymint / injector 守护并做环境属性隐藏
 OMK_SERVICE="$MODDIR/submods/omk/service.sh"
 if [ -f "$OMK_SERVICE" ]; then

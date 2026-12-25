@@ -9,7 +9,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void};
 use std::mem::ManuallyDrop;
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicPtr, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use jni::errors::ThrowRuntimeExAndDefault;
@@ -51,6 +51,10 @@ pub(super) struct BinderConfig {
     pub wifi_bssid: Option<String>,
     pub ip_address: Option<String>,
     pub power: PowerSpoof,
+    /// 对所有普通第三方 App 生效的 ROM 痕迹隐藏（ServiceManager.listServices 过滤）。
+    pub rom_hide: bool,
+    /// 未配置改参的普通 App：只做最小 ROM 隐藏，跳过其它服务识别，降低开销。
+    pub minimal: bool,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -92,6 +96,7 @@ enum MethodAction {
     RegisterReceiver,
     BatteryProperty,
     BatteryCharging,
+    ListServices,
 }
 
 static BINDER_CFG: OnceLock<BinderConfig> = OnceLock::new();
@@ -101,6 +106,8 @@ static TX_CACHE: OnceLock<Mutex<HashMap<(u8, i32), MethodAction>>> = OnceLock::n
 static CALL_TX_CODE: OnceLock<i32> = OnceLock::new();
 static HAS_ATTRIBUTION_SOURCE: OnceLock<bool> = OnceLock::new();
 static PROCESS_START: OnceLock<std::time::Instant> = OnceLock::new();
+/// android.os.IServiceManager$Stub.TRANSACTION_listServices（运行时从 framework 读取，默认 4）。
+static SM_LIST_CODE: AtomicI32 = AtomicI32::new(4);
 
 thread_local! {
     static IN_HOOK: Cell<bool> = const { Cell::new(false) };
@@ -168,6 +175,12 @@ unsafe extern "C" fn hooked_transact_native(
         return unsafe { call_orig(raw_env, thiz, code, data, reply, flags) };
     };
 
+    // 最小 ROM 隐藏模式：普通 App 只关心 ServiceManager.listServices 这一笔事务，
+    // 其它服务直接放行，避免给所有 App 的每次 Binder 调用增加代理识别开销。
+    if cfg.minimal && code != SM_LIST_CODE.load(Ordering::Acquire) {
+        return unsafe { call_orig(raw_env, thiz, code, data, reply, flags) };
+    }
+
     let mut action = MethodAction::None;
     let mut content_call_kind = ContentCallKind::None;
     let mut battery_prop_id: i32 = -1;
@@ -175,6 +188,16 @@ unsafe extern "C" fn hooked_transact_native(
     let mut unowned = unsafe { EnvUnowned::from_raw(raw_env) };
     unowned
         .with_env(|jenv| -> Result<(), jni::errors::Error> {
+            if cfg.rom_hide && code == SM_LIST_CODE.load(Ordering::Acquire) {
+                let data_obj = ManuallyDrop::new(unsafe { JObject::from_raw(jenv, data) });
+                if is_service_manager_list_request(jenv, &data_obj) {
+                    action = MethodAction::ListServices;
+                    return Ok(());
+                }
+            }
+            if cfg.minimal {
+                return Ok(());
+            }
             let proxy = ManuallyDrop::new(unsafe { JObject::from_raw(jenv, thiz) });
             let service = classify_proxy(jenv, &proxy);
             if service == ServiceKind::Other {
@@ -307,6 +330,9 @@ unsafe extern "C" fn hooked_transact_native(
                     if let Some(mode) = cfg.power.charging {
                         patch_battery_charging_reply(jenv, &reply_obj, mode.is_charging());
                     }
+                }
+                MethodAction::ListServices => {
+                    filter_service_list_reply(jenv, &reply_obj);
                 }
                 MethodAction::None => {}
             }
@@ -852,6 +878,123 @@ fn reset_reply_cursor(jenv: &mut Env, reply: &JObject) {
         &[JValue::Int(0)],
     );
     jenv.exception_clear();
+}
+
+fn is_service_manager_list_request(jenv: &mut Env, data_obj: &JObject) -> bool {
+    let orig_pos = match jenv
+        .call_method(data_obj, jni_str!("dataPosition"), jni_sig!("()I"), &[])
+        .and_then(|v| v.i())
+    {
+        Ok(pos) => pos,
+        Err(_) => {
+            jenv.exception_clear();
+            return false;
+        }
+    };
+    let _ = jenv.call_method(
+        data_obj,
+        jni_str!("setDataPosition"),
+        jni_sig!("(I)V"),
+        &[JValue::Int(0)],
+    );
+    jenv.exception_clear();
+    let mut matched = false;
+    if let Ok(iface) = jenv.new_string("android.os.IServiceManager") {
+        matched = jenv
+            .call_method(
+                data_obj,
+                jni_str!("enforceInterface"),
+                jni_sig!("(Ljava/lang/String;)V"),
+                &[JValue::Object(&iface)],
+            )
+            .is_ok();
+    }
+    jenv.exception_clear();
+    let _ = jenv.call_method(
+        data_obj,
+        jni_str!("setDataPosition"),
+        jni_sig!("(I)V"),
+        &[JValue::Int(orig_pos)],
+    );
+    jenv.exception_clear();
+    matched
+}
+
+fn hidden_service_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("lineage") || name == "profile"
+}
+
+/// 把 IServiceManager.listServices 回包里带 lineage 的服务名和 `profile` 原地替换成
+/// 等长下划线：数组长度、Parcel 字节数不变，Java 侧只看到一堆不存在对应服务的占位名。
+fn filter_service_list_reply(jenv: &mut Env, reply: &JObject) {
+    reset_reply_cursor(jenv, reply);
+    if jenv
+        .call_method(reply, jni_str!("readException"), jni_sig!("()V"), &[])
+        .is_err()
+    {
+        jenv.exception_clear();
+        reset_reply_cursor(jenv, reply);
+        return;
+    }
+    let count = match jenv
+        .call_method(reply, jni_str!("readInt"), jni_sig!("()I"), &[])
+        .and_then(|v| v.i())
+    {
+        Ok(n) if (0..=10_000).contains(&n) => n,
+        _ => {
+            jenv.exception_clear();
+            reset_reply_cursor(jenv, reply);
+            return;
+        }
+    };
+    for _ in 0..count {
+        let start = match jenv
+            .call_method(reply, jni_str!("dataPosition"), jni_sig!("()I"), &[])
+            .and_then(|v| v.i())
+        {
+            Ok(p) => p,
+            Err(_) => break,
+        };
+        let Some(name) = read_parcel_string(jenv, reply) else {
+            break;
+        };
+        let end = match jenv
+            .call_method(reply, jni_str!("dataPosition"), jni_sig!("()I"), &[])
+            .and_then(|v| v.i())
+        {
+            Ok(p) => p,
+            Err(_) => break,
+        };
+        if name.is_empty() || !hidden_service_name(&name) {
+            continue;
+        }
+        let replacement = "_".repeat(name.chars().count());
+        let Ok(rep) = jenv.new_string(&replacement) else {
+            jenv.exception_clear();
+            break;
+        };
+        let _ = jenv.call_method(
+            reply,
+            jni_str!("setDataPosition"),
+            jni_sig!("(I)V"),
+            &[JValue::Int(start)],
+        );
+        let _ = jenv.call_method(
+            reply,
+            jni_str!("writeString"),
+            jni_sig!("(Ljava/lang/String;)V"),
+            &[JValue::Object(&rep)],
+        );
+        let _ = jenv.call_method(
+            reply,
+            jni_str!("setDataPosition"),
+            jni_sig!("(I)V"),
+            &[JValue::Int(end)],
+        );
+        jenv.exception_clear();
+    }
+    reset_reply_cursor(jenv, reply);
 }
 
 fn clear_and_write_no_exception(jenv: &mut Env, reply: &JObject) {
@@ -2248,13 +2391,36 @@ fn patch_wifi_info_reply(jenv: &mut Env, reply: &JObject, cfg: &BinderConfig) {
     reset_reply_cursor(jenv, reply);
 }
 
+/// 读取 android.os.IServiceManager$Stub.TRANSACTION_listServices 的真实值（Android 版本间可能变化）。
+fn init_service_manager_list_code(env: &mut EnvUnowned) {
+    let env_copy = unsafe { EnvUnowned::from_raw(env.as_raw()) };
+    env_copy
+        .with_env(|jenv| -> Result<(), jni::errors::Error> {
+            if let Ok(stub) = jenv.find_class(jni_str!("android/os/IServiceManager$Stub"))
+                && let Ok(v) = jenv.get_static_field(
+                    &stub,
+                    jni_str!("TRANSACTION_listServices"),
+                    jni_sig!("I"),
+                )
+                && let Ok(code) = v.i()
+                && code > 0
+            {
+                SM_LIST_CODE.store(code, Ordering::Release);
+            }
+            jenv.exception_clear();
+            Ok(())
+        })
+        .resolve::<ThrowRuntimeExAndDefault>();
+}
+
 /// 安装 BinderProxy 原生 method hook；成功返回 true。
 pub(super) fn install(
     api: &mut ZygiskApi<V4>,
     env: &mut EnvUnowned,
     hook_cfg: &HookConfig,
 ) -> bool {
-    let needs = hook_cfg.android_id.is_some()
+    let needs = hook_cfg.rom_hide
+        || hook_cfg.android_id.is_some()
         || hook_cfg.serial.is_some()
         || hook_cfg.imei.is_some()
         || hook_cfg.bluetooth_mac.is_some()
@@ -2287,9 +2453,23 @@ pub(super) fn install(
         wifi_bssid: hook_cfg.wifi_bssid.clone(),
         ip_address: hook_cfg.ip_address.clone(),
         power: hook_cfg.power.clone(),
+        rom_hide: hook_cfg.rom_hide,
+        minimal: !(hook_cfg.android_id.is_some()
+            || hook_cfg.serial.is_some()
+            || hook_cfg.imei.is_some()
+            || hook_cfg.bluetooth_mac.is_some()
+            || hook_cfg.ram_gb.is_some()
+            || (hook_cfg.latitude.is_some() && hook_cfg.longitude.is_some())
+            || hook_cfg.wifi_mac.is_some()
+            || hook_cfg.wifi_ssid.is_some()
+            || hook_cfg.wifi_bssid.is_some()
+            || hook_cfg.ip_address.is_some()
+            || hook_cfg.force_wifi
+            || hook_cfg.power.any()),
     };
     let _ = BINDER_CFG.set(cfg.clone());
     let _ = PROCESS_START.set(std::time::Instant::now());
+    init_service_manager_list_code(env);
 
     let mut methods = [JNINativeMethod {
         name: c"transactNative".as_ptr() as *mut c_char,

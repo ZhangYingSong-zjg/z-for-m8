@@ -33,6 +33,8 @@ pub(super) struct HookConfig {
     pub gpu_renderer: Option<String>,
     pub gpu_gl_version: Option<String>,
     pub power: power::PowerSpoof,
+    /// 对所有第三方 App 生效的 ROM 痕迹隐藏（Binder 服务列表 + 框架路径隐藏）。
+    pub rom_hide: bool,
 }
 
 fn clean(value: &Option<String>) -> Option<String> {
@@ -111,14 +113,25 @@ impl HookConfig {
                 &merged.charging,
                 &merged.headset,
             ),
+            rom_hide: false,
         };
         // 工作室机器无 SIM、通过网卡联网：只要该 App 有任意改参配置，就统一按 Wi-Fi 呈现。
+        // 这里不能把 rom_hide 算进「有改参配置」，否则没配改参的 App 也会被强行改成 Wi-Fi。
         cfg.force_wifi = cfg.has_any();
+        cfg.rom_hide = true;
         cfg
     }
 
+    pub(super) fn rom_hide_only() -> Self {
+        Self {
+            rom_hide: true,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn has_any(&self) -> bool {
-        self.serial.is_some()
+        self.rom_hide
+            || self.serial.is_some()
             || self.android_id.is_some()
             || self.imei.is_some()
             || self.bluetooth_mac.is_some()
@@ -180,6 +193,25 @@ pub(crate) fn install(
         );
     } else {
         warn!("Hook config present but no hook was installed");
+    }
+    active
+}
+
+/// 未配置改参的普通第三方 App：只安装 ROM 痕迹隐藏 hook（服务列表过滤 + 框架路径隐藏）。
+/// 返回 true 表示模块需要保持常驻。
+pub(crate) fn install_rom_hide(api: &mut ZygiskApi<V4>, env: &mut EnvUnowned) -> bool {
+    let cfg = HookConfig::rom_hide_only();
+    let mut active = false;
+    if binder::install(api, env, &cfg) {
+        active = true;
+    }
+    if native::install(api, env, &cfg) {
+        active = true;
+    }
+    if active {
+        info!("ROM hide hooks active (minimal global mode)");
+    } else {
+        warn!("ROM hide hooks requested but none installed");
     }
     active
 }
