@@ -694,7 +694,11 @@ fn register_plt_hooks_for_unseen(api: &mut ZygiskApi<V4>) -> usize {
             continue;
         }
         let file_name = path.rsplit('/').next().unwrap_or(path);
-        if file_name.starts_with("linker")
+        if path.starts_with("/data/local/z-for-m8/")
+            || path.starts_with("/data/adb/")
+            || path.contains("/mods/")
+            || path.contains("/submods/")
+            || file_name.starts_with("linker")
             || file_name.starts_with("libc.so")
             || file_name.starts_with("libdl.so")
             || file_name.starts_with("libm.so")
