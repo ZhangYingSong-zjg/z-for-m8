@@ -19,6 +19,7 @@ mod procmaps;
 mod prop_backend;
 mod spec;
 mod sys;
+mod system_pkgs;
 
 use crate::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -160,7 +161,9 @@ impl MyModule {
             api.set_option(ZygiskOption::DlCloseModuleLibrary);
             return Ok(());
         }
-        let ordinary_app = is_ordinary_app_uid(uid);
+        // 系统 App（SystemUI / 桌面 / 设置等）虽然也常用 >=10000 的 appId，
+        // 但它们依赖框架资源与 overlay，不能装「隐藏 ROM 路径」的全局 hook，否则可能起不来或崩溃。
+        let ordinary_app = is_ordinary_app_uid(uid) && !system_pkgs::is_system_package(&package_name);
 
         // companion 侧现在自己管理会话状态和恢复逻辑；
         // Zygisk 模块侧不再需要跨应用恢复（ACTIVE_RESET_SESSION 已移除）。
