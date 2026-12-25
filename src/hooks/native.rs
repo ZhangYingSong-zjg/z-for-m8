@@ -13,9 +13,9 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use jni::errors::ThrowRuntimeExAndDefault;
-use jni::objects::{JObject, JString, JThrowable, JValue};
+use jni::objects::JString;
 use jni::sys::{JNIEnv, JNINativeMethod, jboolean, jint, jobject, jstring};
-use jni::{EnvUnowned, jni_sig, jni_str};
+use jni::{EnvUnowned, jni_str};
 use log::{debug, info, warn};
 use zygisk_api::api::{V4, ZygiskApi};
 
@@ -64,11 +64,6 @@ static ORIG_SYSINFO: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static ORIG_GL_GET_STRING: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static ORIG_GLES20_GLGETSTRING: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static ORIG_LINUX_ACCESS: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
-static ORIG_LINUX_OPEN: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
-static ORIG_LINUX_STAT: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
-static ORIG_LINUX_LSTAT: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
-static ORIG_LINUX_READLINK: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
-static ORIG_LINUX_REALPATH: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static ORIG_ACCESS: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 
 thread_local! {
@@ -603,82 +598,32 @@ unsafe extern "C" fn hooked_jni_gl_get_string(
     core::ptr::null_mut()
 }
 
-unsafe fn jstring_to_rust(raw_env: *mut JNIEnv, value: jstring) -> Option<String> {
-    if raw_env.is_null() || value.is_null() {
-        return None;
-    }
-    let mut out = None;
-    let mut unowned = unsafe { EnvUnowned::from_raw(raw_env) };
-    unowned
-        .with_env(|jenv| -> Result<(), jni::errors::Error> {
-            let jstr = unsafe { JString::from_raw(jenv, value) };
-            match jstr.try_to_string(jenv) {
-                Ok(text) => out = Some(text),
-                Err(_) => jenv.exception_clear(),
-            }
-            Ok(())
-        })
-        .resolve::<ThrowRuntimeExAndDefault>();
-    out
-}
-
-unsafe fn jni_path_hidden(raw_env: *mut JNIEnv, path: jstring) -> bool {
-    if !NATIVE_CFG.get().is_some_and(|cfg| cfg.rom_hide) {
-        return false;
-    }
-    unsafe { jstring_to_rust(raw_env, path) }
-        .is_some_and(|text| is_hidden_rom_path_str(text.as_str()))
-}
-
-/// 给 libcore.io.Linux 的 Java 调用方抛 ErrnoException(ENOENT)。
-/// Android 15 中 ErrnoException 在 android.system 包，构造签名 (String, int)。
-unsafe fn throw_enoent(raw_env: *mut JNIEnv, function: &str) {
-    if raw_env.is_null() {
-        return;
-    }
-    let mut unowned = unsafe { EnvUnowned::from_raw(raw_env) };
-    unowned
-        .with_env(|jenv| -> Result<(), jni::errors::Error> {
-            let cls = jenv.find_class(jni_str!("android/system/ErrnoException"))?;
-            let msg = jenv.new_string(function)?;
-            let obj = jenv.new_object(
-                &cls,
-                jni_sig!("(Ljava/lang/String;I)V"),
-                &[JValue::Object(&msg), JValue::Int(libc::ENOENT)],
-            )?;
-            let throwable = JThrowable::cast_local(jenv, obj)?;
-            jenv.throw(throwable)?;
-            Ok(())
-        })
-        .resolve::<ThrowRuntimeExAndDefault>();
-}
-
-/// 把 memfd 包装成 java.io.FileDescriptor，供 libcore.io.Linux.open 返回。
-unsafe fn new_file_descriptor(raw_env: *mut JNIEnv, fd: c_int) -> jobject {
-    if raw_env.is_null() {
-        return core::ptr::null_mut();
-    }
-    let mut out: jobject = core::ptr::null_mut();
-    let mut unowned = unsafe { EnvUnowned::from_raw(raw_env) };
-    unowned
-        .with_env(|jenv| -> Result<(), jni::errors::Error> {
-            let cls = jenv.find_class(jni_str!("java/io/FileDescriptor"))?;
-            let obj: JObject = jenv.new_object(&cls, jni_sig!("(I)V"), &[JValue::Int(fd)])?;
-            out = obj.into_raw();
-            Ok(())
-        })
-        .resolve::<ThrowRuntimeExAndDefault>();
-    out
-}
-
 unsafe extern "C" fn hooked_jni_linux_access(
     raw_env: *mut JNIEnv,
     _thiz: jobject,
     path: jstring,
     mode: jint,
 ) -> jboolean {
-    if !raw_env.is_null() && !path.is_null() && unsafe { jni_path_hidden(raw_env, path) } {
-        return false;
+    if !raw_env.is_null()
+        && !path.is_null()
+        && NATIVE_CFG.get().is_some_and(|cfg| cfg.rom_hide)
+    {
+        let mut hidden = false;
+        let mut unowned = unsafe { EnvUnowned::from_raw(raw_env) };
+        unowned
+            .with_env(|jenv| -> Result<(), jni::errors::Error> {
+                let jstr = unsafe { JString::from_raw(jenv, path) };
+                if let Ok(text) = jstr.try_to_string(jenv) {
+                    hidden = is_hidden_rom_path_str(text.as_str());
+                } else {
+                    jenv.exception_clear();
+                }
+                Ok(())
+            })
+            .resolve::<ThrowRuntimeExAndDefault>();
+        if hidden {
+            return false;
+        }
     }
     let orig_ptr = ORIG_LINUX_ACCESS.load(Ordering::Acquire);
     if !orig_ptr.is_null() {
@@ -687,112 +632,6 @@ unsafe extern "C" fn hooked_jni_linux_access(
         return unsafe { orig(raw_env, _thiz, path, mode) };
     }
     false
-}
-
-unsafe extern "C" fn hooked_jni_linux_open(
-    raw_env: *mut JNIEnv,
-    _thiz: jobject,
-    path: jstring,
-    flags: jint,
-    mode: jint,
-) -> jobject {
-    if !raw_env.is_null() && !path.is_null() {
-        if let Some(text) = unsafe { jstring_to_rust(raw_env, path) } {
-            if NATIVE_CFG.get().is_some_and(|cfg| cfg.rom_hide)
-                && is_hidden_rom_path_str(text.as_str())
-            {
-                unsafe { throw_enoent(raw_env, "open") };
-                return core::ptr::null_mut();
-            }
-            if let Some(fd) = maybe_virtual_fs_fd(libc::AT_FDCWD, text.as_bytes(), flags) {
-                let obj = unsafe { new_file_descriptor(raw_env, fd) };
-                if obj.is_null() {
-                    unsafe { libc::close(fd) };
-                    return core::ptr::null_mut();
-                }
-                return obj;
-            }
-        }
-    }
-    let orig_ptr = ORIG_LINUX_OPEN.load(Ordering::Acquire);
-    if !orig_ptr.is_null() {
-        let orig: unsafe extern "C" fn(*mut JNIEnv, jobject, jstring, jint, jint) -> jobject =
-            unsafe { core::mem::transmute(orig_ptr) };
-        return unsafe { orig(raw_env, _thiz, path, flags, mode) };
-    }
-    core::ptr::null_mut()
-}
-
-unsafe extern "C" fn hooked_jni_linux_stat(
-    raw_env: *mut JNIEnv,
-    _thiz: jobject,
-    path: jstring,
-) -> jobject {
-    if !raw_env.is_null() && !path.is_null() && unsafe { jni_path_hidden(raw_env, path) } {
-        unsafe { throw_enoent(raw_env, "stat") };
-        return core::ptr::null_mut();
-    }
-    let orig_ptr = ORIG_LINUX_STAT.load(Ordering::Acquire);
-    if !orig_ptr.is_null() {
-        let orig: unsafe extern "C" fn(*mut JNIEnv, jobject, jstring) -> jobject =
-            unsafe { core::mem::transmute(orig_ptr) };
-        return unsafe { orig(raw_env, _thiz, path) };
-    }
-    core::ptr::null_mut()
-}
-
-unsafe extern "C" fn hooked_jni_linux_lstat(
-    raw_env: *mut JNIEnv,
-    _thiz: jobject,
-    path: jstring,
-) -> jobject {
-    if !raw_env.is_null() && !path.is_null() && unsafe { jni_path_hidden(raw_env, path) } {
-        unsafe { throw_enoent(raw_env, "lstat") };
-        return core::ptr::null_mut();
-    }
-    let orig_ptr = ORIG_LINUX_LSTAT.load(Ordering::Acquire);
-    if !orig_ptr.is_null() {
-        let orig: unsafe extern "C" fn(*mut JNIEnv, jobject, jstring) -> jobject =
-            unsafe { core::mem::transmute(orig_ptr) };
-        return unsafe { orig(raw_env, _thiz, path) };
-    }
-    core::ptr::null_mut()
-}
-
-unsafe extern "C" fn hooked_jni_linux_readlink(
-    raw_env: *mut JNIEnv,
-    _thiz: jobject,
-    path: jstring,
-) -> jstring {
-    if !raw_env.is_null() && !path.is_null() && unsafe { jni_path_hidden(raw_env, path) } {
-        unsafe { throw_enoent(raw_env, "readlink") };
-        return core::ptr::null_mut();
-    }
-    let orig_ptr = ORIG_LINUX_READLINK.load(Ordering::Acquire);
-    if !orig_ptr.is_null() {
-        let orig: unsafe extern "C" fn(*mut JNIEnv, jobject, jstring) -> jstring =
-            unsafe { core::mem::transmute(orig_ptr) };
-        return unsafe { orig(raw_env, _thiz, path) };
-    }
-    core::ptr::null_mut()
-}
-
-unsafe extern "C" fn hooked_jni_linux_realpath(
-    raw_env: *mut JNIEnv,
-    _thiz: jobject,
-    path: jstring,
-) -> jstring {
-    if !raw_env.is_null() && !path.is_null() && unsafe { jni_path_hidden(raw_env, path) } {
-        unsafe { throw_enoent(raw_env, "realpath") };
-        return core::ptr::null_mut();
-    }
-    let orig_ptr = ORIG_LINUX_REALPATH.load(Ordering::Acquire);
-    if !orig_ptr.is_null() {
-        let orig: unsafe extern "C" fn(*mut JNIEnv, jobject, jstring) -> jstring =
-            unsafe { core::mem::transmute(orig_ptr) };
-        return unsafe { orig(raw_env, _thiz, path) };
-    }
-    core::ptr::null_mut()
 }
 
 unsafe extern "C" fn hooked_access(pathname: *const c_char, mode: c_int) -> c_int {
@@ -852,12 +691,6 @@ fn register_plt_hooks_for_unseen(api: &mut ZygiskApi<V4>) -> usize {
             || path.starts_with('[')
             || (!path.ends_with(".so") && !path.contains(".so "))
         {
-            continue;
-        }
-        // 只处理 App 自己安装目录下的 native 库。系统/APEX/厂商库和 Zygisk 子模块库
-        // 不再逐个注册 PLT：缺少对应 PLT 入口时 PLTI 会刷大量失败日志，而且 Java 层
-        // 的文件检查已经由 libcore.io.Linux 的 JNI hook 统一覆盖。
-        if !path.starts_with("/data/app/") {
             continue;
         }
         let file_name = path.rsplit('/').next().unwrap_or(path);
@@ -1066,99 +899,37 @@ pub(super) fn install(
         }
     }
 
-    let mut linux_hooked = 0usize;
-    if need_rom_hide || need_vfs {
-        let mut methods = [
-            JNINativeMethod {
-                name: c"access".as_ptr() as *mut c_char,
-                signature: c"(Ljava/lang/String;I)Z".as_ptr() as *mut c_char,
-                fnPtr: hooked_jni_linux_access as *mut c_void,
-            },
-            JNINativeMethod {
-                name: c"open".as_ptr() as *mut c_char,
-                signature: c"(Ljava/lang/String;II)Ljava/io/FileDescriptor;".as_ptr()
-                    as *mut c_char,
-                fnPtr: hooked_jni_linux_open as *mut c_void,
-            },
-            JNINativeMethod {
-                name: c"stat".as_ptr() as *mut c_char,
-                signature: c"(Ljava/lang/String;)Landroid/system/StructStat;".as_ptr()
-                    as *mut c_char,
-                fnPtr: hooked_jni_linux_stat as *mut c_void,
-            },
-            JNINativeMethod {
-                name: c"lstat".as_ptr() as *mut c_char,
-                signature: c"(Ljava/lang/String;)Landroid/system/StructStat;".as_ptr()
-                    as *mut c_char,
-                fnPtr: hooked_jni_linux_lstat as *mut c_void,
-            },
-            JNINativeMethod {
-                name: c"readlink".as_ptr() as *mut c_char,
-                signature: c"(Ljava/lang/String;)Ljava/lang/String;".as_ptr() as *mut c_char,
-                fnPtr: hooked_jni_linux_readlink as *mut c_void,
-            },
-            JNINativeMethod {
-                name: c"realpath".as_ptr() as *mut c_char,
-                signature: c"(Ljava/lang/String;)Ljava/lang/String;".as_ptr() as *mut c_char,
-                fnPtr: hooked_jni_linux_realpath as *mut c_void,
-            },
-        ];
+    let mut linux_access_hooked = false;
+    if need_rom_hide {
+        let mut methods = [JNINativeMethod {
+            name: c"access".as_ptr() as *mut c_char,
+            signature: c"(Ljava/lang/String;I)Z".as_ptr() as *mut c_char,
+            fnPtr: hooked_jni_linux_access as *mut c_void,
+        }];
         let env_copy = unsafe { EnvUnowned::from_raw(env.as_raw()) };
         unsafe {
             api.hook_jni_native_methods(env_copy, jni_str!("libcore/io/Linux"), &mut methods);
         }
-        let hooked_specs: [(&AtomicPtr<c_void>, *mut c_void, *mut c_void); 6] = [
-            (
-                &ORIG_LINUX_ACCESS,
-                methods[0].fnPtr,
-                hooked_jni_linux_access as *mut c_void,
-            ),
-            (
-                &ORIG_LINUX_OPEN,
-                methods[1].fnPtr,
-                hooked_jni_linux_open as *mut c_void,
-            ),
-            (
-                &ORIG_LINUX_STAT,
-                methods[2].fnPtr,
-                hooked_jni_linux_stat as *mut c_void,
-            ),
-            (
-                &ORIG_LINUX_LSTAT,
-                methods[3].fnPtr,
-                hooked_jni_linux_lstat as *mut c_void,
-            ),
-            (
-                &ORIG_LINUX_READLINK,
-                methods[4].fnPtr,
-                hooked_jni_linux_readlink as *mut c_void,
-            ),
-            (
-                &ORIG_LINUX_REALPATH,
-                methods[5].fnPtr,
-                hooked_jni_linux_realpath as *mut c_void,
-            ),
-        ];
-        for (atomic, got, ours) in hooked_specs {
-            if !got.is_null() && got != ours {
-                atomic.store(got, Ordering::Release);
-                linux_hooked += 1;
-            }
+        if !methods[0].fnPtr.is_null()
+            && methods[0].fnPtr != (hooked_jni_linux_access as *mut c_void)
+        {
+            ORIG_LINUX_ACCESS.store(methods[0].fnPtr, Ordering::Release);
+            linux_access_hooked = true;
         }
     }
 
     let plt_hooked = register_plt_hooks_for_unseen(api);
-    let any = gles_hooked || linux_hooked > 0 || plt_hooked > 0;
+    let any = gles_hooked || linux_access_hooked || plt_hooked > 0;
     if any {
         info!(
-            "Installed Zygisk native hooks: vfs={} getifaddrs={} sysinfo={} gles={} gpu={} rom_hide={} linux_jni={} plt={}",
+            "Installed Zygisk native hooks: vfs={} getifaddrs={} sysinfo={} gles={} gpu={} rom_hide={} linux_access={} plt={}",
             need_vfs,
             need_getifaddrs,
             need_sysinfo,
             gles_hooked,
             need_platform_gl,
             need_rom_hide,
-            linux_hooked,
+            linux_access_hooked,
             plt_hooked
         );
     }
