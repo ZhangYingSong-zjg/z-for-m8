@@ -13,8 +13,7 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use jni::errors::ThrowRuntimeExAndDefault;
-use jni::objects::JString;
-use jni::sys::{JNIEnv, JNINativeMethod, jboolean, jint, jobject, jstring};
+use jni::sys::{JNIEnv, JNINativeMethod, jint, jobject, jstring};
 use jni::{EnvUnowned, jni_str};
 use log::{debug, info, warn};
 use zygisk_api::api::{V4, ZygiskApi};
@@ -45,7 +44,6 @@ struct NativeConfig {
     need_sysinfo: bool,
     need_getifaddrs: bool,
     need_platform_gl: bool,
-    rom_hide: bool,
 }
 
 static NATIVE_CFG: OnceLock<NativeConfig> = OnceLock::new();
@@ -63,8 +61,6 @@ static ORIG_GETIFADDRS: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut()
 static ORIG_SYSINFO: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static ORIG_GL_GET_STRING: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static ORIG_GLES20_GLGETSTRING: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
-static ORIG_LINUX_ACCESS: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
-static ORIG_ACCESS: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 
 thread_local! {
     static IN_FS_HOOK: Cell<bool> = const { Cell::new(false) };
@@ -144,46 +140,11 @@ fn resolve_relative_dirfd(dirfd: c_int, rel_path: &[u8]) -> Option<Vec<u8>> {
     Some(joined)
 }
 
-fn contains_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
-    !needle.is_empty()
-        && haystack.len() >= needle.len()
-        && haystack
-            .windows(needle.len())
-            .any(|w| w.eq_ignore_ascii_case(needle))
-}
-
-/// 需要在 App 进程层额外隐藏的 ROM 路径：这些路径包含 zygote 已打开的 fd，
-/// 不能交给 SuSFS 全局隐藏（否则 AppZygote fork 重开 fd 会失败崩溃），改由本模块在 App 进程内拦截。
-pub(super) fn is_hidden_rom_path(path: &[u8]) -> bool {
-    let framework_dir = path.starts_with(b"/system/framework/")
-        || path.starts_with(b"/system_ext/framework/")
-        || path.starts_with(b"/product/framework/");
-    if framework_dir && contains_ignore_ascii_case(path, b"lineage") {
-        return true;
-    }
-    if (path.starts_with(b"/vendor/overlay/")
-        || path.starts_with(b"/product/overlay/")
-        || path.starts_with(b"/system/product/overlay/")
-        || path.starts_with(b"/data/resource-cache/"))
-        && contains_ignore_ascii_case(path, b"lineage")
-    {
-        return true;
-    }
-    false
-}
-
-pub(super) fn is_hidden_rom_path_str(path: &str) -> bool {
-    is_hidden_rom_path(path.as_bytes())
-}
-
-fn set_enoent() {
-    unsafe {
-        *libc::__errno() = libc::ENOENT;
-    }
-}
-
 fn maybe_virtual_fs_fd(dirfd: c_int, path_bytes: &[u8], flags: c_int) -> Option<c_int> {
     let cfg = NATIVE_CFG.get()?;
+    if (flags & libc::O_ACCMODE) != libc::O_RDONLY {
+        return None;
+    }
     let resolved_buf;
     let effective_path: &[u8] = if path_bytes.starts_with(b"/") {
         path_bytes
@@ -193,13 +154,6 @@ fn maybe_virtual_fs_fd(dirfd: c_int, path_bytes: &[u8], flags: c_int) -> Option<
     } else {
         return None;
     };
-    if cfg.rom_hide && is_hidden_rom_path(effective_path) {
-        set_enoent();
-        return Some(-1);
-    }
-    if (flags & libc::O_ACCMODE) != libc::O_RDONLY {
-        return None;
-    }
     if !effective_path.starts_with(b"/proc/") && !effective_path.starts_with(b"/sys/") {
         return None;
     }
@@ -598,60 +552,6 @@ unsafe extern "C" fn hooked_jni_gl_get_string(
     core::ptr::null_mut()
 }
 
-unsafe extern "C" fn hooked_jni_linux_access(
-    raw_env: *mut JNIEnv,
-    _thiz: jobject,
-    path: jstring,
-    mode: jint,
-) -> jboolean {
-    if !raw_env.is_null()
-        && !path.is_null()
-        && NATIVE_CFG.get().is_some_and(|cfg| cfg.rom_hide)
-    {
-        let mut hidden = false;
-        let mut unowned = unsafe { EnvUnowned::from_raw(raw_env) };
-        unowned
-            .with_env(|jenv| -> Result<(), jni::errors::Error> {
-                let jstr = unsafe { JString::from_raw(jenv, path) };
-                if let Ok(text) = jstr.try_to_string(jenv) {
-                    hidden = is_hidden_rom_path_str(text.as_str());
-                } else {
-                    jenv.exception_clear();
-                }
-                Ok(())
-            })
-            .resolve::<ThrowRuntimeExAndDefault>();
-        if hidden {
-            return false;
-        }
-    }
-    let orig_ptr = ORIG_LINUX_ACCESS.load(Ordering::Acquire);
-    if !orig_ptr.is_null() {
-        let orig: unsafe extern "C" fn(*mut JNIEnv, jobject, jstring, jint) -> jboolean =
-            unsafe { core::mem::transmute(orig_ptr) };
-        return unsafe { orig(raw_env, _thiz, path, mode) };
-    }
-    false
-}
-
-unsafe extern "C" fn hooked_access(pathname: *const c_char, mode: c_int) -> c_int {
-    if !pathname.is_null() && NATIVE_CFG.get().is_some_and(|cfg| cfg.rom_hide) {
-        let bytes = unsafe { CStr::from_ptr(pathname) }.to_bytes();
-        if is_hidden_rom_path(bytes) {
-            set_enoent();
-            return -1;
-        }
-    }
-    let orig_ptr = ORIG_ACCESS.load(Ordering::Acquire);
-    if !orig_ptr.is_null() {
-        let orig: unsafe extern "C" fn(*const c_char, c_int) -> c_int =
-            unsafe { core::mem::transmute(orig_ptr) };
-        unsafe { orig(pathname, mode) }
-    } else {
-        unsafe { libc::access(pathname, mode) }
-    }
-}
-
 fn encode_dev(dev_str: &str) -> Option<u64> {
     let (maj_s, min_s) = dev_str.split_once(':')?;
     let maj = u64::from_str_radix(maj_s, 16).ok()?;
@@ -694,11 +594,7 @@ fn register_plt_hooks_for_unseen(api: &mut ZygiskApi<V4>) -> usize {
             continue;
         }
         let file_name = path.rsplit('/').next().unwrap_or(path);
-        if path.starts_with("/data/local/z-for-m8/")
-            || path.starts_with("/data/adb/")
-            || path.contains("/mods/")
-            || path.contains("/submods/")
-            || file_name.starts_with("linker")
+        if file_name.starts_with("linker")
             || file_name.starts_with("libc.so")
             || file_name.starts_with("libdl.so")
             || file_name.starts_with("libm.so")
@@ -744,19 +640,6 @@ fn register_plt_hooks_for_unseen(api: &mut ZygiskApi<V4>) -> usize {
                 );
             }
             slots.push((&ORIG_GETIFADDRS, hooked_getifaddrs as *const (), slot));
-        }
-        if cfg.rom_hide {
-            let mut slot = Box::new(core::ptr::null::<()>());
-            unsafe {
-                api.plt_hook_register(
-                    dev_t_val,
-                    ino_t_val,
-                    c"access",
-                    hooked_access as *const (),
-                    slot.as_mut(),
-                );
-            }
-            slots.push((&ORIG_ACCESS, hooked_access as *const (), slot));
         }
         if cfg.need_sysinfo {
             let mut slot = Box::new(core::ptr::null::<()>());
@@ -857,13 +740,11 @@ pub(super) fn install(
         None
     };
 
-    let need_vfs =
-        wifi_mac_bytes.is_some() || meminfo_bytes.is_some() || !power_files.is_empty() || hook_cfg.rom_hide;
+    let need_vfs = wifi_mac_bytes.is_some() || meminfo_bytes.is_some() || !power_files.is_empty();
     let need_getifaddrs = wifi_mac_bytes.is_some();
     let need_sysinfo = hook_cfg.ram_gb.is_some();
     let need_platform_gl = gpu.is_some();
-    let need_rom_hide = hook_cfg.rom_hide;
-    if !need_vfs && !need_sysinfo && gpu.is_none() && !need_rom_hide {
+    if !need_vfs && !need_sysinfo && gpu.is_none() {
         return false;
     }
 
@@ -877,7 +758,6 @@ pub(super) fn install(
         need_sysinfo,
         need_getifaddrs,
         need_platform_gl,
-        rom_hide: need_rom_hide,
     });
 
     let mut gles_hooked = false;
@@ -899,37 +779,16 @@ pub(super) fn install(
         }
     }
 
-    let mut linux_access_hooked = false;
-    if need_rom_hide {
-        let mut methods = [JNINativeMethod {
-            name: c"access".as_ptr() as *mut c_char,
-            signature: c"(Ljava/lang/String;I)Z".as_ptr() as *mut c_char,
-            fnPtr: hooked_jni_linux_access as *mut c_void,
-        }];
-        let env_copy = unsafe { EnvUnowned::from_raw(env.as_raw()) };
-        unsafe {
-            api.hook_jni_native_methods(env_copy, jni_str!("libcore/io/Linux"), &mut methods);
-        }
-        if !methods[0].fnPtr.is_null()
-            && methods[0].fnPtr != (hooked_jni_linux_access as *mut c_void)
-        {
-            ORIG_LINUX_ACCESS.store(methods[0].fnPtr, Ordering::Release);
-            linux_access_hooked = true;
-        }
-    }
-
     let plt_hooked = register_plt_hooks_for_unseen(api);
-    let any = gles_hooked || linux_access_hooked || plt_hooked > 0;
+    let any = gles_hooked || plt_hooked > 0;
     if any {
         info!(
-            "Installed Zygisk native hooks: vfs={} getifaddrs={} sysinfo={} gles={} gpu={} rom_hide={} linux_access={} plt={}",
+            "Installed Zygisk native hooks: vfs={} getifaddrs={} sysinfo={} gles={} gpu={} plt={}",
             need_vfs,
             need_getifaddrs,
             need_sysinfo,
             gles_hooked,
             need_platform_gl,
-            need_rom_hide,
-            linux_access_hooked,
             plt_hooked
         );
     }

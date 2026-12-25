@@ -197,19 +197,14 @@ pub(crate) fn install(
     active
 }
 
-/// 未配置改参的普通第三方 App：只安装 ROM 痕迹隐藏 hook（服务列表过滤 + 框架路径隐藏）。
+/// 未配置改参的普通第三方 App：只安装 ROM 痕迹隐藏的 Binder 服务名过滤。
+/// 文件隐藏交给 SuSFS；不再挂全局 PLT/JNI 文件 hook，避免内存页重映射和 zygote fork 崩溃。
 /// 返回 true 表示模块需要保持常驻。
 pub(crate) fn install_rom_hide(api: &mut ZygiskApi<V4>, env: &mut EnvUnowned) -> bool {
     let cfg = HookConfig::rom_hide_only();
-    let mut active = false;
-    if binder::install(api, env, &cfg) {
-        active = true;
-    }
-    if native::install(api, env, &cfg) {
-        active = true;
-    }
+    let active = binder::install(api, env, &cfg);
     if active {
-        info!("ROM hide hooks active (minimal global mode)");
+        info!("ROM hide hooks active (binder service filter only)");
     } else {
         warn!("ROM hide hooks requested but none installed");
     }
