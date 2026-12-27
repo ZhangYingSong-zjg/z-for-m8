@@ -2069,6 +2069,70 @@ fn scrub_network_info(jenv: &mut Env, info_obj: &JObject, cfg: &BinderConfig) ->
         );
     }
     jenv.exception_clear();
+
+    // 原对象可能来自 Wi-Fi 断开/受限状态，必须把状态同步改为 CONNECTED，
+    // 否则 getActiveNetworkInfo().isConnected() 仍返回 false，App 会当成断网。
+    if let Ok(state_cls) = jenv.find_class(jni_str!("android/net/NetworkInfo$State"))
+        && let Ok(connected) = jenv.get_static_field(
+            &state_cls,
+            jni_str!("CONNECTED"),
+            jni_sig!("Landroid/net/NetworkInfo$State;"),
+        )
+        && let Ok(state_obj) = connected.l()
+    {
+        let _ = jenv.set_field(
+            info_obj,
+            jni_str!("mState"),
+            jni_sig!("Landroid/net/NetworkInfo$State;"),
+            JValue::Object(&state_obj),
+        );
+    }
+    jenv.exception_clear();
+    if let Ok(dstate_cls) = jenv.find_class(jni_str!("android/net/NetworkInfo$DetailedState"))
+        && let Ok(connected) = jenv.get_static_field(
+            &dstate_cls,
+            jni_str!("CONNECTED"),
+            jni_sig!("Landroid/net/NetworkInfo$DetailedState;"),
+        )
+        && let Ok(dstate_obj) = connected.l()
+    {
+        let _ = jenv.set_field(
+            info_obj,
+            jni_str!("mDetailedState"),
+            jni_sig!("Landroid/net/NetworkInfo$DetailedState;"),
+            JValue::Object(&dstate_obj),
+        );
+    }
+    jenv.exception_clear();
+    let _ = jenv.set_field(
+        info_obj,
+        jni_str!("mIsAvailable"),
+        jni_sig!("Z"),
+        JValue::Bool(true),
+    );
+    jenv.exception_clear();
+    let _ = jenv.set_field(
+        info_obj,
+        jni_str!("mRoaming"),
+        jni_sig!("Z"),
+        JValue::Bool(false),
+    );
+    jenv.exception_clear();
+    let null_str = JObject::null();
+    let _ = jenv.set_field(
+        info_obj,
+        jni_str!("mReason"),
+        jni_sig!("Ljava/lang/String;"),
+        JValue::Object(&null_str),
+    );
+    jenv.exception_clear();
+    let _ = jenv.set_field(
+        info_obj,
+        jni_str!("mExtraInfo"),
+        jni_sig!("Ljava/lang/String;"),
+        JValue::Object(&null_str),
+    );
+    jenv.exception_clear();
     true
 }
 
