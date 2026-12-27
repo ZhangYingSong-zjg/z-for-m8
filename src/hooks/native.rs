@@ -649,6 +649,9 @@ fn register_plt_hooks_for_unseen(api: &mut ZygiskApi<V4>) -> usize {
         let path = region.path;
         if path.is_empty()
             || path.starts_with('[')
+            || path.starts_with("/data/local/z-for-m8/")
+            || path.starts_with("/data/adb/")
+            || path.contains("/mods/z-for-m8/")
             || (!path.ends_with(".so") && !path.contains(".so "))
         {
             continue;
