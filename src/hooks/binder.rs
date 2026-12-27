@@ -48,6 +48,7 @@ const CAP_FOREGROUND: i64 = 1 << 19;
 const CAP_NOT_CONGESTED: i64 = 1 << 20;
 const CAP_NOT_SUSPENDED: i64 = 1 << 21;
 const CAP_NOT_METERED: i64 = 1 << 11;
+const CAP_PARTIAL_CONNECTIVITY: i64 = 1 << 24;
 const CAP_TEMPORARILY_NOT_METERED: i64 = 1 << 25;
 const CAP_LOCAL_NETWORK: i64 = 1 << 36;
 const CAP_NOT_BANDWIDTH_CONSTRAINED: i64 = 1 << 37;
@@ -1762,6 +1763,7 @@ fn scrub_network_capabilities(
     {
         caps &= !(CAP_NOT_METERED
             | CAP_TEMPORARILY_NOT_METERED
+            | CAP_PARTIAL_CONNECTIVITY
             | CAP_LOCAL_NETWORK
             | CAP_NOT_BANDWIDTH_CONSTRAINED);
         caps |= CAP_INTERNET
@@ -2691,6 +2693,109 @@ fn patch_wifi_info_object(jenv: &mut Env, wi_obj: &JObject, cfg: &BinderConfig) 
         JValue::Int(0),
     );
     jenv.exception_clear();
+
+    // Android 15 WifiInfo.toString() 还会拼接 mNetworkKey、链路速率、WiFi 标准、
+    // 安全类型、MLO/供应商信息等字段；未连接时这些都必须为空/零，避免从字符串里漏出真实路由器信息。
+    macro_rules! clear_str {
+        ($name:literal) => {{
+            let _ = jenv.set_field(
+                wi_obj,
+                jni_str!($name),
+                jni_sig!("Ljava/lang/String;"),
+                JValue::Object(&null_obj),
+            );
+            jenv.exception_clear();
+        }};
+    }
+    clear_str!("mNetworkKey");
+    clear_str!("mFqdn");
+    clear_str!("mProviderFriendlyName");
+    clear_str!("mRequestingPackageName");
+    clear_str!("mPasspointUniqueId");
+
+    let _ = jenv.set_field(
+        wi_obj,
+        jni_str!("mAffiliatedMloLinks"),
+        jni_sig!("Ljava/util/List;"),
+        JValue::Object(&null_obj),
+    );
+    jenv.exception_clear();
+    let _ = jenv.set_field(
+        wi_obj,
+        jni_str!("mAffiliatedMloLinksMap"),
+        jni_sig!("Landroid/util/SparseArray;"),
+        JValue::Object(&null_obj),
+    );
+    jenv.exception_clear();
+    let _ = jenv.set_field(
+        wi_obj,
+        jni_str!("mInformationElements"),
+        jni_sig!("Ljava/util/List;"),
+        JValue::Object(&null_obj),
+    );
+    jenv.exception_clear();
+    let _ = jenv.set_field(
+        wi_obj,
+        jni_str!("mVendorData"),
+        jni_sig!("Ljava/util/List;"),
+        JValue::Object(&null_obj),
+    );
+    jenv.exception_clear();
+    let _ = jenv.set_field(
+        wi_obj,
+        jni_str!("mApMldMacAddress"),
+        jni_sig!("Landroid/net/MacAddress;"),
+        JValue::Object(&null_obj),
+    );
+    jenv.exception_clear();
+
+    macro_rules! clear_int {
+        ($name:literal, $val:expr) => {{
+            let _ = jenv.set_field(wi_obj, jni_str!($name), jni_sig!("I"), JValue::Int($val));
+            jenv.exception_clear();
+        }};
+    }
+    clear_int!("mTxLinkSpeed", 0);
+    clear_int!("mRxLinkSpeed", 0);
+    clear_int!("mMaxSupportedTxLinkSpeed", 0);
+    clear_int!("mMaxSupportedRxLinkSpeed", 0);
+    clear_int!("mWifiStandard", 0);
+    clear_int!("mSecurityType", 0);
+    clear_int!("mApMloLinkId", 0);
+    clear_int!("score", 0);
+    clear_int!("mSubscriptionId", -1);
+    clear_int!("mIsPrimary", -1);
+
+    let _ = jenv.set_field(
+        wi_obj,
+        jni_str!("mLastRssiUpdateMillis"),
+        jni_sig!("J"),
+        JValue::Long(0),
+    );
+    jenv.exception_clear();
+
+    macro_rules! clear_bool {
+        ($name:literal) => {{
+            let _ = jenv.set_field(
+                wi_obj,
+                jni_str!($name),
+                jni_sig!("Z"),
+                JValue::Bool(false),
+            );
+            jenv.exception_clear();
+        }};
+    }
+    clear_bool!("mMeteredHint");
+    clear_bool!("mIsUsable");
+    clear_bool!("mTrusted");
+    clear_bool!("mCarrierMerged");
+    clear_bool!("mRestricted");
+    clear_bool!("mEphemeral");
+    clear_bool!("mOemPaid");
+    clear_bool!("mOemPrivate");
+    clear_bool!("mOsuAp");
+    clear_bool!("mIsHiddenSsid");
+    clear_bool!("mApTidToLinkMappingNegotiationSupported");
 
     changed = true;
     changed
