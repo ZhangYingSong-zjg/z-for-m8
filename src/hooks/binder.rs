@@ -268,6 +268,16 @@ unsafe extern "C" fn hooked_transact_native(
         })
         .resolve::<ThrowRuntimeExAndDefault>();
 
+    match action {
+        MethodAction::BatteryProperty => {
+            debug!("binder: BatteryProperty id={battery_prop_id}");
+        }
+        MethodAction::BatteryCharging => debug!("binder: BatteryCharging"),
+        MethodAction::RegisterReceiver => debug!("binder: RegisterReceiver"),
+        MethodAction::Oaid => debug!("binder: Oaid getOaid"),
+        _ => {}
+    }
+
     let orig_ret = unsafe { call_orig(raw_env, thiz, code, data, reply, flags) };
 
     // 进程刚启动后的前 10 秒：处理完 Binder 事务后检查时区是否被 ActivityThread 重置，
@@ -1477,6 +1487,7 @@ fn patch_receiver_intent_reply(jenv: &mut Env, reply: &JObject, power: &PowerSpo
         return;
     };
     if present == 0 {
+        debug!("receiver patch: no sticky intent in reply");
         reset_reply_cursor(jenv, reply);
         return;
     }
@@ -1572,6 +1583,7 @@ fn patch_battery_property_reply(
     let Some(new_value) = new_value else {
         return;
     };
+    debug!("battery patch: id={prop_id} new={new_value}");
     reset_reply_cursor(jenv, reply);
     if jenv
         .call_method(reply, jni_str!("readException"), jni_sig!("()V"), &[])
@@ -1597,6 +1609,7 @@ fn patch_battery_property_reply(
         reset_reply_cursor(jenv, reply);
         return;
     };
+    debug!("battery reply head: result={result} present={present}");
     if result != 0 || present == 0 {
         reset_reply_cursor(jenv, reply);
         return;

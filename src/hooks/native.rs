@@ -87,6 +87,7 @@ static ORIG_STAT64: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static ORIG_LSTAT: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static ORIG_LSTAT64: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static ORIG_FSTATAT: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+static ORIG_FSTATAT64: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static ORIG_ACCESS: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static ORIG_FACCESSAT: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static ORIG_GETIFADDRS: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
@@ -623,6 +624,81 @@ unsafe extern "C" fn hooked_fstatat(
     unsafe { finalize_stat(dirfd, pathname, buf, ret) }
 }
 
+/// libcore 在 64 位 Android 上走的是 `stat64` / `lstat64` / `fstatat64`，
+/// 这几个入口和 `stat` 是各自独立的 PLT 槽位，必须一起拦，否则 Java 的
+/// File.length()/lastModified() 还是读到真文件大小和时间。
+unsafe extern "C" fn hooked_stat64(pathname: *const c_char, buf: *mut libc::stat) -> c_int {
+    let call_orig = |p: *const c_char, b: *mut libc::stat| -> c_int {
+        let orig_ptr = ORIG_STAT64.load(Ordering::Acquire);
+        if orig_ptr.is_null() {
+            unsafe { libc::stat(p, b) }
+        } else {
+            let orig: unsafe extern "C" fn(*const c_char, *mut libc::stat) -> c_int =
+                unsafe { core::mem::transmute(orig_ptr) };
+            unsafe { orig(p, b) }
+        }
+    };
+    if pathname.is_null() || buf.is_null() {
+        return call_orig(pathname, buf);
+    }
+    let Some(_guard) = FsGuard::enter() else {
+        return call_orig(pathname, buf);
+    };
+    let ret = call_orig(pathname, buf);
+    unsafe { finalize_stat(libc::AT_FDCWD, pathname, buf, ret) }
+}
+
+unsafe extern "C" fn hooked_lstat64(pathname: *const c_char, buf: *mut libc::stat) -> c_int {
+    let call_orig = |p: *const c_char, b: *mut libc::stat| -> c_int {
+        let orig_ptr = ORIG_LSTAT64.load(Ordering::Acquire);
+        if orig_ptr.is_null() {
+            unsafe { libc::lstat(p, b) }
+        } else {
+            let orig: unsafe extern "C" fn(*const c_char, *mut libc::stat) -> c_int =
+                unsafe { core::mem::transmute(orig_ptr) };
+            unsafe { orig(p, b) }
+        }
+    };
+    if pathname.is_null() || buf.is_null() {
+        return call_orig(pathname, buf);
+    }
+    let Some(_guard) = FsGuard::enter() else {
+        return call_orig(pathname, buf);
+    };
+    let ret = call_orig(pathname, buf);
+    unsafe { finalize_stat(libc::AT_FDCWD, pathname, buf, ret) }
+}
+
+unsafe extern "C" fn hooked_fstatat64(
+    dirfd: c_int,
+    pathname: *const c_char,
+    buf: *mut libc::stat,
+    flags: c_int,
+) -> c_int {
+    let call_orig = |d: c_int, p: *const c_char, b: *mut libc::stat, f: c_int| -> c_int {
+        let orig_ptr = ORIG_FSTATAT64.load(Ordering::Acquire);
+        if orig_ptr.is_null() {
+            unsafe { libc::fstatat(d, p, b, f) }
+        } else {
+            let orig: unsafe extern "C" fn(
+                c_int,
+                *const c_char,
+                *mut libc::stat,
+                c_int,
+            ) -> c_int = unsafe { core::mem::transmute(orig_ptr) };
+            unsafe { orig(d, p, b, f) }
+        }
+    };
+    if pathname.is_null() || buf.is_null() {
+        return call_orig(dirfd, pathname, buf, flags);
+    }
+    let Some(_guard) = FsGuard::enter() else {
+        return call_orig(dirfd, pathname, buf, flags);
+    };
+    let ret = call_orig(dirfd, pathname, buf, flags);
+    unsafe { finalize_stat(dirfd, pathname, buf, ret) }
+}
+
 unsafe fn access_decision(dirfd: c_int, pathname: *const c_char, mode: c_int) -> Option<c_int> {
     if pathname.is_null() {
         return None;
@@ -1084,8 +1160,11 @@ fn register_plt_hooks_for_unseen(api: &mut ZygiskApi<V4>) -> usize {
                 (c"fopen64", &ORIG_FOPEN64, hooked_fopen64 as *const ()),
                 (c"openat2", &ORIG_OPENAT2, hooked_openat2 as *const ()),
                 (c"stat", &ORIG_STAT, hooked_stat as *const ()),
+                (c"stat64", &ORIG_STAT64, hooked_stat64 as *const ()),
                 (c"lstat", &ORIG_LSTAT, hooked_lstat as *const ()),
+                (c"lstat64", &ORIG_LSTAT64, hooked_lstat64 as *const ()),
                 (c"fstatat", &ORIG_FSTATAT, hooked_fstatat as *const ()),
+                (c"fstatat64", &ORIG_FSTATAT64, hooked_fstatat64 as *const ()),
                 (c"access", &ORIG_ACCESS, hooked_access as *const ()),
                 (c"faccessat", &ORIG_FACCESSAT, hooked_faccessat as *const ()),
             ] {
