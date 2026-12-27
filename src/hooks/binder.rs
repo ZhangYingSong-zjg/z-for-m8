@@ -2696,7 +2696,7 @@ fn patch_wifi_info_object(jenv: &mut Env, wi_obj: &JObject, cfg: &BinderConfig) 
     changed
 }
 
-fn make_inet_address(jenv: &mut Env, ip: &str) -> Option<JObject> {
+fn make_inet_address<'local>(jenv: &mut Env<'local>, ip: &str) -> Option<JObject<'local>> {
     let ip_str = jenv.new_string(ip).ok()?;
     let inet_cls = jenv.find_class(jni_str!("java/net/InetAddress")).ok()?;
     match jenv.call_static_method(
@@ -2719,7 +2719,11 @@ fn make_inet_address(jenv: &mut Env, ip: &str) -> Option<JObject> {
     }
 }
 
-fn new_link_address(jenv: &mut Env, inet: &JObject, prefix: i32) -> Option<JObject> {
+fn new_link_address<'local>(
+    jenv: &mut Env<'local>,
+    inet: &JObject<'local>,
+    prefix: i32,
+) -> Option<JObject<'local>> {
     let cls = jenv.find_class(jni_str!("android/net/LinkAddress")).ok()?;
     match jenv.new_object(
         &cls,
@@ -2734,7 +2738,11 @@ fn new_link_address(jenv: &mut Env, inet: &JObject, prefix: i32) -> Option<JObje
     }
 }
 
-fn new_route_info(jenv: &mut Env, la: &JObject, iface: &str) -> Option<JObject> {
+fn new_route_info<'local>(
+    jenv: &mut Env<'local>,
+    la: &JObject<'local>,
+    iface: &str,
+) -> Option<JObject<'local>> {
     let cls = jenv.find_class(jni_str!("android/net/RouteInfo")).ok()?;
     let iface_str = jenv.new_string(iface).ok()?;
     let null_obj = JObject::null();
@@ -2755,7 +2763,7 @@ fn new_route_info(jenv: &mut Env, la: &JObject, iface: &str) -> Option<JObject> 
     }
 }
 
-fn new_array_list(jenv: &mut Env) -> Option<JObject> {
+fn new_array_list<'local>(jenv: &mut Env<'local>) -> Option<JObject<'local>> {
     let cls = jenv.find_class(jni_str!("java/util/ArrayList")).ok()?;
     match jenv.new_object(&cls, jni_sig!("()V"), &[]) {
         Ok(obj) => Some(obj),
@@ -2885,7 +2893,7 @@ fn scrub_link_properties(jenv: &mut Env, lp_obj: &JObject, cfg: &BinderConfig) -
         lp_obj,
         jni_str!("setWakeOnLanSupported"),
         jni_sig!("(Z)V"),
-        &[JValue::Bool(0)],
+        &[JValue::Bool(false)],
     );
     jenv.exception_clear();
     true
