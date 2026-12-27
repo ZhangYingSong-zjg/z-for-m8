@@ -100,11 +100,11 @@ pub struct DeviceTemplate {
     pub bluetooth_mac: Option<String>,
     #[serde(default)]
     pub oaid: Option<String>,
-    /// 按 App 独立的网络与地理位置配置（与身份参数配套）
+    /// 按 App 独立的移动网络与地理位置配置（与身份参数配套）
     #[serde(default)]
-    pub wifi_ssid: Option<String>,
+    pub mobile_network: Option<String>,
     #[serde(default)]
-    pub wifi_bssid: Option<String>,
+    pub carrier: Option<String>,
     #[serde(default)]
     pub ip_address: Option<String>,
     #[serde(default)]
@@ -214,11 +214,11 @@ pub struct AppConfig {
     pub bluetooth_mac: Option<String>,
     #[serde(default)]
     pub oaid: Option<String>,
-    /// 按 App 独立的网络与地理位置配置（与身份参数配套）
+    /// 按 App 独立的移动网络与地理位置配置（与身份参数配套）
     #[serde(default)]
-    pub wifi_ssid: Option<String>,
+    pub mobile_network: Option<String>,
     #[serde(default)]
-    pub wifi_bssid: Option<String>,
+    pub carrier: Option<String>,
     #[serde(default)]
     pub ip_address: Option<String>,
     #[serde(default)]

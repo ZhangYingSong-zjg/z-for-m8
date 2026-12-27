@@ -20,7 +20,7 @@ use jni::{Env, EnvUnowned, jni_sig, jni_str};
 use log::{debug, info};
 use zygisk_api::api::{V4, ZygiskApi};
 
-use super::HookConfig;
+use super::{Carrier, HookConfig, MobileNetwork};
 use super::power::PowerSpoof;
 
 const TRANSACTION_INTERFACE: i32 = 1_598_968_902;
@@ -32,14 +32,40 @@ const DEFAULT_CALL_TRANSACTION: i32 = 21;
 const TRANSPORT_CELLULAR: i64 = 0;
 const TRANSPORT_WIFI: i64 = 1;
 const TRANSPORT_ETHERNET: i64 = 3;
+const TYPE_MOBILE: i32 = 0;
 const TYPE_CELLULAR: i32 = 0;
 const TYPE_WIFI: i32 = 1;
 const TYPE_ETHERNET: i32 = 9;
 const TYPE_VPN: i32 = 17;
 
+const CAP_INTERNET: i64 = 1 << 12;
+const CAP_NOT_RESTRICTED: i64 = 1 << 13;
+const CAP_TRUSTED: i64 = 1 << 14;
+const CAP_NOT_VPN: i64 = 1 << 15;
+const CAP_VALIDATED: i64 = 1 << 16;
+const CAP_NOT_ROAMING: i64 = 1 << 18;
+const CAP_FOREGROUND: i64 = 1 << 19;
+const CAP_NOT_CONGESTED: i64 = 1 << 20;
+const CAP_NOT_SUSPENDED: i64 = 1 << 21;
+const CAP_NOT_METERED: i64 = 1 << 11;
+const CAP_TEMPORARILY_NOT_METERED: i64 = 1 << 25;
+const CAP_LOCAL_NETWORK: i64 = 1 << 36;
+const CAP_NOT_BANDWIDTH_CONSTRAINED: i64 = 1 << 37;
+
+const TELEPHONY_DATA_CONNECTED: i32 = 2;
+const TELEPHONY_SIM_STATE_READY: i32 = 5;
+const TELEPHONY_PHONE_TYPE_GSM: i32 = 1;
+const TELEPHONY_NETWORK_COUNTRY_ISO: &str = "cn";
+const WIFI_STATE_DISABLED: i32 = 1;
+const ACTIVE_SUB_ID: i32 = 1;
+const PHONE_ID: i32 = 0;
+const SLOT_INDEX: i32 = 0;
+
 #[derive(Clone, Debug)]
 pub(super) struct BinderConfig {
-    pub force_wifi: bool,
+    pub force_cellular: bool,
+    pub mobile_network: MobileNetwork,
+    pub carrier: Carrier,
     pub android_id: Option<String>,
     pub serial: Option<String>,
     pub imei: Option<String>,
@@ -47,8 +73,6 @@ pub(super) struct BinderConfig {
     pub ram_gb: Option<u32>,
     pub location: Option<(f64, f64)>,
     pub wifi_mac: Option<String>,
-    pub wifi_ssid: Option<String>,
-    pub wifi_bssid: Option<String>,
     pub ip_address: Option<String>,
     pub power: PowerSpoof,
     /// 对所有普通第三方 App 生效的 ROM 痕迹隐藏（ServiceManager.listServices 过滤）。
@@ -66,6 +90,7 @@ enum ServiceKind {
     Wifi,
     DeviceIdentifiers,
     Telephony,
+    Subscription,
     Bluetooth,
     Battery,
     BatteryStats,
@@ -87,9 +112,23 @@ enum MethodAction {
     GetAllNetworkCapabilities,
     GetActiveNetworkInfo,
     GetAllNetworkInfo,
+    GetLinkProperties,
     GetMemoryInfo,
     GetLastLocation,
     GetWifiConnectionInfo,
+    GetWifiEnabledState,
+    TelephonyDataState,
+    TelephonyNetworkType,
+    TelephonySimState,
+    TelephonyPhoneType,
+    TelephonyCountryIso,
+    TelephonyDataEnabled,
+    TelephonyHasIcc,
+    SubDefaultId,
+    SubPhoneId,
+    SubSlotIndex,
+    SubActiveCount,
+    SubActiveIdList,
     DeviceSerial,
     Imei,
     BluetoothAddress,
@@ -263,23 +302,28 @@ unsafe extern "C" fn hooked_transact_native(
                     }
                 }
                 MethodAction::GetNetworkCapabilities => {
-                    if cfg.force_wifi {
+                    if cfg.force_cellular {
                         patch_network_capabilities_reply(jenv, &reply_obj, cfg);
                     }
                 }
                 MethodAction::GetAllNetworkCapabilities => {
-                    if cfg.force_wifi {
+                    if cfg.force_cellular {
                         patch_all_network_capabilities_reply(jenv, &reply_obj, cfg);
                     }
                 }
                 MethodAction::GetActiveNetworkInfo => {
-                    if cfg.force_wifi {
-                        patch_network_info_reply(jenv, &reply_obj);
+                    if cfg.force_cellular {
+                        patch_network_info_reply(jenv, &reply_obj, cfg);
                     }
                 }
                 MethodAction::GetAllNetworkInfo => {
-                    if cfg.force_wifi {
-                        patch_all_network_info_reply(jenv, &reply_obj);
+                    if cfg.force_cellular {
+                        patch_all_network_info_reply(jenv, &reply_obj, cfg);
+                    }
+                }
+                MethodAction::GetLinkProperties => {
+                    if cfg.force_cellular {
+                        patch_link_properties_reply(jenv, &reply_obj, cfg);
                     }
                 }
                 MethodAction::GetMemoryInfo => {
@@ -293,12 +337,78 @@ unsafe extern "C" fn hooked_transact_native(
                     }
                 }
                 MethodAction::GetWifiConnectionInfo => {
-                    if cfg.wifi_mac.is_some()
-                        || cfg.wifi_ssid.is_some()
-                        || cfg.wifi_bssid.is_some()
-                        || cfg.ip_address.is_some()
-                    {
+                    if cfg.force_cellular || cfg.wifi_mac.is_some() {
                         patch_wifi_info_reply(jenv, &reply_obj, cfg);
+                    }
+                }
+                MethodAction::GetWifiEnabledState => {
+                    if cfg.force_cellular {
+                        replace_int_reply(jenv, &reply_obj, WIFI_STATE_DISABLED, true);
+                    }
+                }
+                MethodAction::TelephonyDataState => {
+                    if cfg.force_cellular {
+                        replace_int_reply(jenv, &reply_obj, TELEPHONY_DATA_CONNECTED, true);
+                    }
+                }
+                MethodAction::TelephonyNetworkType => {
+                    if cfg.force_cellular {
+                        replace_int_reply(
+                            jenv,
+                            &reply_obj,
+                            cfg.mobile_network.telephony_type_code(),
+                            true,
+                        );
+                    }
+                }
+                MethodAction::TelephonySimState => {
+                    if cfg.force_cellular {
+                        replace_int_reply(jenv, &reply_obj, TELEPHONY_SIM_STATE_READY, true);
+                    }
+                }
+                MethodAction::TelephonyPhoneType => {
+                    if cfg.force_cellular {
+                        replace_int_reply(jenv, &reply_obj, TELEPHONY_PHONE_TYPE_GSM, true);
+                    }
+                }
+                MethodAction::TelephonyCountryIso => {
+                    if cfg.force_cellular {
+                        replace_string_reply(
+                            jenv,
+                            &reply_obj,
+                            TELEPHONY_NETWORK_COUNTRY_ISO,
+                            true,
+                        );
+                    }
+                }
+                MethodAction::TelephonyDataEnabled | MethodAction::TelephonyHasIcc => {
+                    if cfg.force_cellular {
+                        replace_int_reply(jenv, &reply_obj, 1, true);
+                    }
+                }
+                MethodAction::SubDefaultId => {
+                    if cfg.force_cellular {
+                        replace_int_reply(jenv, &reply_obj, ACTIVE_SUB_ID, true);
+                    }
+                }
+                MethodAction::SubPhoneId => {
+                    if cfg.force_cellular {
+                        replace_int_reply(jenv, &reply_obj, PHONE_ID, true);
+                    }
+                }
+                MethodAction::SubSlotIndex => {
+                    if cfg.force_cellular {
+                        replace_int_reply(jenv, &reply_obj, SLOT_INDEX, true);
+                    }
+                }
+                MethodAction::SubActiveCount => {
+                    if cfg.force_cellular {
+                        replace_int_reply(jenv, &reply_obj, 1, true);
+                    }
+                }
+                MethodAction::SubActiveIdList => {
+                    if cfg.force_cellular {
+                        replace_int_array_single_reply(jenv, &reply_obj, ACTIVE_SUB_ID);
                     }
                 }
                 MethodAction::DeviceSerial => {
@@ -421,6 +531,7 @@ fn classify_proxy(jenv: &mut Env, proxy: &JObject) -> ServiceKind {
         "android.net.wifi.IWifiManager" => ServiceKind::Wifi,
         "android.os.IDeviceIdentifiersPolicyService" => ServiceKind::DeviceIdentifiers,
         "com.android.internal.telephony.ITelephony" => ServiceKind::Telephony,
+        "com.android.internal.telephony.ISub" => ServiceKind::Subscription,
         "android.bluetooth.IBluetoothManager" => ServiceKind::Bluetooth,
         "android.os.IBatteryPropertiesRegistrar" => ServiceKind::Battery,
         "com.android.internal.app.IBatteryStats" => ServiceKind::BatteryStats,
@@ -482,6 +593,22 @@ fn fallback_tx_name(
                 jni_str!("TRANSACTION_getAllNetworkInfo"),
                 "getAllNetworkInfo",
             ),
+            (
+                jni_str!("TRANSACTION_getActiveLinkProperties"),
+                "getActiveLinkProperties",
+            ),
+            (
+                jni_str!("TRANSACTION_getLinkProperties"),
+                "getLinkProperties",
+            ),
+            (
+                jni_str!("TRANSACTION_getLinkPropertiesForType"),
+                "getLinkPropertiesForType",
+            ),
+            (
+                jni_str!("TRANSACTION_getRedactedLinkPropertiesForPackage"),
+                "getRedactedLinkPropertiesForPackage",
+            ),
         ],
         ServiceKind::Activity => &[
             (jni_str!("TRANSACTION_getMemoryInfo"), "getMemoryInfo"),
@@ -497,10 +624,16 @@ fn fallback_tx_name(
         ServiceKind::Battery => &[(jni_str!("TRANSACTION_getProperty"), "getProperty")],
         ServiceKind::BatteryStats => &[(jni_str!("TRANSACTION_isCharging"), "isCharging")],
         ServiceKind::Location => &[(jni_str!("TRANSACTION_getLastLocation"), "getLastLocation")],
-        ServiceKind::Wifi => &[(
-            jni_str!("TRANSACTION_getConnectionInfo"),
-            "getConnectionInfo",
-        )],
+        ServiceKind::Wifi => &[
+            (
+                jni_str!("TRANSACTION_getConnectionInfo"),
+                "getConnectionInfo",
+            ),
+            (
+                jni_str!("TRANSACTION_getWifiEnabledState"),
+                "getWifiEnabledState",
+            ),
+        ],
         ServiceKind::DeviceIdentifiers => &[
             (jni_str!("TRANSACTION_getSerial"), "getSerial"),
             (
@@ -516,6 +649,84 @@ fn fallback_tx_name(
             ),
             (jni_str!("TRANSACTION_getDeviceId"), "getDeviceId"),
             (jni_str!("TRANSACTION_getMeidForSlot"), "getMeidForSlot"),
+            (jni_str!("TRANSACTION_getDataStateForSubId"), "getDataStateForSubId"),
+            (
+                jni_str!("TRANSACTION_getNetworkTypeForSubscriber"),
+                "getNetworkTypeForSubscriber",
+            ),
+            (
+                jni_str!("TRANSACTION_getDataNetworkTypeForSubscriber"),
+                "getDataNetworkTypeForSubscriber",
+            ),
+            (
+                jni_str!("TRANSACTION_getVoiceNetworkTypeForSubscriber"),
+                "getVoiceNetworkTypeForSubscriber",
+            ),
+            (
+                jni_str!("TRANSACTION_getSimStateForSlotIndex"),
+                "getSimStateForSlotIndex",
+            ),
+            (
+                jni_str!("TRANSACTION_getActivePhoneTypeForSlot"),
+                "getActivePhoneTypeForSlot",
+            ),
+            (
+                jni_str!("TRANSACTION_getNetworkCountryIsoForPhone"),
+                "getNetworkCountryIsoForPhone",
+            ),
+            (
+                jni_str!("TRANSACTION_isDataEnabledForReason"),
+                "isDataEnabledForReason",
+            ),
+            (jni_str!("TRANSACTION_isDataEnabled"), "isDataEnabled"),
+            (
+                jni_str!("TRANSACTION_hasIccCardUsingSlotIndex"),
+                "hasIccCardUsingSlotIndex",
+            ),
+            (jni_str!("TRANSACTION_hasIccCard"), "hasIccCard"),
+        ],
+        ServiceKind::Subscription => &[
+            (jni_str!("TRANSACTION_getDefaultSubId"), "getDefaultSubId"),
+            (
+                jni_str!("TRANSACTION_getDefaultSubIdAsUser"),
+                "getDefaultSubIdAsUser",
+            ),
+            (
+                jni_str!("TRANSACTION_getDefaultDataSubId"),
+                "getDefaultDataSubId",
+            ),
+            (
+                jni_str!("TRANSACTION_getDefaultVoiceSubId"),
+                "getDefaultVoiceSubId",
+            ),
+            (
+                jni_str!("TRANSACTION_getDefaultVoiceSubIdAsUser"),
+                "getDefaultVoiceSubIdAsUser",
+            ),
+            (
+                jni_str!("TRANSACTION_getDefaultSmsSubId"),
+                "getDefaultSmsSubId",
+            ),
+            (
+                jni_str!("TRANSACTION_getDefaultSmsSubIdAsUser"),
+                "getDefaultSmsSubIdAsUser",
+            ),
+            (jni_str!("TRANSACTION_getPhoneId"), "getPhoneId"),
+            (jni_str!("TRANSACTION_getSlotIndex"), "getSlotIndex"),
+            (jni_str!("TRANSACTION_getSubId"), "getSubId"),
+            (
+                jni_str!("TRANSACTION_getActiveDataSubscriptionId"),
+                "getActiveDataSubscriptionId",
+            ),
+            (jni_str!("TRANSACTION_getActiveSubIdList"), "getActiveSubIdList"),
+            (
+                jni_str!("TRANSACTION_getActiveSubInfoCount"),
+                "getActiveSubInfoCount",
+            ),
+            (
+                jni_str!("TRANSACTION_getActiveSubInfoCountMax"),
+                "getActiveSubInfoCountMax",
+            ),
         ],
         ServiceKind::Bluetooth => &[(jni_str!("TRANSACTION_getAddress"), "getAddress")],
         _ => &[],
@@ -553,7 +764,7 @@ fn resolve_action(
 
     let service_key = match service {
         ServiceKind::Connectivity => {
-            if !cfg.force_wifi {
+            if !cfg.force_cellular {
                 return MethodAction::None;
             }
             1u8
@@ -571,11 +782,7 @@ fn resolve_action(
             3u8
         }
         ServiceKind::Wifi => {
-            if cfg.wifi_mac.is_none()
-                && cfg.wifi_ssid.is_none()
-                && cfg.wifi_bssid.is_none()
-                && cfg.ip_address.is_none()
-            {
+            if !cfg.force_cellular && cfg.wifi_mac.is_none() {
                 return MethodAction::None;
             }
             4u8
@@ -587,10 +794,16 @@ fn resolve_action(
             5u8
         }
         ServiceKind::Telephony => {
-            if cfg.imei.is_none() {
+            if cfg.imei.is_none() && !cfg.force_cellular {
                 return MethodAction::None;
             }
             6u8
+        }
+        ServiceKind::Subscription => {
+            if !cfg.force_cellular {
+                return MethodAction::None;
+            }
+            10u8
         }
         ServiceKind::Bluetooth => {
             if cfg.bluetooth_mac.is_none() {
@@ -629,6 +842,7 @@ fn resolve_action(
             jni_str!("android/os/IDeviceIdentifiersPolicyService$Stub")
         }
         ServiceKind::Telephony => jni_str!("com/android/internal/telephony/ITelephony$Stub"),
+        ServiceKind::Subscription => jni_str!("com/android/internal/telephony/ISub$Stub"),
         ServiceKind::Bluetooth => jni_str!("android/bluetooth/IBluetoothManager$Stub"),
         ServiceKind::Battery => jni_str!("android/os/IBatteryPropertiesRegistrar$Stub"),
         ServiceKind::BatteryStats => jni_str!("com/android/internal/app/IBatteryStats$Stub"),
@@ -679,9 +893,20 @@ fn resolve_action(
         }
         (
             ServiceKind::Connectivity,
-            "getActiveNetworkInfo" | "getNetworkInfo" | "getNetworkInfoForType",
+            "getActiveNetworkInfo"
+            | "getActiveNetworkInfoForUid"
+            | "getNetworkInfo"
+            | "getNetworkInfoForType"
+            | "getNetworkInfoForUid",
         ) => MethodAction::GetActiveNetworkInfo,
         (ServiceKind::Connectivity, "getAllNetworkInfo") => MethodAction::GetAllNetworkInfo,
+        (
+            ServiceKind::Connectivity,
+            "getActiveLinkProperties"
+            | "getLinkProperties"
+            | "getLinkPropertiesForType"
+            | "getRedactedLinkPropertiesForPackage",
+        ) => MethodAction::GetLinkProperties,
         (ServiceKind::Activity, "getMemoryInfo") => MethodAction::GetMemoryInfo,
         (ServiceKind::Activity, name) if name.starts_with("registerReceiver") => {
             MethodAction::RegisterReceiver
@@ -690,6 +915,9 @@ fn resolve_action(
         (ServiceKind::BatteryStats, "isCharging") => MethodAction::BatteryCharging,
         (ServiceKind::Location, "getLastLocation") => MethodAction::GetLastLocation,
         (ServiceKind::Wifi, "getConnectionInfo") => MethodAction::GetWifiConnectionInfo,
+        (ServiceKind::Wifi, "getWifiEnabledState" | "getWifiState") => {
+            MethodAction::GetWifiEnabledState
+        }
         (ServiceKind::DeviceIdentifiers, name) if name.contains("Serial") => {
             MethodAction::DeviceSerial
         }
@@ -698,6 +926,50 @@ fn resolve_action(
         {
             MethodAction::Imei
         }
+        (ServiceKind::Telephony, name) if name.starts_with("getDataState") => {
+            MethodAction::TelephonyDataState
+        }
+        (ServiceKind::Telephony, name)
+            if name.contains("NetworkType") && !name.contains("Name") =>
+        {
+            MethodAction::TelephonyNetworkType
+        }
+        (ServiceKind::Telephony, name) if name.starts_with("getSimState") => {
+            MethodAction::TelephonySimState
+        }
+        (ServiceKind::Telephony, name) if name.starts_with("getActivePhoneType") => {
+            MethodAction::TelephonyPhoneType
+        }
+        (ServiceKind::Telephony, name) if name.starts_with("getNetworkCountryIso") => {
+            MethodAction::TelephonyCountryIso
+        }
+        (ServiceKind::Telephony, name)
+            if name.starts_with("isDataEnabled") || name == "getDataEnabled" =>
+        {
+            MethodAction::TelephonyDataEnabled
+        }
+        (ServiceKind::Telephony, name) if name.starts_with("hasIccCard") => {
+            MethodAction::TelephonyHasIcc
+        }
+        (
+            ServiceKind::Subscription,
+            "getDefaultSubId"
+            | "getDefaultSubIdAsUser"
+            | "getDefaultDataSubId"
+            | "getDefaultVoiceSubId"
+            | "getDefaultVoiceSubIdAsUser"
+            | "getDefaultSmsSubId"
+            | "getDefaultSmsSubIdAsUser"
+            | "getActiveDataSubscriptionId"
+            | "getSubId",
+        ) => MethodAction::SubDefaultId,
+        (ServiceKind::Subscription, "getPhoneId") => MethodAction::SubPhoneId,
+        (ServiceKind::Subscription, "getSlotIndex") => MethodAction::SubSlotIndex,
+        (
+            ServiceKind::Subscription,
+            "getActiveSubInfoCount" | "getActiveSubInfoCountMax",
+        ) => MethodAction::SubActiveCount,
+        (ServiceKind::Subscription, "getActiveSubIdList") => MethodAction::SubActiveIdList,
         (ServiceKind::Bluetooth, "getAddress") => MethodAction::BluetoothAddress,
         _ => MethodAction::None,
     };
@@ -1464,17 +1736,14 @@ fn scrub_network_capabilities(
         jenv.exception_clear();
         return false;
     };
-    let mut next = transports;
-    next &= !(1i64 << TRANSPORT_ETHERNET);
-    next &= !(1i64 << TRANSPORT_CELLULAR);
-    next |= 1i64 << TRANSPORT_WIFI;
-    if next != transports {
+    let next_transports = 1i64 << TRANSPORT_CELLULAR;
+    if next_transports != transports {
         if jenv
             .set_field(
                 caps_obj,
                 jni_str!("mTransportTypes"),
                 jni_sig!("J"),
-                JValue::Long(next),
+                JValue::Long(next_transports),
             )
             .is_err()
         {
@@ -1485,21 +1754,99 @@ fn scrub_network_capabilities(
     }
     jenv.exception_clear();
 
-    // 同时改写 NetworkCapabilities 里的 TransportInfo（Android 12+ 为 WifiInfo），
-    // 避免 App 通过 getTransportInfo() 拿到真实 SSID/BSSID/IP/MAC。
-    if let Ok(ti) = jenv
-        .get_field(
-            caps_obj,
-            jni_str!("mTransportInfo"),
-            jni_sig!("Landroid/net/TransportInfo;"),
-        )
-        .and_then(|v| v.l())
+    // 蜂窝网络能力位：去掉 Wi-Fi 专属的 NOT_METERED / LOCAL_NETWORK 等，
+    // 保留并补齐蜂窝常见的联网、可信、已验证、前台、非漫游等能力。
+    if let Ok(mut caps) = jenv
+        .get_field(caps_obj, jni_str!("mNetworkCapabilities"), jni_sig!("J"))
+        .and_then(|v| v.j())
     {
-        if !ti.is_null() && patch_wifi_info_object(jenv, &ti, cfg) {
+        caps &= !(CAP_NOT_METERED
+            | CAP_TEMPORARILY_NOT_METERED
+            | CAP_LOCAL_NETWORK
+            | CAP_NOT_BANDWIDTH_CONSTRAINED);
+        caps |= CAP_INTERNET
+            | CAP_NOT_RESTRICTED
+            | CAP_TRUSTED
+            | CAP_NOT_VPN
+            | CAP_VALIDATED
+            | CAP_NOT_ROAMING
+            | CAP_FOREGROUND
+            | CAP_NOT_CONGESTED
+            | CAP_NOT_SUSPENDED;
+        if jenv
+            .set_field(
+                caps_obj,
+                jni_str!("mNetworkCapabilities"),
+                jni_sig!("J"),
+                JValue::Long(caps),
+            )
+            .is_ok()
+        {
             changed = true;
         }
+        jenv.exception_clear();
     }
+
+    let _ = jenv.set_field(
+        caps_obj,
+        jni_str!("mForbiddenNetworkCapabilities"),
+        jni_sig!("J"),
+        JValue::Long(0),
+    );
     jenv.exception_clear();
+
+    // 清掉 Wi-Fi 的 TransportInfo / NetworkSpecifier / SSID，避免 toString 或 getter 泄露。
+    let null_obj = JObject::null();
+    let _ = jenv.set_field(
+        caps_obj,
+        jni_str!("mTransportInfo"),
+        jni_sig!("Landroid/net/TransportInfo;"),
+        JValue::Object(&null_obj),
+    );
+    jenv.exception_clear();
+    let _ = jenv.set_field(
+        caps_obj,
+        jni_str!("mNetworkSpecifier"),
+        jni_sig!("Landroid/net/NetworkSpecifier;"),
+        JValue::Object(&null_obj),
+    );
+    jenv.exception_clear();
+    let _ = jenv.set_field(
+        caps_obj,
+        jni_str!("mSSID"),
+        jni_sig!("Ljava/lang/String;"),
+        JValue::Object(&null_obj),
+    );
+    jenv.exception_clear();
+
+    let _ = jenv.set_field(
+        caps_obj,
+        jni_str!("mSignalStrength"),
+        jni_sig!("I"),
+        JValue::Int(3),
+    );
+    jenv.exception_clear();
+    let (up_kbps, down_kbps) = if cfg.mobile_network.is_5g() {
+        (100_000, 500_000)
+    } else {
+        (50_000, 150_000)
+    };
+    let _ = jenv.set_field(
+        caps_obj,
+        jni_str!("mLinkUpBandwidthKbps"),
+        jni_sig!("I"),
+        JValue::Int(up_kbps),
+    );
+    jenv.exception_clear();
+    let _ = jenv.set_field(
+        caps_obj,
+        jni_str!("mLinkDownBandwidthKbps"),
+        jni_sig!("I"),
+        JValue::Int(down_kbps),
+    );
+    jenv.exception_clear();
+
+    changed = true;
     changed
 }
 
@@ -1674,20 +2021,8 @@ fn patch_all_network_capabilities_reply(jenv: &mut Env, reply: &JObject, cfg: &B
     reset_reply_cursor(jenv, reply);
 }
 
-fn scrub_network_info(jenv: &mut Env, info_obj: &JObject) -> bool {
+fn scrub_network_info(jenv: &mut Env, info_obj: &JObject, cfg: &BinderConfig) -> bool {
     if info_obj.is_null() {
-        return false;
-    }
-    let net_type = jenv
-        .call_method(info_obj, jni_str!("getType"), jni_sig!("()I"), &[])
-        .and_then(|v| v.i())
-        .unwrap_or(-1);
-    if net_type == TYPE_WIFI {
-        jenv.exception_clear();
-        return false;
-    }
-    if !matches!(net_type, TYPE_ETHERNET | TYPE_VPN | TYPE_CELLULAR) {
-        jenv.exception_clear();
         return false;
     }
     if jenv
@@ -1695,7 +2030,7 @@ fn scrub_network_info(jenv: &mut Env, info_obj: &JObject) -> bool {
             info_obj,
             jni_str!("mNetworkType"),
             jni_sig!("I"),
-            JValue::Int(TYPE_WIFI),
+            JValue::Int(TYPE_MOBILE),
         )
         .is_err()
     {
@@ -1703,19 +2038,39 @@ fn scrub_network_info(jenv: &mut Env, info_obj: &JObject) -> bool {
         return false;
     }
     jenv.exception_clear();
-    if let Ok(wifi_str) = jenv.new_string("WIFI") {
+    if let Ok(mobile_str) = jenv.new_string("MOBILE")
+        && jenv
+            .set_field(
+                info_obj,
+                jni_str!("mTypeName"),
+                jni_sig!("Ljava/lang/String;"),
+                JValue::Object(&mobile_str),
+            )
+            .is_err()
+    {
+        jenv.exception_clear();
+    }
+    jenv.exception_clear();
+    let _ = jenv.set_field(
+        info_obj,
+        jni_str!("mSubtype"),
+        jni_sig!("I"),
+        JValue::Int(cfg.mobile_network.telephony_type_code()),
+    );
+    jenv.exception_clear();
+    if let Ok(subtype) = jenv.new_string(cfg.mobile_network.type_name()) {
         let _ = jenv.set_field(
             info_obj,
-            jni_str!("mTypeName"),
+            jni_str!("mSubtypeName"),
             jni_sig!("Ljava/lang/String;"),
-            JValue::Object(&wifi_str),
+            JValue::Object(&subtype),
         );
     }
     jenv.exception_clear();
     true
 }
 
-fn patch_network_info_reply(jenv: &mut Env, reply: &JObject) {
+fn patch_network_info_reply(jenv: &mut Env, reply: &JObject, cfg: &BinderConfig) {
     reset_reply_cursor(jenv, reply);
     if jenv
         .call_method(reply, jni_str!("readException"), jni_sig!("()V"), &[])
@@ -1769,7 +2124,7 @@ fn patch_network_info_reply(jenv: &mut Env, reply: &JObject) {
         return;
     };
 
-    if !scrub_network_info(jenv, &info_obj) {
+    if !scrub_network_info(jenv, &info_obj, cfg) {
         reset_reply_cursor(jenv, reply);
         return;
     }
@@ -1791,7 +2146,7 @@ fn patch_network_info_reply(jenv: &mut Env, reply: &JObject) {
     reset_reply_cursor(jenv, reply);
 }
 
-fn patch_all_network_info_reply(jenv: &mut Env, reply: &JObject) {
+fn patch_all_network_info_reply(jenv: &mut Env, reply: &JObject, cfg: &BinderConfig) {
     reset_reply_cursor(jenv, reply);
     if jenv
         .call_method(reply, jni_str!("readException"), jni_sig!("()V"), &[])
@@ -1861,7 +2216,7 @@ fn patch_all_network_info_reply(jenv: &mut Env, reply: &JObject) {
                 &[JValue::Object(&arr_obj), JValue::Int(i)],
             )
             .and_then(|v| v.l())
-            && scrub_network_info(jenv, &item)
+            && scrub_network_info(jenv, &item, cfg)
         {
             changed = true;
         }
@@ -1879,6 +2234,80 @@ fn patch_all_network_info_reply(jenv: &mut Env, reply: &JObject) {
         jni_str!("writeTypedArray"),
         jni_sig!("([Landroid/os/Parcelable;I)V"),
         &[JValue::Object(&arr_obj), JValue::Int(0)],
+    );
+    jenv.exception_clear();
+    reset_reply_cursor(jenv, reply);
+}
+
+fn replace_int_reply(jenv: &mut Env, reply: &JObject, value: i32, overwrite_exception: bool) {
+    reset_reply_cursor(jenv, reply);
+    if !overwrite_exception
+        && jenv
+            .call_method(reply, jni_str!("readException"), jni_sig!("()V"), &[])
+            .is_err()
+    {
+        jenv.exception_clear();
+        reset_reply_cursor(jenv, reply);
+        return;
+    }
+    clear_and_write_no_exception(jenv, reply);
+    let _ = jenv.call_method(
+        reply,
+        jni_str!("writeInt"),
+        jni_sig!("(I)V"),
+        &[JValue::Int(value)],
+    );
+    jenv.exception_clear();
+    reset_reply_cursor(jenv, reply);
+}
+
+fn replace_int_array_single_reply(jenv: &mut Env, reply: &JObject, value: i32) {
+    reset_reply_cursor(jenv, reply);
+    let Ok(int_cls) = jenv.find_class(jni_str!("java/lang/Integer")) else {
+        jenv.exception_clear();
+        reset_reply_cursor(jenv, reply);
+        return;
+    };
+    let Ok(int_type) = jenv
+        .get_static_field(&int_cls, jni_str!("TYPE"), jni_sig!("Ljava/lang/Class;"))
+        .and_then(|v| v.l())
+    else {
+        jenv.exception_clear();
+        reset_reply_cursor(jenv, reply);
+        return;
+    };
+    let Ok(array_cls) = jenv.find_class(jni_str!("java/lang/reflect/Array")) else {
+        jenv.exception_clear();
+        reset_reply_cursor(jenv, reply);
+        return;
+    };
+    let Ok(arr_obj) = jenv
+        .call_static_method(
+            &array_cls,
+            jni_str!("newInstance"),
+            jni_sig!("(Ljava/lang/Class;I)Ljava/lang/Object;"),
+            &[JValue::Object(&int_type), JValue::Int(1)],
+        )
+        .and_then(|v| v.l())
+    else {
+        jenv.exception_clear();
+        reset_reply_cursor(jenv, reply);
+        return;
+    };
+    let _ = jenv.call_static_method(
+        &array_cls,
+        jni_str!("setInt"),
+        jni_sig!("(Ljava/lang/Object;II)V"),
+        &[JValue::Object(&arr_obj), JValue::Int(0), JValue::Int(value)],
+    );
+    jenv.exception_clear();
+
+    clear_and_write_no_exception(jenv, reply);
+    let _ = jenv.call_method(
+        reply,
+        jni_str!("writeIntArray"),
+        jni_sig!("([I)V"),
+        &[JValue::Object(&arr_obj)],
     );
     jenv.exception_clear();
     reset_reply_cursor(jenv, reply);
@@ -2166,12 +2595,13 @@ fn patch_wifi_info_object(jenv: &mut Env, wi_obj: &JObject, cfg: &BinderConfig) 
     if wi_obj.is_null() {
         return false;
     }
+    let null_obj = JObject::null();
     let mut changed = false;
 
-    if let Some(mac) = cfg.wifi_mac.as_deref()
-        && let Ok(mac_str) = jenv.new_string(mac)
-    {
-        if jenv
+    // 蜂窝模式下 WiFi 必须呈现为未连接；仅保留设备硬件 MAC 保持身份一致。
+    let mac = cfg.wifi_mac.as_deref().unwrap_or("02:00:00:00:00:00");
+    if let Ok(mac_str) = jenv.new_string(mac)
+        && jenv
             .set_field(
                 wi_obj,
                 jni_str!("mMacAddress"),
@@ -2179,144 +2609,360 @@ fn patch_wifi_info_object(jenv: &mut Env, wi_obj: &JObject, cfg: &BinderConfig) 
                 JValue::Object(&mac_str),
             )
             .is_ok()
-        {
-            changed = true;
-        }
-        jenv.exception_clear();
-    }
-
-    if let Some(ssid) = cfg.wifi_ssid.as_deref() {
-        let plain = ssid.trim_matches('"');
-        let mut set_ssid = false;
-        if let Ok(ssid_str) = jenv.new_string(plain) {
-            // Android 11+：WifiInfo 不再有 mSSID 字符串，而是 mWifiSsid: WifiSsid 对象。
-            if let Ok(ws_cls) = jenv.find_class(jni_str!("android/net/wifi/WifiSsid")) {
-                if let Ok(ws_obj) = jenv
-                    .call_static_method(
-                        &ws_cls,
-                        jni_str!("fromUtf8Text"),
-                        jni_sig!("(Ljava/lang/CharSequence;)Landroid/net/wifi/WifiSsid;"),
-                        &[JValue::Object(&ssid_str)],
-                    )
-                    .and_then(|v| v.l())
-                {
-                    if !ws_obj.is_null()
-                        && jenv
-                            .set_field(
-                                wi_obj,
-                                jni_str!("mWifiSsid"),
-                                jni_sig!("Landroid/net/wifi/WifiSsid;"),
-                                JValue::Object(&ws_obj),
-                            )
-                            .is_ok()
-                    {
-                        changed = true;
-                        set_ssid = true;
-                    }
-                    jenv.exception_clear();
-                } else {
-                    jenv.exception_clear();
-                }
-            } else {
-                jenv.exception_clear();
-            }
-        }
-        // 旧版本兼容：部分 ROM 仍保存 mSSID 字符串。
-        if !set_ssid {
-            let quoted = format!("\"{plain}\"");
-            if let Ok(q) = jenv.new_string(&quoted)
-                && jenv
-                    .set_field(
-                        wi_obj,
-                        jni_str!("mSSID"),
-                        jni_sig!("Ljava/lang/String;"),
-                        JValue::Object(&q),
-                    )
-                    .is_ok()
-            {
-                changed = true;
-            }
-            jenv.exception_clear();
-        }
-    }
-
-    if let Some(bssid) = cfg.wifi_bssid.as_deref()
-        && let Ok(bssid_str) = jenv.new_string(bssid)
     {
-        if jenv
-            .set_field(
-                wi_obj,
-                jni_str!("mBSSID"),
-                jni_sig!("Ljava/lang/String;"),
-                JValue::Object(&bssid_str),
+        changed = true;
+    }
+    jenv.exception_clear();
+
+    let _ = jenv.set_field(
+        wi_obj,
+        jni_str!("mBSSID"),
+        jni_sig!("Ljava/lang/String;"),
+        JValue::Object(&null_obj),
+    );
+    jenv.exception_clear();
+    let _ = jenv.set_field(
+        wi_obj,
+        jni_str!("mSSID"),
+        jni_sig!("Ljava/lang/String;"),
+        JValue::Object(&null_obj),
+    );
+    jenv.exception_clear();
+    let _ = jenv.set_field(
+        wi_obj,
+        jni_str!("mWifiSsid"),
+        jni_sig!("Landroid/net/wifi/WifiSsid;"),
+        JValue::Object(&null_obj),
+    );
+    jenv.exception_clear();
+    let _ = jenv.set_field(
+        wi_obj,
+        jni_str!("mIpAddress"),
+        jni_sig!("Ljava/net/InetAddress;"),
+        JValue::Object(&null_obj),
+    );
+    jenv.exception_clear();
+
+    if let Ok(st_cls) = jenv.find_class(jni_str!("android/net/wifi/SupplicantState")) {
+        if let Ok(disc) = jenv
+            .get_static_field(
+                &st_cls,
+                jni_str!("DISCONNECTED"),
+                jni_sig!("Landroid/net/wifi/SupplicantState;"),
             )
-            .is_ok()
+            .and_then(|v| v.l())
+            && !disc.is_null()
+            && jenv
+                .set_field(
+                    wi_obj,
+                    jni_str!("mSupplicantState"),
+                    jni_sig!("Landroid/net/wifi/SupplicantState;"),
+                    JValue::Object(&disc),
+                )
+                .is_ok()
         {
             changed = true;
         }
         jenv.exception_clear();
-    }
-
-    if let Some(ip) = cfg.ip_address.as_deref() {
-        // Android 12+：mIpAddress 类型是 java.net.InetAddress（不是 int）。
-        if let Ok(ip_str) = jenv.new_string(ip) {
-            if let Ok(inet_cls) = jenv.find_class(jni_str!("java/net/InetAddress")) {
-                if let Ok(addr_obj) = jenv
-                    .call_static_method(
-                        &inet_cls,
-                        jni_str!("getByName"),
-                        jni_sig!("(Ljava/lang/String;)Ljava/net/InetAddress;"),
-                        &[JValue::Object(&ip_str)],
-                    )
-                    .and_then(|v| v.l())
-                {
-                    if !addr_obj.is_null()
-                        && jenv
-                            .set_field(
-                                wi_obj,
-                                jni_str!("mIpAddress"),
-                                jni_sig!("Ljava/net/InetAddress;"),
-                                JValue::Object(&addr_obj),
-                            )
-                            .is_ok()
-                    {
-                        changed = true;
-                    }
-                    jenv.exception_clear();
-                } else {
-                    jenv.exception_clear();
-                }
-            } else {
-                jenv.exception_clear();
-            }
-        }
+    } else {
+        jenv.exception_clear();
     }
 
     let _ = jenv.set_field(
         wi_obj,
         jni_str!("mNetworkId"),
         jni_sig!("I"),
-        JValue::Int(101),
+        JValue::Int(-1),
     );
     jenv.exception_clear();
-    let _ = jenv.set_field(wi_obj, jni_str!("mRssi"), jni_sig!("I"), JValue::Int(-45));
+    let _ = jenv.set_field(wi_obj, jni_str!("mRssi"), jni_sig!("I"), JValue::Int(-127));
     jenv.exception_clear();
     let _ = jenv.set_field(
         wi_obj,
         jni_str!("mLinkSpeed"),
         jni_sig!("I"),
-        JValue::Int(866),
+        JValue::Int(0),
     );
     jenv.exception_clear();
     let _ = jenv.set_field(
         wi_obj,
         jni_str!("mFrequency"),
         jni_sig!("I"),
-        JValue::Int(5180),
+        JValue::Int(0),
     );
     jenv.exception_clear();
 
+    changed = true;
     changed
+}
+
+fn make_inet_address(jenv: &mut Env, ip: &str) -> Option<JObject> {
+    let ip_str = jenv.new_string(ip).ok()?;
+    let inet_cls = jenv.find_class(jni_str!("java/net/InetAddress")).ok()?;
+    match jenv.call_static_method(
+        &inet_cls,
+        jni_str!("getByName"),
+        jni_sig!("(Ljava/lang/String;)Ljava/net/InetAddress;"),
+        &[JValue::Object(&ip_str)],
+    ) {
+        Ok(v) => match v.l() {
+            Ok(obj) if !obj.is_null() => Some(obj),
+            _ => {
+                jenv.exception_clear();
+                None
+            }
+        },
+        Err(_) => {
+            jenv.exception_clear();
+            None
+        }
+    }
+}
+
+fn new_link_address(jenv: &mut Env, inet: &JObject, prefix: i32) -> Option<JObject> {
+    let cls = jenv.find_class(jni_str!("android/net/LinkAddress")).ok()?;
+    match jenv.new_object(
+        &cls,
+        jni_sig!("(Ljava/net/InetAddress;I)V"),
+        &[JValue::Object(inet), JValue::Int(prefix)],
+    ) {
+        Ok(obj) => Some(obj),
+        Err(_) => {
+            jenv.exception_clear();
+            None
+        }
+    }
+}
+
+fn new_route_info(jenv: &mut Env, la: &JObject, iface: &str) -> Option<JObject> {
+    let cls = jenv.find_class(jni_str!("android/net/RouteInfo")).ok()?;
+    let iface_str = jenv.new_string(iface).ok()?;
+    let null_obj = JObject::null();
+    match jenv.new_object(
+        &cls,
+        jni_sig!("(Landroid/net/LinkAddress;Ljava/net/InetAddress;Ljava/lang/String;)V"),
+        &[
+            JValue::Object(la),
+            JValue::Object(&null_obj),
+            JValue::Object(&iface_str),
+        ],
+    ) {
+        Ok(obj) => Some(obj),
+        Err(_) => {
+            jenv.exception_clear();
+            None
+        }
+    }
+}
+
+fn new_array_list(jenv: &mut Env) -> Option<JObject> {
+    let cls = jenv.find_class(jni_str!("java/util/ArrayList")).ok()?;
+    match jenv.new_object(&cls, jni_sig!("()V"), &[]) {
+        Ok(obj) => Some(obj),
+        Err(_) => {
+            jenv.exception_clear();
+            None
+        }
+    }
+}
+
+fn array_list_add(jenv: &mut Env, list: &JObject, obj: &JObject) {
+    let _ = jenv.call_method(
+        list,
+        jni_str!("add"),
+        jni_sig!("(Ljava/lang/Object;)Z"),
+        &[JValue::Object(obj)],
+    );
+    jenv.exception_clear();
+}
+
+fn subnet_v4(ip: &str) -> Option<String> {
+    let octets: Vec<u8> = ip
+        .split('.')
+        .map(|part| part.parse::<u8>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    if octets.len() != 4 {
+        return None;
+    }
+    Some(format!("{}.{}.{}.0", octets[0], octets[1], octets[2]))
+}
+
+fn scrub_link_properties(jenv: &mut Env, lp_obj: &JObject, cfg: &BinderConfig) -> bool {
+    if lp_obj.is_null() {
+        return false;
+    }
+    if jenv
+        .call_method(lp_obj, jni_str!("clear"), jni_sig!("()V"), &[])
+        .is_err()
+    {
+        jenv.exception_clear();
+        return false;
+    }
+    let iface = "rmnet_data0";
+    if let Ok(iface_str) = jenv.new_string(iface) {
+        if jenv
+            .call_method(
+                lp_obj,
+                jni_str!("setInterfaceName"),
+                jni_sig!("(Ljava/lang/String;)V"),
+                &[JValue::Object(&iface_str)],
+            )
+            .is_err()
+        {
+            jenv.exception_clear();
+            return false;
+        }
+    } else {
+        jenv.exception_clear();
+        return false;
+    }
+
+    let ip = cfg.ip_address.as_deref().unwrap_or("10.0.0.2");
+    if let Some(inet) = make_inet_address(jenv, ip)
+        && let Some(la) = new_link_address(jenv, &inet, 24)
+        && let Some(list) = new_array_list(jenv)
+    {
+        array_list_add(jenv, &list, &la);
+        let _ = jenv.call_method(
+            lp_obj,
+            jni_str!("setLinkAddresses"),
+            jni_sig!("(Ljava/util/Collection;)V"),
+            &[JValue::Object(&list)],
+        );
+        jenv.exception_clear();
+
+        if let Some(zero) = make_inet_address(jenv, "0.0.0.0")
+            && let Some(zero_la) = new_link_address(jenv, &zero, 0)
+            && let Some(route) = new_route_info(jenv, &zero_la, iface)
+        {
+            let _ = jenv.call_method(
+                lp_obj,
+                jni_str!("addRoute"),
+                jni_sig!("(Landroid/net/RouteInfo;)Z"),
+                &[JValue::Object(&route)],
+            );
+            jenv.exception_clear();
+        }
+        let subnet = subnet_v4(ip).unwrap_or_else(|| "10.0.0.0".to_string());
+        if let Some(sub_inet) = make_inet_address(jenv, &subnet)
+            && let Some(sub_la) = new_link_address(jenv, &sub_inet, 24)
+            && let Some(route) = new_route_info(jenv, &sub_la, iface)
+        {
+            let _ = jenv.call_method(
+                lp_obj,
+                jni_str!("addRoute"),
+                jni_sig!("(Landroid/net/RouteInfo;)Z"),
+                &[JValue::Object(&route)],
+            );
+            jenv.exception_clear();
+        }
+    }
+
+    let (dns1, dns2) = cfg.carrier.dns();
+    if let Some(dns_list) = new_array_list(jenv) {
+        for dns in [dns1, dns2] {
+            if let Some(addr) = make_inet_address(jenv, dns) {
+                array_list_add(jenv, &dns_list, &addr);
+            }
+        }
+        let _ = jenv.call_method(
+            lp_obj,
+            jni_str!("setDnsServers"),
+            jni_sig!("(Ljava/util/Collection;)V"),
+            &[JValue::Object(&dns_list)],
+        );
+        jenv.exception_clear();
+    }
+
+    let _ = jenv.call_method(
+        lp_obj,
+        jni_str!("setMtu"),
+        jni_sig!("(I)V"),
+        &[JValue::Int(1500)],
+    );
+    jenv.exception_clear();
+    let _ = jenv.call_method(
+        lp_obj,
+        jni_str!("setWakeOnLanSupported"),
+        jni_sig!("(Z)V"),
+        &[JValue::Bool(0)],
+    );
+    jenv.exception_clear();
+    true
+}
+
+fn patch_link_properties_reply(jenv: &mut Env, reply: &JObject, cfg: &BinderConfig) {
+    reset_reply_cursor(jenv, reply);
+    if jenv
+        .call_method(reply, jni_str!("readException"), jni_sig!("()V"), &[])
+        .is_err()
+    {
+        jenv.exception_clear();
+        reset_reply_cursor(jenv, reply);
+        return;
+    }
+    let Ok(present) = jenv
+        .call_method(reply, jni_str!("readInt"), jni_sig!("()I"), &[])
+        .and_then(|v| v.i())
+    else {
+        jenv.exception_clear();
+        reset_reply_cursor(jenv, reply);
+        return;
+    };
+    if present == 0 {
+        reset_reply_cursor(jenv, reply);
+        return;
+    }
+    let Ok(lp_cls) = jenv.find_class(jni_str!("android/net/LinkProperties")) else {
+        jenv.exception_clear();
+        reset_reply_cursor(jenv, reply);
+        return;
+    };
+    let Ok(creator_obj) = jenv
+        .get_static_field(
+            &lp_cls,
+            jni_str!("CREATOR"),
+            jni_sig!("Landroid/os/Parcelable$Creator;"),
+        )
+        .and_then(|v| v.l())
+    else {
+        jenv.exception_clear();
+        reset_reply_cursor(jenv, reply);
+        return;
+    };
+    let Ok(lp_obj) = jenv
+        .call_method(
+            &creator_obj,
+            jni_str!("createFromParcel"),
+            jni_sig!("(Landroid/os/Parcel;)Ljava/lang/Object;"),
+            &[JValue::Object(reply)],
+        )
+        .and_then(|v| v.l())
+    else {
+        jenv.exception_clear();
+        reset_reply_cursor(jenv, reply);
+        return;
+    };
+    if !scrub_link_properties(jenv, &lp_obj, cfg) {
+        reset_reply_cursor(jenv, reply);
+        return;
+    }
+
+    clear_and_write_no_exception(jenv, reply);
+    let _ = jenv.call_method(
+        reply,
+        jni_str!("writeInt"),
+        jni_sig!("(I)V"),
+        &[JValue::Int(1)],
+    );
+    let _ = jenv.call_method(
+        &lp_obj,
+        jni_str!("writeToParcel"),
+        jni_sig!("(Landroid/os/Parcel;I)V"),
+        &[JValue::Object(reply), JValue::Int(0)],
+    );
+    jenv.exception_clear();
+    reset_reply_cursor(jenv, reply);
 }
 
 fn patch_wifi_info_reply(jenv: &mut Env, reply: &JObject, cfg: &BinderConfig) {
@@ -2427,18 +3073,18 @@ pub(super) fn install(
         || hook_cfg.ram_gb.is_some()
         || (hook_cfg.latitude.is_some() && hook_cfg.longitude.is_some())
         || hook_cfg.wifi_mac.is_some()
-        || hook_cfg.wifi_ssid.is_some()
-        || hook_cfg.wifi_bssid.is_some()
         || hook_cfg.ip_address.is_some()
-        || hook_cfg.force_wifi
+        || hook_cfg.force_cellular
         || hook_cfg.power.any();
     if !needs {
         return false;
     }
 
     let cfg = BinderConfig {
-        // 工作室场景：无 SIM、以网卡联网，所有已配置改参的 App 都按 Wi-Fi 呈现。
-        force_wifi: hook_cfg.force_wifi,
+        // 工作室场景：无 SIM、以网卡联网，所有已配置改参的 App 都按 4G/5G 蜂窝数据呈现。
+        force_cellular: hook_cfg.force_cellular,
+        mobile_network: hook_cfg.mobile_network,
+        carrier: hook_cfg.carrier,
         android_id: hook_cfg.android_id.clone(),
         serial: hook_cfg.serial.clone(),
         imei: hook_cfg.imei.clone(),
@@ -2449,8 +3095,6 @@ pub(super) fn install(
             _ => None,
         },
         wifi_mac: hook_cfg.wifi_mac.clone(),
-        wifi_ssid: hook_cfg.wifi_ssid.clone(),
-        wifi_bssid: hook_cfg.wifi_bssid.clone(),
         ip_address: hook_cfg.ip_address.clone(),
         power: hook_cfg.power.clone(),
         rom_hide: hook_cfg.rom_hide,
@@ -2461,10 +3105,8 @@ pub(super) fn install(
             || hook_cfg.ram_gb.is_some()
             || (hook_cfg.latitude.is_some() && hook_cfg.longitude.is_some())
             || hook_cfg.wifi_mac.is_some()
-            || hook_cfg.wifi_ssid.is_some()
-            || hook_cfg.wifi_bssid.is_some()
             || hook_cfg.ip_address.is_some()
-            || hook_cfg.force_wifi
+            || hook_cfg.force_cellular
             || hook_cfg.power.any()),
     };
     let _ = BINDER_CFG.set(cfg.clone());
@@ -2488,13 +3130,15 @@ pub(super) fn install(
 
     ORIG_TRANSACT_NATIVE.store(methods[0].fnPtr, Ordering::Release);
     info!(
-        "Installed Zygisk BinderProxy hook: aid={} serial={} imei={} bt={} wifi={} force_wifi={} ram={:?} loc={} power={}",
+        "Installed Zygisk BinderProxy hook: aid={} serial={} imei={} bt={} wifi={} cellular={} net={}/{} ram={:?} loc={} power={}",
         cfg.android_id.as_deref().unwrap_or("-"),
         cfg.serial.as_deref().unwrap_or("-"),
         cfg.imei.as_deref().unwrap_or("-"),
         cfg.bluetooth_mac.as_deref().unwrap_or("-"),
         cfg.wifi_mac.as_deref().unwrap_or("-"),
-        cfg.force_wifi,
+        cfg.force_cellular,
+        cfg.mobile_network.short_name(),
+        cfg.carrier.key(),
         cfg.ram_gb,
         cfg.location.is_some(),
         cfg.power.any()

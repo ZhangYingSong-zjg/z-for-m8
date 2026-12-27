@@ -232,8 +232,8 @@ run_command() {
             serial="$4"
             aid="$5"
             wmac="$6"
-            ssid="$7"
-            bssid="$8"
+            net="$7"
+            carrier="$8"
             ip="$9"
             tz="${10}"
             lat="${11}"
@@ -253,7 +253,7 @@ run_command() {
                 if printf '%s' "$idb64" | base64 -d > "$tmp_profile" 2>/dev/null; then
                     prof_ok=1
                 fi
-                out=$("$FARM_DIR/spoofctl" apply "$pkg" "$tpl" "$seed" "$serial" "$aid" "$wmac" "$ssid" "$bssid" "$ip" "$tz" "$lat" "$lon" "$imei" "$bt" "$oaid" "$batt" "$temp" "$charging" "$headset" 2>&1)
+                out=$("$FARM_DIR/spoofctl" apply "$pkg" "$tpl" "$seed" "$serial" "$aid" "$wmac" "$net" "$carrier" "$ip" "$tz" "$lat" "$lon" "$imei" "$bt" "$oaid" "$batt" "$temp" "$charging" "$headset" 2>&1)
                 code=$?
                 if [ "$code" -eq 0 ]; then
                     if [ "$prof_ok" -eq 1 ]; then

@@ -14,16 +14,105 @@ use zygisk_api::api::{V4, ZygiskApi};
 
 use crate::config::MergedAppConfig;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum MobileNetwork {
+    FourG,
+    #[default]
+    FiveG,
+}
+
+impl MobileNetwork {
+    fn from_config(value: Option<&str>) -> Self {
+        match value.map(str::trim).map(str::to_ascii_lowercase) {
+            Some(v) if v == "4g" || v == "lte" => Self::FourG,
+            _ => Self::FiveG,
+        }
+    }
+
+    pub(super) fn is_5g(self) -> bool {
+        matches!(self, Self::FiveG)
+    }
+
+    /// TelephonyManager.NETWORK_TYPE_NR / NETWORK_TYPE_LTE
+    pub(super) fn telephony_type_code(self) -> i32 {
+        if self.is_5g() { 20 } else { 13 }
+    }
+
+    pub(super) fn type_name(self) -> &'static str {
+        if self.is_5g() { "NR" } else { "LTE" }
+    }
+
+    pub(super) fn short_name(self) -> &'static str {
+        if self.is_5g() { "5G" } else { "4G" }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum Carrier {
+    #[default]
+    Cmcc,
+    Cucc,
+    Ctcc,
+    Cbn,
+}
+
+impl Carrier {
+    fn from_config(value: Option<&str>) -> Self {
+        match value.map(str::trim).map(str::to_ascii_lowercase) {
+            Some(v) if v == "cucc" || v == "unicom" => Self::Cucc,
+            Some(v) if v == "ctcc" || v == "telecom" => Self::Ctcc,
+            Some(v) if v == "cbn" || v == "broadnet" => Self::Cbn,
+            _ => Self::Cmcc,
+        }
+    }
+
+    pub(super) fn key(self) -> &'static str {
+        match self {
+            Self::Cmcc => "cmcc",
+            Self::Cucc => "cucc",
+            Self::Ctcc => "ctcc",
+            Self::Cbn => "cbn",
+        }
+    }
+
+    pub(super) fn name_cn(self) -> &'static str {
+        match self {
+            Self::Cmcc => "中国移动",
+            Self::Cucc => "中国联通",
+            Self::Ctcc => "中国电信",
+            Self::Cbn => "中国广电",
+        }
+    }
+
+    pub(super) fn numeric(self) -> &'static str {
+        match self {
+            Self::Cmcc => "46000",
+            Self::Cucc => "46001",
+            Self::Ctcc => "46003",
+            Self::Cbn => "46015",
+        }
+    }
+
+    pub(super) fn dns(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Cmcc => ("211.136.17.107", "211.136.20.203"),
+            Self::Cucc => ("202.106.0.20", "202.106.46.151"),
+            Self::Ctcc => ("202.96.128.86", "202.96.134.33"),
+            Self::Cbn => ("211.136.17.107", "114.114.114.114"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub(super) struct HookConfig {
-    pub force_wifi: bool,
+    pub force_cellular: bool,
+    pub mobile_network: MobileNetwork,
+    pub carrier: Carrier,
     pub serial: Option<String>,
     pub android_id: Option<String>,
     pub imei: Option<String>,
     pub bluetooth_mac: Option<String>,
     pub wifi_mac: Option<String>,
-    pub wifi_ssid: Option<String>,
-    pub wifi_bssid: Option<String>,
     pub ip_address: Option<String>,
     pub timezone: Option<String>,
     pub latitude: Option<f64>,
@@ -74,10 +163,10 @@ impl HookConfig {
         });
         let bluetooth_mac = clean_mac(&merged.bluetooth_mac);
         let wifi_mac = clean_mac(&merged.wifi_mac);
-        let wifi_ssid = clean(&merged.wifi_ssid).map(|s| s.trim_matches('"').to_string());
-        let wifi_ssid = wifi_ssid.filter(|s| !s.is_empty());
-        let wifi_bssid = clean_mac(&merged.wifi_bssid);
-        let ip_address = clean(&merged.ip_address).filter(|s| s.parse::<Ipv4Addr>().is_ok());
+        // 兼容老配置：旧版 192.168/10.0.2 是 WiFi 内网特征，蜂窝模式下忽略并回退到蜂窝内网 IP。
+        let ip_address = clean(&merged.ip_address)
+            .filter(|s| s.parse::<Ipv4Addr>().is_ok())
+            .filter(|s| !s.starts_with("192.168.") && !s.starts_with("10.0.2."));
         let timezone = clean(&merged.timezone).filter(|s| {
             s.chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '+'))
@@ -91,14 +180,14 @@ impl HookConfig {
         let location_ok = latitude.is_some() && longitude.is_some();
 
         let mut cfg = Self {
-            force_wifi: false,
+            force_cellular: false,
+            mobile_network: MobileNetwork::from_config(merged.mobile_network.as_deref()),
+            carrier: Carrier::from_config(merged.carrier.as_deref()),
             serial,
             android_id,
             imei,
             bluetooth_mac,
             wifi_mac,
-            wifi_ssid,
-            wifi_bssid,
             ip_address,
             timezone,
             latitude: if location_ok { latitude } else { None },
@@ -115,9 +204,9 @@ impl HookConfig {
             ),
             rom_hide: false,
         };
-        // 工作室机器无 SIM、通过网卡联网：只要该 App 有任意改参配置，就统一按 Wi-Fi 呈现。
-        // 这里不能把 rom_hide 算进「有改参配置」，否则没配改参的 App 也会被强行改成 Wi-Fi。
-        cfg.force_wifi = cfg.has_any();
+        // 工作室机器无 SIM、通过网卡联网：只要该 App 有任意改参配置，就统一按 4G/5G 移动数据呈现。
+        // 这里不能把 rom_hide 算进「有改参配置」，否则没配改参的 App 也会被强行改成蜂窝网络。
+        cfg.force_cellular = cfg.has_any();
         cfg.rom_hide = true;
         cfg
     }
@@ -136,8 +225,6 @@ impl HookConfig {
             || self.imei.is_some()
             || self.bluetooth_mac.is_some()
             || self.wifi_mac.is_some()
-            || self.wifi_ssid.is_some()
-            || self.wifi_bssid.is_some()
             || self.ip_address.is_some()
             || self.timezone.is_some()
             || (self.latitude.is_some() && self.longitude.is_some())
@@ -176,14 +263,14 @@ pub(crate) fn install(
 
     if active {
         info!(
-            "Hooks active: serial={} aid={} imei={} bt_mac={} wifi_mac={} ssid={} bssid={} ip={} tz={} loc={} ram={:?} gpu={} power={}",
+            "Hooks active: serial={} aid={} imei={} bt_mac={} wifi_mac={} net={}/{} ip={} tz={} loc={} ram={:?} gpu={} power={}",
             cfg.serial.as_deref().unwrap_or("-"),
             cfg.android_id.as_deref().unwrap_or("-"),
             cfg.imei.as_deref().unwrap_or("-"),
             cfg.bluetooth_mac.as_deref().unwrap_or("-"),
             cfg.wifi_mac.as_deref().unwrap_or("-"),
-            cfg.wifi_ssid.as_deref().unwrap_or("-"),
-            cfg.wifi_bssid.as_deref().unwrap_or("-"),
+            cfg.mobile_network.short_name(),
+            cfg.carrier.key(),
             cfg.ip_address.as_deref().unwrap_or("-"),
             cfg.timezone.as_deref().unwrap_or("-"),
             cfg.latitude.is_some(),

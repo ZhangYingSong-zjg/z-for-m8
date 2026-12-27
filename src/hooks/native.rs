@@ -21,7 +21,7 @@ use zygisk_api::api::{V4, ZygiskApi};
 use crate::procmaps;
 use crate::sys;
 
-use super::HookConfig;
+use super::{Carrier, HookConfig, MobileNetwork};
 use super::power::{HeadsetMode, PowerSpoof};
 
 const GL_VENDOR: u32 = 0x1F00;
@@ -44,6 +44,9 @@ struct NativeConfig {
     need_sysinfo: bool,
     need_getifaddrs: bool,
     need_platform_gl: bool,
+    need_system_properties: bool,
+    mobile_network: MobileNetwork,
+    carrier: Carrier,
 }
 
 static NATIVE_CFG: OnceLock<NativeConfig> = OnceLock::new();
@@ -61,6 +64,7 @@ static ORIG_GETIFADDRS: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut()
 static ORIG_SYSINFO: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static ORIG_GL_GET_STRING: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static ORIG_GLES20_GLGETSTRING: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+static ORIG_SYSPROP_GET_STRING: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 
 thread_local! {
     static IN_FS_HOOK: Cell<bool> = const { Cell::new(false) };
@@ -552,6 +556,62 @@ unsafe extern "C" fn hooked_jni_gl_get_string(
     core::ptr::null_mut()
 }
 
+fn spoof_system_property(key: &str, cfg: &NativeConfig) -> Option<String> {
+    let mobile = cfg.mobile_network;
+    let carrier = cfg.carrier;
+    let value = match key {
+        "gsm.sim.operator.numeric" | "gsm.operator.numeric" => carrier.numeric().to_string(),
+        "gsm.sim.operator.alpha" | "gsm.operator.alpha" => carrier.name_cn().to_string(),
+        "gsm.sim.operator.iso-country" | "gsm.operator.iso-country" => "cn".to_string(),
+        "gsm.network.type" | "gsm.data.network.type" => mobile.type_name().to_string(),
+        "gsm.sim.state" => "READY".to_string(),
+        "gsm.current.phone-type" => "1".to_string(),
+        "gsm.operator.isroaming" | "gsm.operator.ismanual" => "false".to_string(),
+        "gsm.operator.isneeded" | "gsm.operator.is_available" => "1".to_string(),
+        "gsm.radio.state" => "on".to_string(),
+        _ => return None,
+    };
+    Some(value)
+}
+
+unsafe extern "C" fn hooked_jni_sysprop_get_string(
+    raw_env: *mut JNIEnv,
+    _clazz: jobject,
+    key: jstring,
+    def: jstring,
+) -> jstring {
+    if !raw_env.is_null() {
+        let mut out: Option<jstring> = None;
+        let mut unowned = unsafe { EnvUnowned::from_raw(raw_env) };
+        unowned
+            .with_env(|jenv| -> Result<(), jni::errors::Error> {
+                if key.is_null() {
+                    return Ok(());
+                }
+                let key_obj = unsafe { jni::objects::JString::from_raw(jenv, key) };
+                let key_text = key_obj.try_to_string(jenv).unwrap_or_default();
+                if let Some(cfg) = NATIVE_CFG.get()
+                    && let Some(value) = spoof_system_property(&key_text, cfg)
+                    && let Ok(js) = jenv.new_string(&value)
+                {
+                    out = Some(js.into_raw());
+                }
+                Ok(())
+            })
+            .resolve::<ThrowRuntimeExAndDefault>();
+        if out.is_some() {
+            return out.unwrap_or(core::ptr::null_mut());
+        }
+    }
+    let orig_ptr = ORIG_SYSPROP_GET_STRING.load(Ordering::Acquire);
+    if !orig_ptr.is_null() {
+        let orig: unsafe extern "C" fn(*mut JNIEnv, jobject, jstring, jstring) -> jstring =
+            unsafe { core::mem::transmute(orig_ptr) };
+        return unsafe { orig(raw_env, _clazz, key, def) };
+    }
+    def
+}
+
 fn encode_dev(dev_str: &str) -> Option<u64> {
     let (maj_s, min_s) = dev_str.split_once(':')?;
     let maj = u64::from_str_radix(maj_s, 16).ok()?;
@@ -744,7 +804,8 @@ pub(super) fn install(
     let need_getifaddrs = wifi_mac_bytes.is_some();
     let need_sysinfo = hook_cfg.ram_gb.is_some();
     let need_platform_gl = gpu.is_some();
-    if !need_vfs && !need_sysinfo && gpu.is_none() {
+    let need_system_properties = hook_cfg.force_cellular;
+    if !need_vfs && !need_sysinfo && gpu.is_none() && !need_system_properties {
         return false;
     }
 
@@ -758,7 +819,34 @@ pub(super) fn install(
         need_sysinfo,
         need_getifaddrs,
         need_platform_gl,
+        need_system_properties,
+        mobile_network: hook_cfg.mobile_network,
+        carrier: hook_cfg.carrier,
     });
+
+    let mut sysprop_hooked = false;
+    if need_system_properties {
+        let mut methods = [JNINativeMethod {
+            name: c"native_get".as_ptr() as *mut c_char,
+            signature: c"(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;"
+                .as_ptr() as *mut c_char,
+            fnPtr: hooked_jni_sysprop_get_string as *mut c_void,
+        }];
+        let env_copy = unsafe { EnvUnowned::from_raw(env.as_raw()) };
+        unsafe {
+            api.hook_jni_native_methods(
+                env_copy,
+                jni_str!("android/os/SystemProperties"),
+                &mut methods,
+            );
+        }
+        if !methods[0].fnPtr.is_null()
+            && methods[0].fnPtr != (hooked_jni_sysprop_get_string as *mut c_void)
+        {
+            ORIG_SYSPROP_GET_STRING.store(methods[0].fnPtr, Ordering::Release);
+            sysprop_hooked = true;
+        }
+    }
 
     let mut gles_hooked = false;
     if need_platform_gl {
@@ -780,15 +868,18 @@ pub(super) fn install(
     }
 
     let plt_hooked = register_plt_hooks_for_unseen(api);
-    let any = gles_hooked || plt_hooked > 0;
+    let any = gles_hooked || sysprop_hooked || plt_hooked > 0;
     if any {
         info!(
-            "Installed Zygisk native hooks: vfs={} getifaddrs={} sysinfo={} gles={} gpu={} plt={}",
+            "Installed Zygisk native hooks: vfs={} getifaddrs={} sysinfo={} gles={} gpu={} sysprop={} net={} carrier={} plt={}",
             need_vfs,
             need_getifaddrs,
             need_sysinfo,
             gles_hooked,
             need_platform_gl,
+            sysprop_hooked,
+            hook_cfg.mobile_network.short_name(),
+            hook_cfg.carrier.key(),
             plt_hooked
         );
     }

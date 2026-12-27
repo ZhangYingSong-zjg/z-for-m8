@@ -147,8 +147,8 @@ fn app_table(merged: &MergedAppConfig, package: &str) -> toml::Value {
     push_opt(&mut app, "wifi_mac", &merged.wifi_mac);
     push_opt(&mut app, "bluetooth_mac", &merged.bluetooth_mac);
     push_opt(&mut app, "oaid", &merged.oaid);
-    push_opt(&mut app, "wifi_ssid", &merged.wifi_ssid);
-    push_opt(&mut app, "wifi_bssid", &merged.wifi_bssid);
+    push_opt(&mut app, "mobile_network", &merged.mobile_network);
+    push_opt(&mut app, "carrier", &merged.carrier);
     push_opt(&mut app, "ip_address", &merged.ip_address);
     push_opt(&mut app, "timezone", &merged.timezone);
     if let Some(latitude) = merged.latitude {
