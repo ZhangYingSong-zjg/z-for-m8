@@ -59,6 +59,12 @@ pub(crate) struct ResetpropSessionRequest {
 }
 
 #[derive(Serialize, Deserialize, Debug)]
+pub struct WriteSelfcheckRequest {
+    pub package_name: String,
+    pub content: String,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
 pub struct SpecRequest {
     pub keys: Vec<String>,
 }
@@ -72,6 +78,7 @@ pub enum CompanionRequest {
     GetSpec(SpecRequest),
     Apply(ResetpropSessionRequest),
     WriteLog(WriteLogRequest),
+    WriteSelfcheck(WriteSelfcheckRequest),
 }
 
 #[derive(Serialize, Deserialize, Debug)]

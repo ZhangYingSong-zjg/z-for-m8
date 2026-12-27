@@ -54,6 +54,9 @@ pub fn fake_build_fields(
         fake_attestation_fields(&jenv, build_class, merged_config)?;
         fake_version_fields(&jenv, merged_config)?;
         fake_abi_fields(&jenv, build_class, merged_config)?;
+        if let Some(utc) = merged_config.build_date_utc {
+            set_build_long_field(&jenv, build_class, c"TIME", utc.saturating_mul(1000))?;
+        }
 
         Ok(())
     })();
@@ -212,6 +215,14 @@ fn fake_version_fields(env: &RawEnv, merged_config: &MergedAppConfig) -> anyhow:
         if let Some(sdk_int) = merged_config.sdk_int.and_then(NumberSetting::value) {
             set_build_int_field(env, version_class, c"SDK_INT", sdk_int as i32)?;
         }
+        if let Some(first_api_level) = merged_config.first_api_level {
+            set_optional_build_int_field(
+                env,
+                version_class,
+                c"FIRST_API_LEVEL",
+                first_api_level as i32,
+            )?;
+        }
 
         set_string_fields(
             env,
@@ -274,5 +285,36 @@ fn set_build_int_field(
 
     env.set_static_int_field(build_class, field_id, value);
 
+    Ok(())
+}
+
+fn set_optional_build_int_field(
+    env: &RawEnv,
+    build_class: jni_sys::jclass,
+    field_name: &CStr,
+    value: i32,
+) -> anyhow::Result<()> {
+    let Some(field_id) = env.get_static_field_id(build_class, field_name, c"I") else {
+        return Ok(());
+    };
+    env.set_static_int_field(build_class, field_id, value);
+    Ok(())
+}
+
+fn set_build_long_field(
+    env: &RawEnv,
+    build_class: jni_sys::jclass,
+    field_name: &CStr,
+    value: i64,
+) -> anyhow::Result<()> {
+    let field_id = env
+        .get_static_field_id(build_class, field_name, c"J")
+        .with_context(|| {
+            format!(
+                "Failed to get field ID for Build.{}",
+                field_name.to_string_lossy()
+            )
+        })?;
+    env.set_static_long_field(build_class, field_id, value);
     Ok(())
 }

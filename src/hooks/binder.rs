@@ -75,6 +75,7 @@ pub(super) struct BinderConfig {
     pub location: Option<(f64, f64)>,
     pub wifi_mac: Option<String>,
     pub ip_address: Option<String>,
+    pub oaid: Option<String>,
     pub power: PowerSpoof,
     /// 对所有普通第三方 App 生效的 ROM 痕迹隐藏（ServiceManager.listServices 过滤）。
     pub rom_hide: bool,
@@ -95,6 +96,7 @@ enum ServiceKind {
     Bluetooth,
     Battery,
     BatteryStats,
+    Oaid,
     Other,
 }
 
@@ -136,6 +138,7 @@ enum MethodAction {
     RegisterReceiver,
     BatteryProperty,
     BatteryCharging,
+    Oaid,
     ListServices,
 }
 
@@ -442,6 +445,11 @@ unsafe extern "C" fn hooked_transact_native(
                         patch_battery_charging_reply(jenv, &reply_obj, mode.is_charging());
                     }
                 }
+                MethodAction::Oaid => {
+                    if let Some(ref oaid) = cfg.oaid {
+                        replace_string_reply(jenv, &reply_obj, oaid, true);
+                    }
+                }
                 MethodAction::ListServices => {
                     filter_service_list_reply(jenv, &reply_obj);
                 }
@@ -536,6 +544,9 @@ fn classify_proxy(jenv: &mut Env, proxy: &JObject) -> ServiceKind {
         "android.bluetooth.IBluetoothManager" => ServiceKind::Bluetooth,
         "android.os.IBatteryPropertiesRegistrar" => ServiceKind::Battery,
         "com.android.internal.app.IBatteryStats" => ServiceKind::BatteryStats,
+        "com.uodis.opendevice.aidl.OpenDeviceIdentifierService"
+        | "com.uodis.opendevice.aidl.IOpenDeviceIdentifierService"
+        | "com.uodis.opendevice.IOpenDeviceIdentifierService" => ServiceKind::Oaid,
         _ => ServiceKind::Other,
     };
 
@@ -758,6 +769,14 @@ fn resolve_action(
         }
         return if code == resolve_call_tx_code(jenv) {
             MethodAction::ContentCall
+        } else {
+            MethodAction::None
+        };
+    }
+    if service == ServiceKind::Oaid {
+        // OaidService AIDL：事务 1 = getOaid():String，事务 2 = isOaidTrackLimited():boolean。
+        return if cfg.oaid.is_some() && code == 1 {
+            MethodAction::Oaid
         } else {
             MethodAction::None
         };
@@ -1395,6 +1414,12 @@ fn patch_battery_intent(jenv: &mut Env, intent: &JObject, power: &PowerSpoof) ->
         bundle_put_int(jenv, &extras, "level", i32::from(level));
         bundle_put_int(jenv, &extras, "scale", 100);
         bundle_put_int(jenv, &extras, "voltage", 3800 + i32::from(level) * 4);
+        bundle_put_int(
+            jenv,
+            &extras,
+            "charge_counter",
+            (i32::from(level) * 4_500_000 / 100).max(0),
+        );
     }
     if let Some(temp) = power.battery_temp_decic {
         bundle_put_int(jenv, &extras, "temperature", temp);
@@ -1539,6 +1564,7 @@ fn patch_battery_property_reply(
     power: &PowerSpoof,
 ) {
     let new_value: Option<i64> = match prop_id {
+        1 => power.battery_level.map(|level| i64::from(level) * 4_500_000 / 100),
         4 => power.battery_level.map(i64::from),
         6 => power.charging.map(|m| i64::from(m.status())),
         _ => None,
@@ -3251,6 +3277,7 @@ pub(super) fn install(
         || (hook_cfg.latitude.is_some() && hook_cfg.longitude.is_some())
         || hook_cfg.wifi_mac.is_some()
         || hook_cfg.ip_address.is_some()
+        || hook_cfg.oaid.is_some()
         || hook_cfg.force_cellular
         || hook_cfg.power.any();
     if !needs {
@@ -3273,6 +3300,7 @@ pub(super) fn install(
         },
         wifi_mac: hook_cfg.wifi_mac.clone(),
         ip_address: hook_cfg.ip_address.clone(),
+        oaid: hook_cfg.oaid.clone(),
         power: hook_cfg.power.clone(),
         rom_hide: hook_cfg.rom_hide,
         minimal: !(hook_cfg.android_id.is_some()
@@ -3283,6 +3311,7 @@ pub(super) fn install(
             || (hook_cfg.latitude.is_some() && hook_cfg.longitude.is_some())
             || hook_cfg.wifi_mac.is_some()
             || hook_cfg.ip_address.is_some()
+            || hook_cfg.oaid.is_some()
             || hook_cfg.force_cellular
             || hook_cfg.power.any()),
     };

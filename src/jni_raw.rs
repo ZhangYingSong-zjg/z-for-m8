@@ -142,6 +142,19 @@ impl RawEnv {
         }
     }
 
+    pub(crate) fn set_static_long_field(
+        &self,
+        class: jni_sys::jclass,
+        field: jni_sys::jfieldID,
+        value: jni_sys::jlong,
+    ) {
+        let interface = self.interface();
+        // SAFETY: class / field 来自本轮成功调用。
+        unsafe {
+            (interface.v1_2.SetStaticLongField)(self.env, class, field, value);
+        }
+    }
+
     /// 把 Java `String[]` 静态字段整体替换为给定字符串数组（用于 Build.SUPPORTED_ABIS 等）。
     pub(crate) fn set_static_string_array_field(
         &self,

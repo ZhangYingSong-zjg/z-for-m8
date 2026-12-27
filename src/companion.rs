@@ -46,7 +46,9 @@ use self::{
     protocol::{ResetpropSessionRequest, read_companion_request, write_companion_response},
 };
 
-pub use self::protocol::{CompanionRequest, CompanionResponse, SpecRequest, WriteLogRequest};
+pub use self::protocol::{
+    CompanionRequest, CompanionResponse, SpecRequest, WriteLogRequest, WriteSelfcheckRequest,
+};
 
 pub fn spoof_system_props_via_companion(
     api: &mut ZygiskApi<V4>,
@@ -170,5 +172,36 @@ pub fn handle_companion_request(stream: &mut UnixStream) {
                 warn!("Failed to write companion response: {e}");
             }
         }
+        CompanionRequest::WriteSelfcheck(request) => {
+            let response = match write_selfcheck(&request) {
+                Ok(_) => CompanionResponse::ok(),
+                Err(err) => {
+                    error!("Companion failed to write selfcheck: {err}");
+                    CompanionResponse::err(err.to_string())
+                }
+            };
+            if let Err(e) = write_companion_response(stream, &response) {
+                warn!("Failed to write companion response: {e}");
+            }
+        }
     }
+}
+
+fn write_selfcheck(request: &WriteSelfcheckRequest) -> anyhow::Result<()> {
+    let safe_name: String = request
+        .package_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let dir = std::path::Path::new("/data/adb/z-for-m8/selfcheck");
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join(format!("{safe_name}.json"));
+    std::fs::write(path, request.content.as_bytes())?;
+    Ok(())
 }

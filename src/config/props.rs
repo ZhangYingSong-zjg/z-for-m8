@@ -130,6 +130,19 @@ impl Config {
             insert_build_family(&mut map, "version.sdk", &sdk_int.to_string());
         }
 
+        if let Some(first_api_level) = merged.first_api_level {
+            let value = first_api_level.to_string();
+            insert_product_family(&mut map, "first_api_level", &value);
+            map.insert("ro.board.first_api_level".to_string(), value);
+        }
+
+        if let Some(build_date) = field_str(&merged.build_date) {
+            insert_build_family(&mut map, "date", build_date);
+        }
+        if let Some(build_date_utc) = merged.build_date_utc {
+            insert_build_family(&mut map, "date.utc", &build_date_utc.to_string());
+        }
+
         // 自定义属性：已知属性族先整族展开，精确 key 随后覆盖（优先级最高）
         if let Some(custom_props) = &merged.custom_props {
             for (key, value) in custom_props {

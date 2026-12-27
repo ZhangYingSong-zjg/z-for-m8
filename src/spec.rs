@@ -111,6 +111,19 @@ fn app_table(merged: &MergedAppConfig, package: &str) -> toml::Value {
     push_opt(&mut app, "security_patch", &merged.security_patch);
     push_opt(&mut app, "characteristics", &merged.characteristics);
     push_opt(&mut app, "android_version", &merged.android_version);
+    if let Some(first_api_level) = merged.first_api_level {
+        app.insert(
+            "first_api_level".to_string(),
+            toml::Value::Integer(i64::from(first_api_level)),
+        );
+    }
+    push_opt(&mut app, "build_date", &merged.build_date);
+    if let Some(build_date_utc) = merged.build_date_utc {
+        app.insert(
+            "build_date_utc".to_string(),
+            toml::Value::Integer(build_date_utc),
+        );
+    }
 
     match &merged.sdk_int {
         Some(NumberSetting::Value(value)) => {

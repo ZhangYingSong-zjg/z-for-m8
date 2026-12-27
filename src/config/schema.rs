@@ -60,6 +60,15 @@ pub struct DeviceTemplate {
     /// SDK 版本伪装（如 35, 34）；`"__DELETE__"` 删除 `ro.build.version.sdk` 整族
     #[serde(default)]
     pub sdk_int: Option<NumberSetting>,
+    /// 模板机型首发 Android API（ro.product.first_api_level / ro.board.first_api_level）
+    #[serde(default)]
+    pub first_api_level: Option<u32>,
+    /// 模板机型官方编译日期字符串（ro.build.date，如 "Thu Oct 30 22:02:27 CST 2025"）
+    #[serde(default)]
+    pub build_date: Option<String>,
+    /// 模板机型官方编译时间戳（ro.build.date.utc，秒）
+    #[serde(default)]
+    pub build_date_utc: Option<i64>,
     /// 临时覆盖系统显示密度（120–640），由 companion 使用 `wm density` 应用
     #[serde(default)]
     pub dpi: Option<u32>,
@@ -174,6 +183,15 @@ pub struct AppConfig {
     /// SDK 版本伪装（如 35, 34）；`"__DELETE__"` 删除 `ro.build.version.sdk` 整族
     #[serde(default)]
     pub sdk_int: Option<NumberSetting>,
+    /// 模板机型首发 Android API（ro.product.first_api_level / ro.board.first_api_level）
+    #[serde(default)]
+    pub first_api_level: Option<u32>,
+    /// 模板机型官方编译日期字符串（ro.build.date，如 "Thu Oct 30 22:02:27 CST 2025"）
+    #[serde(default)]
+    pub build_date: Option<String>,
+    /// 模板机型官方编译时间戳（ro.build.date.utc，秒）
+    #[serde(default)]
+    pub build_date_utc: Option<i64>,
     /// 临时覆盖系统显示密度（120–640），由 companion 使用 `wm density` 应用
     #[serde(default)]
     pub dpi: Option<u32>,

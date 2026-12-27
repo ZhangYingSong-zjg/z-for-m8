@@ -24,8 +24,8 @@ mod system_pkgs;
 use crate::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use companion::{handle_companion_request, spoof_system_props_via_companion};
-use config::Config;
+use companion::{CompanionRequest, WriteSelfcheckRequest, handle_companion_request, spoof_system_props_via_companion};
+use config::{Config, MergedAppConfig, NumberSetting};
 use fake::fake_build_fields;
 use jni::EnvUnowned;
 use jni_raw::RawEnv;
@@ -371,6 +371,11 @@ impl MyModule {
         } else {
             api.set_option(ZygiskOption::DlCloseModuleLibrary);
         }
+        if let Err(err) =
+            write_selfcheck_via_companion(api, &package_name, &build_selfcheck_json(&package_name, &merged))
+        {
+            warn!("Selfcheck output failed for {package_name}: {err}");
+        }
         Ok(())
     }
 
@@ -441,6 +446,103 @@ fn load_config_for(
         return Ok(None);
     };
     Ok(Some(Config::from_toml(&text)?))
+}
+
+fn build_selfcheck_json(package: &str, merged: &MergedAppConfig) -> String {
+    let text = |value: &Option<String>| value.clone().unwrap_or_default();
+    let release = text(&merged.android_version);
+    let model = text(&merged.model);
+    let build_id = text(&merged.build_id);
+    let sdk = merged.sdk_int.and_then(NumberSetting::value);
+    let http_agent = format!(
+        "Dalvik/2.1.0 (Linux; U; Android {release}; {model} Build/{build_id})"
+    );
+    // 本机 WebView 内核版本不随模板改；自检里留出模板化结果，实际 WebView UA 以进程内
+    // WebSettings.getDefaultUserAgent 的实测值为准（Chrome 版本由真实内核决定）。
+    let webview_ua = format!(
+        "Mozilla/5.0 (Linux; Android {release}; {model} Build/{build_id}; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/159.0.8154.80 Mobile Safari/537.36"
+    );
+    let generated_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let payload = serde_json::json!({
+        "package": package,
+        "generated_at": generated_at,
+        "build": {
+            "MODEL": model,
+            "BRAND": text(&merged.brand),
+            "MANUFACTURER": text(&merged.manufacturer),
+            "DEVICE": text(&merged.device),
+            "PRODUCT": text(&merged.product),
+            "NAME": text(&merged.name),
+            "FINGERPRINT": text(&merged.fingerprint),
+            "ID": build_id,
+            "DISPLAY": text(&merged.display_id),
+            "INCREMENTAL": text(&merged.incremental),
+            "SDK_INT": sdk,
+            "RELEASE": release,
+            "SECURITY_PATCH": text(&merged.security_patch),
+            "FIRST_API_LEVEL": merged.first_api_level,
+            "BUILD_DATE": text(&merged.build_date),
+            "BUILD_DATE_UTC": merged.build_date_utc,
+            "SOC_MODEL": text(&merged.soc_model),
+            "BOARD": text(&merged.board),
+            "HARDWARE": text(&merged.hardware)
+        },
+        "ua": {
+            "http_agent": http_agent,
+            "webview_ua": webview_ua
+        },
+        "identity": {
+            "IMEI": text(&merged.imei),
+            "OAID": text(&merged.oaid),
+            "ANDROID_ID": text(&merged.android_id),
+            "WIFI_MAC": text(&merged.wifi_mac),
+            "BLUETOOTH_MAC": text(&merged.bluetooth_mac),
+            "SERIAL": merged.effective_serial().unwrap_or_default()
+        },
+        "network": {
+            "TIMEZONE": text(&merged.timezone),
+            "IP_ADDRESS": text(&merged.ip_address),
+            "CARRIER": text(&merged.carrier),
+            "MOBILE_NETWORK": text(&merged.mobile_network)
+        },
+        "power": {
+            "BATTERY_LEVEL": text(&merged.battery_level),
+            "CHARGING": text(&merged.charging),
+            "BATTERY_TEMP_C": text(&merged.battery_temp_c),
+            "HEADSET": text(&merged.headset)
+        },
+        "build_prop_paths": [
+            "/system/build.prop",
+            "/vendor/build.prop",
+            "/odm/etc/build.prop",
+            "/product/build.prop",
+            "/system_ext/build.prop"
+        ]
+    });
+    serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string())
+}
+
+fn write_selfcheck_via_companion(
+    api: &mut ZygiskApi<V4>,
+    package_name: &str,
+    content: &str,
+) -> anyhow::Result<()> {
+    let request = CompanionRequest::WriteSelfcheck(WriteSelfcheckRequest {
+        package_name: package_name.to_string(),
+        content: content.to_string(),
+    });
+    let response = companion::send_companion_command(api, &request)?;
+    if response.status != 0 {
+        anyhow::bail!(
+            response
+                .message
+                .unwrap_or_else(|| "companion write selfcheck failed".to_string())
+        );
+    }
+    Ok(())
 }
 
 fn configure_log_level(debug_enabled: bool) {

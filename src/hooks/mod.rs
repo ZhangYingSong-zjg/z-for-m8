@@ -12,7 +12,7 @@ use jni::EnvUnowned;
 use log::{info, warn};
 use zygisk_api::api::{V4, ZygiskApi};
 
-use crate::config::MergedAppConfig;
+use crate::config::{MergedAppConfig, NumberSetting, field_str};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum MobileNetwork {
@@ -114,6 +114,8 @@ pub(super) struct HookConfig {
     pub bluetooth_mac: Option<String>,
     pub wifi_mac: Option<String>,
     pub ip_address: Option<String>,
+    pub oaid: Option<String>,
+    pub build_date_utc: Option<i64>,
     pub timezone: Option<String>,
     pub latitude: Option<f64>,
     pub longitude: Option<f64>,
@@ -122,6 +124,8 @@ pub(super) struct HookConfig {
     pub gpu_renderer: Option<String>,
     pub gpu_gl_version: Option<String>,
     pub power: power::PowerSpoof,
+    /// 按模板生成的假 build.prop 文件（虚拟路径 → 内容），只在当前 App 进程内重定向。
+    pub fake_buildprops: Vec<(String, Vec<u8>)>,
     /// 对所有第三方 App 生效的 ROM 痕迹隐藏（Binder 服务列表 + 框架路径隐藏）。
     pub rom_hide: bool,
 }
@@ -151,6 +155,113 @@ fn clean_hex(value: &Option<String>, len: usize) -> Option<String> {
     } else {
         None
     }
+}
+
+fn push_prop(lines: &mut Vec<(String, String)>, key: &str, value: Option<&str>) {
+    if let Some(value) = value {
+        if !value.is_empty() && value != "__DELETE__" && value != "__EMPTY__" {
+            lines.push((key.to_string(), value.to_string()));
+        }
+    }
+}
+
+/// 用与属性层完全同一份合并配置生成假 build.prop 内容，覆盖真机存在的三个分区
+/// 以及产品/系统扩展分区的两个常见路径（真机没有也给出虚拟文件，避免被 ENOENT 识别）。
+fn build_fake_buildprops(merged: &MergedAppConfig) -> Vec<(String, Vec<u8>)> {
+    let model = field_str(&merged.model);
+    let brand = field_str(&merged.brand);
+    let manufacturer = field_str(&merged.manufacturer);
+    let name = field_str(&merged.name);
+    let product = field_str(&merged.product).or(name);
+    let device = field_str(&merged.device);
+    let board = field_str(&merged.board);
+    let hardware = field_str(&merged.hardware);
+    let soc_model = field_str(&merged.soc_model);
+    let fingerprint = field_str(&merged.fingerprint);
+    let build_id = field_str(&merged.build_id);
+    let display_id = field_str(&merged.display_id);
+    let incremental = field_str(&merged.incremental);
+    let security_patch = field_str(&merged.security_patch);
+    let characteristic = field_str(&merged.characteristics);
+    let android_version = field_str(&merged.android_version);
+    let sdk = merged.sdk_int.and_then(NumberSetting::value).map(|v| v.to_string());
+    let first_api = merged.first_api_level.map(|v| v.to_string());
+    let build_date = field_str(&merged.build_date);
+    let build_date_utc = merged.build_date_utc.map(|v| v.to_string());
+
+    let mut lines: Vec<(String, String)> = Vec::new();
+    push_prop(&mut lines, "ro.product.model", model);
+    push_prop(&mut lines, "ro.product.brand", brand);
+    push_prop(&mut lines, "ro.product.manufacturer", manufacturer);
+    push_prop(&mut lines, "ro.product.name", name);
+    push_prop(&mut lines, "ro.build.product", product);
+    push_prop(&mut lines, "ro.product.device", device);
+    push_prop(&mut lines, "ro.product.board", board);
+    push_prop(&mut lines, "ro.hardware", hardware);
+    push_prop(&mut lines, "ro.soc.model", soc_model);
+    push_prop(&mut lines, "ro.build.fingerprint", fingerprint);
+    push_prop(&mut lines, "ro.build.id", build_id);
+    push_prop(&mut lines, "ro.build.display.id", display_id);
+    push_prop(&mut lines, "ro.build.version.incremental", incremental);
+    push_prop(&mut lines, "ro.build.version.security_patch", security_patch);
+    push_prop(&mut lines, "ro.build.version.release", android_version);
+    push_prop(&mut lines, "ro.build.version.sdk", sdk.as_deref());
+    push_prop(&mut lines, "ro.build.characteristics", characteristic);
+    push_prop(&mut lines, "ro.build.date", build_date);
+    push_prop(&mut lines, "ro.build.date.utc", build_date_utc.as_deref());
+    push_prop(&mut lines, "ro.product.first_api_level", first_api.as_deref());
+    push_prop(&mut lines, "ro.board.first_api_level", first_api.as_deref());
+    push_prop(&mut lines, "ro.product.marketname", field_str(&merged.marketname));
+
+    for part in ["system", "vendor", "odm", "product", "system_ext"] {
+        let product_key = |suffix: &str| format!("ro.product.{part}.{suffix}");
+        push_prop(&mut lines, &product_key("model"), model);
+        push_prop(&mut lines, &product_key("brand"), brand);
+        push_prop(&mut lines, &product_key("manufacturer"), manufacturer);
+        push_prop(&mut lines, &product_key("name"), name);
+        push_prop(&mut lines, &product_key("device"), device);
+        push_prop(&mut lines, &product_key("first_api_level"), first_api.as_deref());
+        let build_key = |suffix: &str| format!("ro.{part}.build.{suffix}");
+        push_prop(&mut lines, &build_key("fingerprint"), fingerprint);
+        push_prop(&mut lines, &build_key("id"), build_id);
+        push_prop(&mut lines, &build_key("display.id"), display_id);
+        push_prop(&mut lines, &build_key("version.incremental"), incremental);
+        push_prop(&mut lines, &build_key("version.release"), android_version);
+        push_prop(&mut lines, &build_key("version.sdk"), sdk.as_deref());
+        push_prop(
+            &mut lines,
+            &build_key("version.security_patch"),
+            security_patch,
+        );
+        push_prop(&mut lines, &build_key("date"), build_date);
+        push_prop(&mut lines, &build_key("date.utc"), build_date_utc.as_deref());
+    }
+    if let Some(props) = &merged.custom_props {
+        for (key, value) in props {
+            push_prop(&mut lines, key, Some(value.as_str()));
+        }
+    }
+
+    let mut content = String::from("# generated by z-for-m8 from active template\n");
+    for (key, value) in &lines {
+        content.push_str(key);
+        content.push('=');
+        content.push_str(value);
+        content.push('\n');
+    }
+    let bytes = content.into_bytes();
+    [
+        "/system/build.prop",
+        "/vendor/build.prop",
+        "/odm/etc/build.prop",
+        "/product/build.prop",
+        "/product/etc/build.prop",
+        "/system_ext/build.prop",
+        "/system_ext/etc/build.prop",
+    ]
+    .iter()
+    .map(|path| ((*path).to_string(), bytes.clone()))
+    .collect()
 }
 
 impl HookConfig {
@@ -189,6 +300,8 @@ impl HookConfig {
             bluetooth_mac,
             wifi_mac,
             ip_address,
+            oaid: clean(&merged.oaid),
+            build_date_utc: merged.build_date_utc,
             timezone,
             latitude: if location_ok { latitude } else { None },
             longitude: if location_ok { longitude } else { None },
@@ -202,6 +315,7 @@ impl HookConfig {
                 &merged.charging,
                 &merged.headset,
             ),
+            fake_buildprops: build_fake_buildprops(merged),
             rom_hide: false,
         };
         // 工作室机器无 SIM、通过网卡联网：只要该 App 有任意改参配置，就统一按 4G/5G 移动数据呈现。

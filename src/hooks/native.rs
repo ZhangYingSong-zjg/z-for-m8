@@ -46,10 +46,17 @@ struct GpuConfig {
     gl_version: CString,
 }
 
+struct FakeBuildProp {
+    path: Vec<u8>,
+    data: Vec<u8>,
+    mtime: i64,
+}
+
 struct NativeConfig {
     wifi_mac_bytes: Option<Vec<u8>>,
     meminfo_bytes: Option<Vec<u8>>,
     power_files: Vec<(&'static [u8], Vec<u8>)>,
+    buildprops: Vec<FakeBuildProp>,
     ram_gb: Option<u32>,
     gpu: Option<GpuConfig>,
     need_vfs: bool,
@@ -74,6 +81,14 @@ static ORIG_OPENAT64: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static ORIG_OPENAT_2: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static ORIG_FOPEN: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static ORIG_FOPEN64: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+static ORIG_OPENAT2: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+static ORIG_STAT: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+static ORIG_STAT64: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+static ORIG_LSTAT: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+static ORIG_LSTAT64: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+static ORIG_FSTATAT: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+static ORIG_ACCESS: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+static ORIG_FACCESSAT: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static ORIG_GETIFADDRS: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static ORIG_SYSINFO: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static ORIG_GL_GET_STRING: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
@@ -145,7 +160,14 @@ fn resolve_relative_dirfd(dirfd: c_int, rel_path: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let base = &buf[..n as usize];
-    if !base.starts_with(b"/proc") && !base.starts_with(b"/sys") {
+    if !base.starts_with(b"/proc")
+        && !base.starts_with(b"/sys")
+        && !base.starts_with(b"/system")
+        && !base.starts_with(b"/vendor")
+        && !base.starts_with(b"/product")
+        && !base.starts_with(b"/system_ext")
+        && !base.starts_with(b"/odm")
+    {
         return None;
     }
     let mut joined = Vec::with_capacity(base.len() + 1 + rel_path.len());
@@ -158,10 +180,31 @@ fn resolve_relative_dirfd(dirfd: c_int, rel_path: &[u8]) -> Option<Vec<u8>> {
     Some(joined)
 }
 
+fn lookup_buildprop_index(cfg: &NativeConfig, dirfd: c_int, path_bytes: &[u8]) -> Option<usize> {
+    if cfg.buildprops.is_empty() {
+        return None;
+    }
+    let resolved_buf;
+    let effective_path: &[u8] = if path_bytes.starts_with(b"/") {
+        path_bytes
+    } else if let Some(joined) = resolve_relative_dirfd(dirfd, path_bytes) {
+        resolved_buf = joined;
+        &resolved_buf
+    } else {
+        return None;
+    };
+    cfg.buildprops
+        .iter()
+        .position(|item| item.path.as_slice() == effective_path)
+}
+
 fn maybe_virtual_fs_fd(dirfd: c_int, path_bytes: &[u8], flags: c_int) -> Option<c_int> {
     let cfg = NATIVE_CFG.get()?;
     if (flags & libc::O_ACCMODE) != libc::O_RDONLY {
         return None;
+    }
+    if let Some(idx) = lookup_buildprop_index(cfg, dirfd, path_bytes) {
+        return sys::memfd_create_bytes(c"", &cfg.buildprops[idx].data);
     }
     let resolved_buf;
     let effective_path: &[u8] = if path_bytes.starts_with(b"/") {
@@ -374,6 +417,275 @@ unsafe extern "C" fn hooked_open_2(pathname: *const c_char, flags: c_int) -> c_i
         return vfd;
     }
     call_orig(pathname, flags)
+}
+
+#[repr(C)]
+struct OpenHow {
+    flags: u64,
+    mode: u64,
+    resolve: u64,
+}
+
+unsafe extern "C" fn hooked_openat2(
+    dirfd: c_int,
+    pathname: *const c_char,
+    how: *const OpenHow,
+    size: usize,
+) -> c_int {
+    let orig_ptr = ORIG_OPENAT2.load(Ordering::Acquire);
+    let call_orig = |d: c_int, p: *const c_char, h: *const OpenHow, s: usize| -> c_int {
+        if !orig_ptr.is_null() {
+            let orig: unsafe extern "C" fn(c_int, *const c_char, *const OpenHow, usize) -> c_int =
+                unsafe { core::mem::transmute(orig_ptr) };
+            unsafe { orig(d, p, h, s) }
+        } else {
+            unsafe { libc::openat(d, p, libc::O_RDONLY, 0 as c_uint) }
+        }
+    };
+    if pathname.is_null() || how.is_null() {
+        return call_orig(dirfd, pathname, how, size);
+    }
+    let Some(_guard) = FsGuard::enter() else {
+        return call_orig(dirfd, pathname, how, size);
+    };
+    let bytes = unsafe { CStr::from_ptr(pathname) }.to_bytes();
+    let flags = unsafe { (*how).flags as c_int };
+    if let Some(vfd) = maybe_virtual_fs_fd(dirfd, bytes, flags) {
+        return vfd;
+    }
+    call_orig(dirfd, pathname, how, size)
+}
+
+#[cfg(all(target_os = "android", target_arch = "aarch64"))]
+unsafe fn patch_fake_stat(buf: *mut libc::stat, bp: &FakeBuildProp, orig_ok: bool) {
+    let base = buf.cast::<u8>();
+    let size = bp.data.len() as u64;
+    if !orig_ok {
+        unsafe {
+            core::ptr::write_bytes(base, 0, 128);
+            core::ptr::write_unaligned(base.add(16) as *mut u32, (libc::S_IFREG | 0o644) as u32);
+            core::ptr::write_unaligned(base.add(20) as *mut u32, 1);
+        }
+    }
+    unsafe {
+        core::ptr::write_unaligned(base.add(48) as *mut u64, size);
+        core::ptr::write_unaligned(base.add(56) as *mut u32, 4096);
+        core::ptr::write_unaligned(base.add(64) as *mut u64, size.div_ceil(512));
+        let mtime = bp.mtime.max(0) as u64;
+        core::ptr::write_unaligned(base.add(72) as *mut u64, mtime);
+        core::ptr::write_unaligned(base.add(80) as *mut u64, 0);
+        core::ptr::write_unaligned(base.add(88) as *mut u64, mtime);
+        core::ptr::write_unaligned(base.add(96) as *mut u64, 0);
+        core::ptr::write_unaligned(base.add(104) as *mut u64, mtime);
+        core::ptr::write_unaligned(base.add(112) as *mut u64, 0);
+    }
+}
+
+#[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
+unsafe fn patch_fake_stat(_buf: *mut libc::stat, _bp: &FakeBuildProp, _orig_ok: bool) {}
+
+unsafe fn finalize_stat(
+    dirfd: c_int,
+    pathname: *const c_char,
+    buf: *mut libc::stat,
+    ret: c_int,
+) -> c_int {
+    if pathname.is_null() || buf.is_null() {
+        return ret;
+    }
+    let bytes = unsafe { CStr::from_ptr(pathname) }.to_bytes();
+    let idx = NATIVE_CFG
+        .get()
+        .and_then(|cfg| lookup_buildprop_index(cfg, dirfd, bytes));
+    let Some(idx) = idx else {
+        return ret;
+    };
+    let Some(cfg) = NATIVE_CFG.get() else {
+        return ret;
+    };
+    let bp = &cfg.buildprops[idx];
+    if ret == 0 {
+        unsafe { patch_fake_stat(buf, bp, true) };
+        return 0;
+    }
+    #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+    {
+        unsafe { patch_fake_stat(buf, bp, false) };
+        return 0;
+    }
+    #[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
+    {
+        ret
+    }
+}
+
+unsafe extern "C" fn hooked_stat(pathname: *const c_char, buf: *mut libc::stat) -> c_int {
+    if pathname.is_null() || buf.is_null() {
+        let orig_ptr = ORIG_STAT.load(Ordering::Acquire);
+        if orig_ptr.is_null() {
+            return unsafe { libc::stat(pathname, buf) };
+        }
+        let orig: unsafe extern "C" fn(*const c_char, *mut libc::stat) -> c_int =
+            unsafe { core::mem::transmute(orig_ptr) };
+        return unsafe { orig(pathname, buf) };
+    }
+    let Some(_guard) = FsGuard::enter() else {
+        let orig_ptr = ORIG_STAT.load(Ordering::Acquire);
+        let orig: unsafe extern "C" fn(*const c_char, *mut libc::stat) -> c_int =
+            unsafe { core::mem::transmute(orig_ptr) };
+        return unsafe { orig(pathname, buf) };
+    };
+    let ret = {
+        let orig_ptr = ORIG_STAT.load(Ordering::Acquire);
+        if orig_ptr.is_null() {
+            unsafe { libc::stat(pathname, buf) }
+        } else {
+            let orig: unsafe extern "C" fn(*const c_char, *mut libc::stat) -> c_int =
+                unsafe { core::mem::transmute(orig_ptr) };
+            unsafe { orig(pathname, buf) }
+        }
+    };
+    unsafe { finalize_stat(libc::AT_FDCWD, pathname, buf, ret) }
+}
+
+unsafe extern "C" fn hooked_lstat(pathname: *const c_char, buf: *mut libc::stat) -> c_int {
+    if pathname.is_null() || buf.is_null() {
+        let orig_ptr = ORIG_LSTAT.load(Ordering::Acquire);
+        if orig_ptr.is_null() {
+            return unsafe { libc::lstat(pathname, buf) };
+        }
+        let orig: unsafe extern "C" fn(*const c_char, *mut libc::stat) -> c_int =
+            unsafe { core::mem::transmute(orig_ptr) };
+        return unsafe { orig(pathname, buf) };
+    }
+    let Some(_guard) = FsGuard::enter() else {
+        let orig_ptr = ORIG_LSTAT.load(Ordering::Acquire);
+        let orig: unsafe extern "C" fn(*const c_char, *mut libc::stat) -> c_int =
+            unsafe { core::mem::transmute(orig_ptr) };
+        return unsafe { orig(pathname, buf) };
+    };
+    let ret = {
+        let orig_ptr = ORIG_LSTAT.load(Ordering::Acquire);
+        if orig_ptr.is_null() {
+            unsafe { libc::lstat(pathname, buf) }
+        } else {
+            let orig: unsafe extern "C" fn(*const c_char, *mut libc::stat) -> c_int =
+                unsafe { core::mem::transmute(orig_ptr) };
+            unsafe { orig(pathname, buf) }
+        }
+    };
+    unsafe { finalize_stat(libc::AT_FDCWD, pathname, buf, ret) }
+}
+
+unsafe extern "C" fn hooked_fstatat(
+    dirfd: c_int,
+    pathname: *const c_char,
+    buf: *mut libc::stat,
+    flags: c_int,
+) -> c_int {
+    if pathname.is_null() || buf.is_null() {
+        let orig_ptr = ORIG_FSTATAT.load(Ordering::Acquire);
+        if orig_ptr.is_null() {
+            return unsafe { libc::fstatat(dirfd, pathname, buf, flags) };
+        }
+        let orig: unsafe extern "C" fn(
+            c_int,
+            *const c_char,
+            *mut libc::stat,
+            c_int,
+        ) -> c_int = unsafe { core::mem::transmute(orig_ptr) };
+        return unsafe { orig(dirfd, pathname, buf, flags) };
+    }
+    let Some(_guard) = FsGuard::enter() else {
+        let orig_ptr = ORIG_FSTATAT.load(Ordering::Acquire);
+        let orig: unsafe extern "C" fn(
+            c_int,
+            *const c_char,
+            *mut libc::stat,
+            c_int,
+        ) -> c_int = unsafe { core::mem::transmute(orig_ptr) };
+        return unsafe { orig(dirfd, pathname, buf, flags) };
+    };
+    let ret = {
+        let orig_ptr = ORIG_FSTATAT.load(Ordering::Acquire);
+        if orig_ptr.is_null() {
+            unsafe { libc::fstatat(dirfd, pathname, buf, flags) }
+        } else {
+            let orig: unsafe extern "C" fn(
+                c_int,
+                *const c_char,
+                *mut libc::stat,
+                c_int,
+            ) -> c_int = unsafe { core::mem::transmute(orig_ptr) };
+            unsafe { orig(dirfd, pathname, buf, flags) }
+        }
+    };
+    unsafe { finalize_stat(dirfd, pathname, buf, ret) }
+}
+
+unsafe fn access_decision(dirfd: c_int, pathname: *const c_char, mode: c_int) -> Option<c_int> {
+    if pathname.is_null() {
+        return None;
+    }
+    let bytes = unsafe { CStr::from_ptr(pathname) }.to_bytes();
+    let cfg = NATIVE_CFG.get()?;
+    lookup_buildprop_index(cfg, dirfd, bytes)?;
+    if mode == libc::F_OK || (mode & libc::R_OK) != 0 && (mode & (libc::W_OK | libc::X_OK)) == 0 {
+        Some(0)
+    } else {
+        None
+    }
+}
+
+unsafe extern "C" fn hooked_access(pathname: *const c_char, mode: c_int) -> c_int {
+    let call_orig = |p: *const c_char, m: c_int| -> c_int {
+        let orig_ptr = ORIG_ACCESS.load(Ordering::Acquire);
+        if orig_ptr.is_null() {
+            unsafe { libc::access(p, m) }
+        } else {
+            let orig: unsafe extern "C" fn(*const c_char, c_int) -> c_int =
+                unsafe { core::mem::transmute(orig_ptr) };
+            unsafe { orig(p, m) }
+        }
+    };
+    if pathname.is_null() {
+        return call_orig(pathname, mode);
+    }
+    let Some(_guard) = FsGuard::enter() else {
+        return call_orig(pathname, mode);
+    };
+    if let Some(code) = unsafe { access_decision(libc::AT_FDCWD, pathname, mode) } {
+        return code;
+    }
+    call_orig(pathname, mode)
+}
+
+unsafe extern "C" fn hooked_faccessat(
+    dirfd: c_int,
+    pathname: *const c_char,
+    mode: c_int,
+    flags: c_int,
+) -> c_int {
+    let call_orig = |d: c_int, p: *const c_char, m: c_int, f: c_int| -> c_int {
+        let orig_ptr = ORIG_FACCESSAT.load(Ordering::Acquire);
+        if orig_ptr.is_null() {
+            unsafe { libc::faccessat(d, p, m, f) }
+        } else {
+            let orig: unsafe extern "C" fn(c_int, *const c_char, c_int, c_int) -> c_int =
+                unsafe { core::mem::transmute(orig_ptr) };
+            unsafe { orig(d, p, m, f) }
+        }
+    };
+    if pathname.is_null() {
+        return call_orig(dirfd, pathname, mode, flags);
+    }
+    let Some(_guard) = FsGuard::enter() else {
+        return call_orig(dirfd, pathname, mode, flags);
+    };
+    if let Some(code) = unsafe { access_decision(dirfd, pathname, mode) } {
+        return code;
+    }
+    call_orig(dirfd, pathname, mode, flags)
 }
 
 unsafe fn fopen_impl(
@@ -770,6 +1082,12 @@ fn register_plt_hooks_for_unseen(api: &mut ZygiskApi<V4>) -> usize {
                 (c"__open_2", &ORIG_OPEN_2, hooked_open_2 as *const ()),
                 (c"fopen", &ORIG_FOPEN, hooked_fopen as *const ()),
                 (c"fopen64", &ORIG_FOPEN64, hooked_fopen64 as *const ()),
+                (c"openat2", &ORIG_OPENAT2, hooked_openat2 as *const ()),
+                (c"stat", &ORIG_STAT, hooked_stat as *const ()),
+                (c"lstat", &ORIG_LSTAT, hooked_lstat as *const ()),
+                (c"fstatat", &ORIG_FSTATAT, hooked_fstatat as *const ()),
+                (c"access", &ORIG_ACCESS, hooked_access as *const ()),
+                (c"faccessat", &ORIG_FACCESSAT, hooked_faccessat as *const ()),
             ] {
                 let mut slot = Box::new(core::ptr::null::<()>());
                 unsafe {
@@ -860,6 +1178,15 @@ pub(super) fn install(
         .map(|m| format!("{m}\n").into_bytes());
     let meminfo_bytes = hook_cfg.ram_gb.map(build_meminfo);
     let power_files = build_power_files(&hook_cfg.power);
+    let buildprops: Vec<FakeBuildProp> = hook_cfg
+        .fake_buildprops
+        .iter()
+        .map(|(path, data)| FakeBuildProp {
+            path: path.as_bytes().to_vec(),
+            data: data.clone(),
+            mtime: hook_cfg.build_date_utc.unwrap_or(0),
+        })
+        .collect();
 
     let gpu = if hook_cfg.gpu_renderer.is_some()
         || hook_cfg.gpu_vendor.is_some()
@@ -897,7 +1224,10 @@ pub(super) fn install(
             .and_then(parse_ipv4_octets)
             .unwrap_or([10, 0, 0, 2])
     });
-    let need_vfs = wifi_mac_bytes.is_some() || meminfo_bytes.is_some() || !power_files.is_empty();
+    let need_vfs = wifi_mac_bytes.is_some()
+        || meminfo_bytes.is_some()
+        || !power_files.is_empty()
+        || !buildprops.is_empty();
     let need_getifaddrs = wifi_mac_bytes.is_some() || hook_cfg.force_cellular;
     let need_sysinfo = hook_cfg.ram_gb.is_some();
     let need_platform_gl = gpu.is_some();
@@ -910,6 +1240,7 @@ pub(super) fn install(
         wifi_mac_bytes,
         meminfo_bytes,
         power_files,
+        buildprops,
         ram_gb: hook_cfg.ram_gb,
         gpu,
         need_vfs,
