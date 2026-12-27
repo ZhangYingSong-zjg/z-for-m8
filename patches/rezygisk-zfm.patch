@@ -103,7 +103,7 @@ index 9eca6a0..96d466c 100644
 +             itself a long-lived zygote server. Do NOT restore PLT hooks or unload
 +             libzygisk there, otherwise its later forks hit the original
 +             FileDescriptorInfo::ReopenOrDetach and abort when SuSFS hides a path. */
-+  if (ctx->args.app->is_child_zygote && *ctx->args.app->is_child_zygote) {
++  if ((FLAG_GET(ctx, APP_FORK_AND_SPECIALIZE) || FLAG_GET(ctx, APP_SPECIALIZE)) && ctx->args.app->is_child_zygote && *ctx->args.app->is_child_zygote) {
 +    LOGI("z-for-m8: child zygote (uid=%d), keeping zygisk hooks loaded", *ctx->args.app->uid);
 +
 +    return;
