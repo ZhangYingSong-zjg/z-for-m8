@@ -151,6 +151,7 @@ static HAS_ATTRIBUTION_SOURCE: OnceLock<bool> = OnceLock::new();
 static PROCESS_START: OnceLock<std::time::Instant> = OnceLock::new();
 /// android.os.IServiceManager$Stub.TRANSACTION_listServices（运行时从 framework 读取，默认 4）。
 static SM_LIST_CODE: AtomicI32 = AtomicI32::new(4);
+static BINDER_CALL_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 thread_local! {
     static IN_HOOK: Cell<bool> = const { Cell::new(false) };
@@ -198,6 +199,10 @@ unsafe extern "C" fn hooked_transact_native(
     reply: jobject,
     flags: jint,
 ) -> jboolean {
+    let n = BINDER_CALL_COUNT.fetch_add(1, Ordering::Relaxed);
+    if n < 60 {
+        info!("binder call #{n}: code={code} flags={flags} thiz_null={} data_null={} reply_null={}", thiz.is_null(), data.is_null(), reply.is_null());
+    }
     if raw_env.is_null()
         || thiz.is_null()
         || data.is_null()
@@ -543,6 +548,7 @@ fn classify_proxy(jenv: &mut Env, proxy: &JObject) -> ServiceKind {
         }
         _ => {
             jenv.exception_clear();
+            info!("binder classify: getInterfaceDescriptor failed");
             return ServiceKind::Other;
         }
     };
@@ -564,6 +570,7 @@ fn classify_proxy(jenv: &mut Env, proxy: &JObject) -> ServiceKind {
         | "com.uodis.opendevice.IOpenDeviceIdentifierService" => ServiceKind::Oaid,
         _ => ServiceKind::Other,
     };
+    info!("binder classify: desc={desc} kind={kind:?}");
 
     if let Some(key) = cache_key
         && let Ok(mut guard) = cache.lock()
