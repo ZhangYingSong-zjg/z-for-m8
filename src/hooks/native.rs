@@ -28,6 +28,18 @@ const GL_VENDOR: u32 = 0x1F00;
 const GL_RENDERER: u32 = 0x1F01;
 const GL_VERSION: u32 = 0x1F02;
 
+fn parse_ipv4_octets(text: &str) -> Option<[u8; 4]> {
+    let mut octets = [0u8; 4];
+    let mut parts = text.split('.');
+    for slot in &mut octets {
+        *slot = parts.next()?.parse::<u8>().ok()?;
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(octets)
+}
+
 struct GpuConfig {
     vendor: CString,
     renderer: CString,
@@ -45,6 +57,8 @@ struct NativeConfig {
     need_getifaddrs: bool,
     need_platform_gl: bool,
     need_system_properties: bool,
+    force_cellular: bool,
+    mobile_ip: Option<[u8; 4]>,
     mobile_network: MobileNetwork,
     carrier: Carrier,
 }
@@ -438,13 +452,86 @@ unsafe extern "C" fn hooked_getifaddrs(ifap: *mut *mut libc::ifaddrs) -> c_int {
     let Some(cfg) = NATIVE_CFG.get() else {
         return ret;
     };
-    let Some(mac) = cfg
+    let mac = cfg
         .wifi_mac_bytes
         .as_deref()
         .and_then(|b| std::str::from_utf8(b).ok())
         .map(str::trim)
-        .and_then(mac_bytes_from_str)
-    else {
+        .and_then(mac_bytes_from_str);
+
+    if cfg.force_cellular {
+        // 先记下真实 rmnet_data0 的 flags，作为伪装网卡的标志位参照。
+        let mut rmnet_flags: Option<c_uint> = None;
+        let mut cur = unsafe { *ifap };
+        while !cur.is_null() {
+            let node = unsafe { &*cur };
+            if !node.ifa_name.is_null() {
+                let name = unsafe { CStr::from_ptr(node.ifa_name) }.to_string_lossy();
+                if name == "rmnet_data0" && rmnet_flags.is_none() {
+                    rmnet_flags = Some(node.ifa_flags);
+                }
+            }
+            cur = node.ifa_next;
+        }
+
+        // WiFi/网卡接口全部改名成 rmnet_data0，并把 IPv4 换成本次改参的蜂窝内网 IP，
+        // 避免 App 通过 NetworkInterface 枚举还能看到 wlan0 和真实 192.168.x.x。
+        let fake_ip = cfg.mobile_ip.unwrap_or([10, 0, 0, 2]);
+        let fake_mask = [255u8, 255, 255, 0];
+        let mut cur = unsafe { *ifap };
+        while !cur.is_null() {
+            let node = unsafe { &mut *cur };
+            let next = node.ifa_next;
+            if !node.ifa_name.is_null() {
+                let name = unsafe { CStr::from_ptr(node.ifa_name) }.to_string_lossy();
+                if matches!(name.as_ref(), "wlan0" | "wlan1" | "eth0" | "p2p0") {
+                    node.ifa_name = c"rmnet_data0".as_ptr() as *mut c_char;
+                    if let Some(flags) = rmnet_flags {
+                        node.ifa_flags = flags;
+                    } else {
+                        node.ifa_flags &= !(libc::IFF_BROADCAST as c_uint);
+                        node.ifa_flags |=
+                            (libc::IFF_UP | libc::IFF_RUNNING | libc::IFF_POINTOPOINT | libc::IFF_NOARP)
+                                as c_uint;
+                    }
+                    if !node.ifa_addr.is_null() {
+                        let family = unsafe { i32::from((*node.ifa_addr).sa_family) };
+                        if family == libc::AF_INET {
+                            let sin = unsafe { &mut *(node.ifa_addr.cast::<libc::sockaddr_in>()) };
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    fake_ip.as_ptr(),
+                                    std::ptr::addr_of_mut!(sin.sin_addr) as *mut u8,
+                                    4,
+                                );
+                            }
+                            if !node.ifa_netmask.is_null() {
+                                let nm =
+                                    unsafe { &mut *(node.ifa_netmask.cast::<libc::sockaddr_in>()) };
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(
+                                        fake_mask.as_ptr(),
+                                        std::ptr::addr_of_mut!(nm.sin_addr) as *mut u8,
+                                        4,
+                                    );
+                                }
+                            }
+                        } else {
+                            // AF_INET6 / AF_PACKET 节点都不保留：wlan0 的 IPv6 链路本地地址和
+                            // 网卡 MAC 节点标成 AF_UNSPEC，Java 枚举接口时会自动跳过。
+                            unsafe {
+                                (*node.ifa_addr).sa_family = libc::AF_UNSPEC as libc::sa_family_t;
+                            }
+                        }
+                    }
+                }
+            }
+            cur = next;
+        }
+        return ret;
+    }
+
+    let Some(mac) = mac else {
         return ret;
     };
 
@@ -803,8 +890,15 @@ pub(super) fn install(
         None
     };
 
+    let mobile_ip = hook_cfg.force_cellular.then(|| {
+        hook_cfg
+            .ip_address
+            .as_deref()
+            .and_then(parse_ipv4_octets)
+            .unwrap_or([10, 0, 0, 2])
+    });
     let need_vfs = wifi_mac_bytes.is_some() || meminfo_bytes.is_some() || !power_files.is_empty();
-    let need_getifaddrs = wifi_mac_bytes.is_some();
+    let need_getifaddrs = wifi_mac_bytes.is_some() || hook_cfg.force_cellular;
     let need_sysinfo = hook_cfg.ram_gb.is_some();
     let need_platform_gl = gpu.is_some();
     let need_system_properties = hook_cfg.force_cellular;
@@ -823,6 +917,8 @@ pub(super) fn install(
         need_getifaddrs,
         need_platform_gl,
         need_system_properties,
+        force_cellular: hook_cfg.force_cellular,
+        mobile_ip,
         mobile_network: hook_cfg.mobile_network,
         carrier: hook_cfg.carrier,
     });
