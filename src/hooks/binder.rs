@@ -247,6 +247,11 @@ unsafe extern "C" fn hooked_transact_native(
                 return Ok(());
             }
             let act = resolve_action(jenv, service, code, cfg);
+            if matches!(service, ServiceKind::Battery | ServiceKind::BatteryStats | ServiceKind::Oaid)
+                || matches!(act, MethodAction::RegisterReceiver | MethodAction::BatteryProperty | MethodAction::BatteryCharging)
+            {
+                info!("binder probe: service={service:?} code={code} act={act:?}");
+            }
             if act == MethodAction::None {
                 return Ok(());
             }
@@ -270,11 +275,11 @@ unsafe extern "C" fn hooked_transact_native(
 
     match action {
         MethodAction::BatteryProperty => {
-            debug!("binder: BatteryProperty id={battery_prop_id}");
+            info!("binder: BatteryProperty id={battery_prop_id}");
         }
-        MethodAction::BatteryCharging => debug!("binder: BatteryCharging"),
-        MethodAction::RegisterReceiver => debug!("binder: RegisterReceiver"),
-        MethodAction::Oaid => debug!("binder: Oaid getOaid"),
+        MethodAction::BatteryCharging => info!("binder: BatteryCharging"),
+        MethodAction::RegisterReceiver => info!("binder: RegisterReceiver"),
+        MethodAction::Oaid => info!("binder: Oaid getOaid"),
         _ => {}
     }
 
@@ -1487,7 +1492,7 @@ fn patch_receiver_intent_reply(jenv: &mut Env, reply: &JObject, power: &PowerSpo
         return;
     };
     if present == 0 {
-        debug!("receiver patch: no sticky intent in reply");
+        info!("receiver patch: no sticky intent in reply");
         reset_reply_cursor(jenv, reply);
         return;
     }
@@ -1583,7 +1588,7 @@ fn patch_battery_property_reply(
     let Some(new_value) = new_value else {
         return;
     };
-    debug!("battery patch: id={prop_id} new={new_value}");
+    info!("battery patch: id={prop_id} new={new_value}");
     reset_reply_cursor(jenv, reply);
     if jenv
         .call_method(reply, jni_str!("readException"), jni_sig!("()V"), &[])
@@ -1609,7 +1614,7 @@ fn patch_battery_property_reply(
         reset_reply_cursor(jenv, reply);
         return;
     };
-    debug!("battery reply head: result={result} present={present}");
+    info!("battery reply head: result={result} present={present}");
     if result != 0 || present == 0 {
         reset_reply_cursor(jenv, reply);
         return;
