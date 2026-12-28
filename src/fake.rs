@@ -29,6 +29,15 @@ pub fn fake_build_fields(
         // （未设置 / 空串 / `__DELETE__` 跳过，`__EMPTY__` 归一化为空串），
         // 保证 `Build.*` 与对应系统属性看到同一个值。
         let serial = merged_config.effective_serial();
+        // Build.SOC_MANUFACTURER 的运行时来源是 ro.soc.manufacturer（模板在
+        // custom_props 里给出，如小米 15 的 QTI）；必须和 libc/getprop/属性区
+        // 返回的值同源，不能留真机旧值。
+        let soc_manufacturer = merged_config
+            .custom_props
+            .as_ref()
+            .and_then(|props| props.get("ro.soc.manufacturer"))
+            .cloned();
+        let soc_manufacturer = field_str(&soc_manufacturer);
         set_string_fields(
             &jenv,
             build_class,
@@ -42,6 +51,8 @@ pub fn fake_build_fields(
                 (c"BOARD", field_str(&merged_config.board)),
                 // API 29+ 存在；Build.SOC_MODEL 的属性来源是 ro.soc.model
                 (c"SOC_MODEL", field_str(&merged_config.soc_model)),
+                // API 31+ 存在；Build.SOC_MANUFACTURER 的属性来源是 ro.soc.manufacturer
+                (c"SOC_MANUFACTURER", soc_manufacturer),
                 (c"FINGERPRINT", field_str(&merged_config.fingerprint)),
                 (c"ID", field_str(&merged_config.build_id)),
                 // Build.DISPLAY 的属性来源是 ro.build.display.id（单一属性，无分区副本）
@@ -220,6 +231,14 @@ fn fake_version_fields(env: &RawEnv, merged_config: &MergedAppConfig) -> anyhow:
                 env,
                 version_class,
                 c"FIRST_API_LEVEL",
+                first_api_level as i32,
+            )?;
+            // API 31+ 的公开字段；Duck 等检测器会拿它和 ro.product.first_api_level
+            // 对照，不一起改就会留真机旧值（如小米 8 的 27）。
+            set_optional_build_int_field(
+                env,
+                version_class,
+                c"DEVICE_INITIAL_SDK_INT",
                 first_api_level as i32,
             )?;
         }

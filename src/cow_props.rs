@@ -35,6 +35,40 @@ mod synth;
 pub use self::inplace::unmap_prop_areas;
 pub use self::synth::apply_unreadable_ctx_synth;
 
+/// 把本次 COW 改过的属性区私有副本导出成假的 `/dev/__properties__/<context>` 文件内容。
+///
+/// 检测器（以及不经过 bionic 的属性区扫描）会直接 open+mmap 原始属性区文件，绕过
+/// `__system_property_find`；把同一份已 patch 的私有副本作为这些路径的虚拟文件返回，
+/// 文件内容和 libc/getprop 看到的就完全同源。未克隆的区保持原文件。
+pub fn patched_area_files() -> Vec<(String, Vec<u8>)> {
+    let snapshots = self::area::clone_snapshots();
+    if snapshots.is_empty() {
+        return Vec::new();
+    }
+    let Ok(text) = std::fs::read_to_string(crate::procmaps::SELF_MAPS) else {
+        return Vec::new();
+    };
+    let regions: Vec<crate::procmaps::Region<'_>> = crate::procmaps::regions(&text).collect();
+    let mut out = Vec::new();
+    let mut seen: HashSet<String> = HashSet::default();
+    for (orig_start, clone_start, size) in snapshots {
+        let Some(region) = regions.iter().find(|r| {
+            r.start == orig_start && r.path.starts_with(crate::procmaps::PROP_AREA_PREFIX)
+        }) else {
+            continue;
+        };
+        let path = region.path.to_string();
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        // SAFETY: clone_start..clone_start+size 是本进程登记的私有副本映射，
+        // seal 后仍保持只读可访问，随进程存活。
+        let data = unsafe { std::slice::from_raw_parts(clone_start as *const u8, size) }.to_vec();
+        out.push((path, data));
+    }
+    out
+}
+
 use crate::collections::{HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard};
 

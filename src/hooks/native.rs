@@ -7,7 +7,7 @@
 // - GLES20.glGetString / glGetString → 模板 GPU 厂商、渲染器、版本
 
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -50,6 +50,7 @@ struct FakeBuildProp {
     path: Vec<u8>,
     data: Vec<u8>,
     mtime: i64,
+    mode: u32,
 }
 
 struct NativeConfig {
@@ -57,9 +58,14 @@ struct NativeConfig {
     meminfo_bytes: Option<Vec<u8>>,
     power_files: Vec<(&'static [u8], Vec<u8>)>,
     buildprops: Vec<FakeBuildProp>,
+    /// 当前 App 属性表的最终值（key, value）：拦截 getprop 子进程时按 key 返回。
+    getprop_values: Vec<(String, String)>,
+    /// 完整 `getprop` dump（已合并真机其它属性与模板假值）：`getprop` 无参调用返回。
+    getprop_dump: Vec<u8>,
     ram_gb: Option<u32>,
     gpu: Option<GpuConfig>,
     need_vfs: bool,
+    need_exec_hook: bool,
     need_sysinfo: bool,
     need_getifaddrs: bool,
     need_platform_gl: bool,
@@ -95,6 +101,10 @@ static ORIG_SYSINFO: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static ORIG_GL_GET_STRING: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static ORIG_GLES20_GLGETSTRING: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static ORIG_SYSPROP_GET_STRING: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+static ORIG_EXECV: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+static ORIG_EXECVE: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+static ORIG_EXECVP: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+static ORIG_EXECVPE: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 
 thread_local! {
     static IN_FS_HOOK: Cell<bool> = const { Cell::new(false) };
@@ -168,6 +178,7 @@ fn resolve_relative_dirfd(dirfd: c_int, rel_path: &[u8]) -> Option<Vec<u8>> {
         && !base.starts_with(b"/product")
         && !base.starts_with(b"/system_ext")
         && !base.starts_with(b"/odm")
+        && !base.starts_with(b"/dev/__properties__")
     {
         return None;
     }
@@ -242,6 +253,84 @@ fn maybe_virtual_fs_fd(dirfd: c_int, path_bytes: &[u8], flags: c_int) -> Option<
         }
     }
     None
+}
+
+/// 生成 getprop 子进程拦截用的完整属性表与 dump：
+/// 直接在进程内用 bionic 的 `__system_property_foreach` 遍历（此时 COW 已把模板
+/// 属性写进私有副本），得到“假 build 属性 + 其它真机属性”的完整清单，再用当前
+/// App 的属性表覆盖一遍兜底。不 spawn 子进程，避免在 pre_app_specialize 阶段阻塞。
+fn build_getprop_state(overrides: &[(String, String)]) -> (Vec<(String, String)>, Vec<u8>) {
+    if overrides.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let mut map: BTreeMap<String, String> = BTreeMap::new();
+    unsafe {
+        if let (Some(foreach_ptr), Some(read_ptr)) = (
+            crate::sys::dlsym_default(c"__system_property_foreach"),
+            crate::sys::dlsym_default(c"__system_property_read_callback"),
+        ) {
+            let foreach_fn: FnPropForeach = core::mem::transmute(foreach_ptr);
+            let read_fn: FnPropRead = core::mem::transmute(read_ptr);
+            let _ = PROP_READ_FN.set(Some(read_fn));
+            foreach_fn(collect_prop_visit, (&mut map as *mut BTreeMap<String, String>).cast());
+        }
+    }
+    for (key, value) in overrides {
+        map.insert(key.clone(), value.clone());
+    }
+    let values: Vec<(String, String)> = map.into_iter().collect();
+    let mut dump = String::new();
+    for (key, value) in &values {
+        dump.push('[');
+        dump.push_str(key);
+        dump.push_str("]: [");
+        dump.push_str(value);
+        dump.push_str("]\n");
+    }
+    (values, dump.into_bytes())
+}
+
+type FnPropReadCallback =
+    unsafe extern "C" fn(cookie: *mut c_void, name: *const c_char, value: *const c_char, serial: u32);
+type FnPropRead = unsafe extern "C" fn(
+    prop_info: *const c_void,
+    callback: FnPropReadCallback,
+    cookie: *mut c_void,
+);
+type FnPropForeach = unsafe extern "C" fn(
+    callback: unsafe extern "C" fn(prop_info: *const c_void, cookie: *mut c_void),
+    cookie: *mut c_void,
+) -> c_int;
+
+static PROP_READ_FN: OnceLock<Option<FnPropRead>> = OnceLock::new();
+
+unsafe extern "C" fn collect_prop_callback(
+    cookie: *mut c_void,
+    name: *const c_char,
+    value: *const c_char,
+    _serial: u32,
+) {
+    if cookie.is_null() || name.is_null() || value.is_null() {
+        return;
+    }
+    let map = unsafe { &mut *(cookie as *mut BTreeMap<String, String>) };
+    let Ok(key) = unsafe { CStr::from_ptr(name) }.to_str() else {
+        return;
+    };
+    let Ok(val) = unsafe { CStr::from_ptr(value) }.to_str() else {
+        return;
+    };
+    map.insert(key.to_string(), val.to_string());
+}
+
+unsafe extern "C" fn collect_prop_visit(prop_info: *const c_void, cookie: *mut c_void) {
+    if prop_info.is_null() || cookie.is_null() {
+        return;
+    }
+    let Some(read_fn) = PROP_READ_FN.get().copied().flatten() else {
+        return;
+    };
+    unsafe { read_fn(prop_info, collect_prop_callback, cookie) };
 }
 
 /// 把电源与外设状态映射成 sysfs 假文件；只提供状态快照，不模拟充放电曲线。
@@ -457,19 +546,178 @@ unsafe extern "C" fn hooked_openat2(
     call_orig(dirfd, pathname, how, size)
 }
 
+// ── getprop 子进程拦截 ─────────────────────────────────────────────────────
+//
+// App 用 Runtime.exec / ProcessBuilder 跑 `getprop` 时，子进程 exec 后会重新映射
+// 真实的 /dev/__properties__，进程内 COW 管不到它。这里在 fork 出来的子进程里
+// 拦截 execv/execve/...：目标若是 getprop，就直接把同一套假属性写到 stdout 后退出，
+// 不真正 exec 真 getprop。这样 getprop 子进程与 libc/反射看到的完全同源，且不影响
+// 其他 App（hook 只装在当前目标 App 进程里）。
+
+unsafe fn is_getprop_name(name: *const c_char) -> bool {
+    if name.is_null() {
+        return false;
+    }
+    let bytes = unsafe { CStr::from_ptr(name) }.to_bytes();
+    let base = bytes.rsplit(|c| *c == b'/').next().unwrap_or(bytes);
+    base == b"getprop"
+}
+
+unsafe fn write_all_fd(fd: c_int, mut data: &[u8]) {
+    while !data.is_empty() {
+        let n = unsafe { libc::write(fd, data.as_ptr().cast::<c_void>(), data.len()) };
+        if n > 0 {
+            data = &data[n as usize..];
+        } else {
+            break;
+        }
+    }
+}
+
+/// 命中 getprop 时在子进程里输出假属性并 `_exit`，永远不返回；未命中返回 None。
+unsafe fn intercept_getprop(
+    path: *const c_char,
+    argv: *const *const c_char,
+) -> Option<c_int> {
+    let cfg = NATIVE_CFG.get()?;
+    if !cfg.need_exec_hook {
+        return None;
+    }
+    let argv0_getprop = if argv.is_null() {
+        false
+    } else {
+        let a0 = unsafe { *argv };
+        !a0.is_null() && unsafe { is_getprop_name(a0) }
+    };
+    if !unsafe { is_getprop_name(path) } && !argv0_getprop {
+        return None;
+    }
+
+    let mut argc = 0usize;
+    if !argv.is_null() {
+        while argc < 64 && !unsafe { *argv.add(argc) }.is_null() {
+            argc += 1;
+        }
+    }
+    if argc <= 1 {
+        unsafe { write_all_fd(1, &cfg.getprop_dump) };
+    } else {
+        for i in 1..argc {
+            let arg = unsafe { *argv.add(i) };
+            if arg.is_null() {
+                break;
+            }
+            let key = unsafe { CStr::from_ptr(arg) }.to_bytes();
+            if key.starts_with(b"-") {
+                continue;
+            }
+            if let Some((_, value)) = cfg
+                .getprop_values
+                .iter()
+                .find(|(k, _)| k.as_bytes() == key)
+            {
+                unsafe {
+                    write_all_fd(1, value.as_bytes());
+                    write_all_fd(1, b"\n");
+                }
+            } else {
+                unsafe { write_all_fd(1, b"\n") };
+            }
+        }
+    }
+    unsafe { libc::_exit(0) };
+}
+
+unsafe extern "C" fn hooked_execv(
+    path: *const c_char,
+    argv: *const *const c_char,
+) -> c_int {
+    if let Some(code) = unsafe { intercept_getprop(path, argv) } {
+        return code;
+    }
+    let orig_ptr = ORIG_EXECV.load(Ordering::Acquire);
+    if !orig_ptr.is_null() {
+        let orig: unsafe extern "C" fn(*const c_char, *const *const c_char) -> c_int =
+            unsafe { core::mem::transmute(orig_ptr) };
+        return unsafe { orig(path, argv) };
+    }
+    unsafe { libc::execv(path, argv) }
+}
+
+unsafe extern "C" fn hooked_execve(
+    path: *const c_char,
+    argv: *const *const c_char,
+    envp: *const *const c_char,
+) -> c_int {
+    if let Some(code) = unsafe { intercept_getprop(path, argv) } {
+        return code;
+    }
+    let orig_ptr = ORIG_EXECVE.load(Ordering::Acquire);
+    if !orig_ptr.is_null() {
+        let orig: unsafe extern "C" fn(
+            *const c_char,
+            *const *const c_char,
+            *const *const c_char,
+        ) -> c_int = unsafe { core::mem::transmute(orig_ptr) };
+        return unsafe { orig(path, argv, envp) };
+    }
+    unsafe { libc::execve(path, argv, envp) }
+}
+
+unsafe extern "C" fn hooked_execvp(
+    file: *const c_char,
+    argv: *const *const c_char,
+) -> c_int {
+    if let Some(code) = unsafe { intercept_getprop(file, argv) } {
+        return code;
+    }
+    let orig_ptr = ORIG_EXECVP.load(Ordering::Acquire);
+    if !orig_ptr.is_null() {
+        let orig: unsafe extern "C" fn(*const c_char, *const *const c_char) -> c_int =
+            unsafe { core::mem::transmute(orig_ptr) };
+        return unsafe { orig(file, argv) };
+    }
+    unsafe { libc::execvp(file, argv) }
+}
+
+unsafe extern "C" fn hooked_execvpe(
+    file: *const c_char,
+    argv: *const *const c_char,
+    envp: *const *const c_char,
+) -> c_int {
+    if let Some(code) = unsafe { intercept_getprop(file, argv) } {
+        return code;
+    }
+    let orig_ptr = ORIG_EXECVPE.load(Ordering::Acquire);
+    if !orig_ptr.is_null() {
+        let orig: unsafe extern "C" fn(
+            *const c_char,
+            *const *const c_char,
+            *const *const c_char,
+        ) -> c_int = unsafe { core::mem::transmute(orig_ptr) };
+        return unsafe { orig(file, argv, envp) };
+    }
+    unsafe { libc::execvp(file, argv) }
+}
+
 #[cfg(all(target_os = "android", target_arch = "aarch64"))]
 unsafe fn patch_fake_stat(buf: *mut libc::stat, bp: &FakeBuildProp, orig_ok: bool) {
     let base = buf.cast::<u8>();
     let size = bp.data.len() as u64;
     if !orig_ok {
-        unsafe {
-            core::ptr::write_bytes(base, 0, 128);
-            core::ptr::write_unaligned(base.add(16) as *mut u32, (libc::S_IFREG | 0o644) as u32);
-            core::ptr::write_unaligned(base.add(20) as *mut u32, 1);
+            unsafe {
+                core::ptr::write_bytes(base, 0, 128);
+                core::ptr::write_unaligned(base.add(16) as *mut u32, (libc::S_IFREG | bp.mode) as u32);
+                core::ptr::write_unaligned(base.add(20) as *mut u32, 1);
+            }
+        } else {
+            // 原始 stat 的属主/组保持 root:root；权限统一成假文件的权限。
+            unsafe {
+                core::ptr::write_unaligned(base.add(16) as *mut u32, (libc::S_IFREG | bp.mode) as u32);
+            }
         }
-    }
-    unsafe {
-        core::ptr::write_unaligned(base.add(48) as *mut u64, size);
+        unsafe {
+            core::ptr::write_unaligned(base.add(48) as *mut u64, size);
         core::ptr::write_unaligned(base.add(56) as *mut u32, 4096);
         core::ptr::write_unaligned(base.add(64) as *mut u64, size.div_ceil(512));
         let mtime = bp.mtime.max(0) as u64;
@@ -1175,6 +1423,20 @@ fn register_plt_hooks_for_unseen(api: &mut ZygiskApi<V4>) -> usize {
                 slots.push((atomic, hook_fn, slot));
             }
         }
+        if cfg.need_exec_hook {
+            for (sym, atomic, hook_fn) in [
+                (c"execv", &ORIG_EXECV, hooked_execv as *const ()),
+                (c"execve", &ORIG_EXECVE, hooked_execve as *const ()),
+                (c"execvp", &ORIG_EXECVP, hooked_execvp as *const ()),
+                (c"execvpe", &ORIG_EXECVPE, hooked_execvpe as *const ()),
+            ] {
+                let mut slot = Box::new(core::ptr::null::<()>());
+                unsafe {
+                    api.plt_hook_register(dev_t_val, ino_t_val, sym, hook_fn, slot.as_mut());
+                }
+                slots.push((atomic, hook_fn, slot));
+            }
+        }
         if cfg.need_getifaddrs {
             let mut slot = Box::new(core::ptr::null::<()>());
             unsafe {
@@ -1257,15 +1519,52 @@ pub(super) fn install(
         .map(|m| format!("{m}\n").into_bytes());
     let meminfo_bytes = hook_cfg.ram_gb.map(build_meminfo);
     let power_files = build_power_files(&hook_cfg.power);
-    let buildprops: Vec<FakeBuildProp> = hook_cfg
+    let mut buildprops: Vec<FakeBuildProp> = hook_cfg
         .fake_buildprops
         .iter()
         .map(|(path, data)| FakeBuildProp {
             path: path.as_bytes().to_vec(),
             data: data.clone(),
             mtime: hook_cfg.build_date_utc.unwrap_or(0),
+            mode: 0o644,
         })
         .collect();
+    // 已 patch 的属性区私有副本：以虚拟文件形式承接 `/dev/__properties__/<ctx>` 的
+    // open/stat/access。mtime 沿用真机属性区文件的时间，权限沿用 0444，避免
+    // Duck 这类直接扫属性区文件的检测器看到“文件被换过”。
+    for (path, data) in &hook_cfg.fake_prop_areas {
+        let mtime = std::fs::metadata(path)
+            .ok()
+            .and_then(|meta| {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    Some(meta.mtime())
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = meta;
+                    None
+                }
+            })
+            .unwrap_or(0);
+        buildprops.push(FakeBuildProp {
+            path: path.as_bytes().to_vec(),
+            data: data.clone(),
+            mtime,
+            mode: 0o444,
+        });
+    }
+    let (getprop_values, getprop_dump) = build_getprop_state(&hook_cfg.prop_values);
+    let need_exec_hook = !getprop_values.is_empty();
+    debug!(
+        "native install: fake files={} (buildprops={}, prop_areas={}) getprop_values={} exec_hook={}",
+        buildprops.len(),
+        hook_cfg.fake_buildprops.len(),
+        hook_cfg.fake_prop_areas.len(),
+        getprop_values.len(),
+        need_exec_hook
+    );
 
     let gpu = if hook_cfg.gpu_renderer.is_some()
         || hook_cfg.gpu_vendor.is_some()
@@ -1311,7 +1610,7 @@ pub(super) fn install(
     let need_sysinfo = hook_cfg.ram_gb.is_some();
     let need_platform_gl = gpu.is_some();
     let need_system_properties = hook_cfg.force_cellular;
-    if !need_vfs && !need_sysinfo && gpu.is_none() && !need_system_properties {
+    if !need_vfs && !need_exec_hook && !need_sysinfo && gpu.is_none() && !need_system_properties {
         return false;
     }
 
@@ -1320,9 +1619,12 @@ pub(super) fn install(
         meminfo_bytes,
         power_files,
         buildprops,
+        getprop_values,
+        getprop_dump,
         ram_gb: hook_cfg.ram_gb,
         gpu,
         need_vfs,
+        need_exec_hook,
         need_sysinfo,
         need_getifaddrs,
         need_platform_gl,

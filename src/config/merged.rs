@@ -384,12 +384,44 @@ impl MergedAppConfig {
         }
 
         if let Some(parts) = parsed {
+            let product = if has_profile_value(&self.product) {
+                self.product.clone().unwrap_or_default()
+            } else if has_profile_value(&self.name) {
+                self.name.clone().unwrap_or_default()
+            } else {
+                parts.product.clone()
+            };
+            let release = if has_profile_value(&self.android_version) {
+                self.android_version.clone().unwrap_or_default()
+            } else {
+                parts.release.clone()
+            };
+            let build_id = if has_profile_value(&self.build_id) {
+                self.build_id.clone().unwrap_or_default()
+            } else {
+                parts.build_id.clone()
+            };
+            let incremental = if has_profile_value(&self.incremental) {
+                self.incremental.clone().unwrap_or_default()
+            } else {
+                parts.incremental.clone()
+            };
+            // stock 设备这两个属性都随模板指纹走：flavor = <product>-<type>，
+            // description = "<flavor> <release> <id> <incremental> <tags>"。
+            // 不派生的话会继续读出真机的 dipper-user / LINEAGE 值。
+            let flavor = format!("{product}-{}", parts.build_type);
+            let description = format!(
+                "{product}-{} {release} {build_id} {incremental} {}",
+                parts.build_type, parts.tags
+            );
             let props = self.custom_props.get_or_insert_with(HashMap::default);
             // 指纹派生键：用户没显式写时才注入，并登记为「派生」（不受 patch-only
             // 门控豁免，理由见 MergedAppConfig::derived_props）。
             for (key, value) in [
                 ("ro.build.type", parts.build_type),
                 ("ro.build.tags", parts.tags),
+                ("ro.build.flavor", flavor),
+                ("ro.build.description", description),
             ] {
                 if !props.contains_key(key) {
                     props.insert(key.to_string(), value);

@@ -174,6 +174,15 @@ fn make_writable(addr: usize, size: usize) {
     }
 }
 
+/// 当前进程已建立的属性区副本快照：`(原始映射起始地址, 副本起始地址, 大小)`。
+/// 供 VFS 层把 `/dev/__properties__/*` 的读取重定向到同一份已改好的私有副本。
+pub(super) fn clone_snapshots() -> Vec<(usize, usize, usize)> {
+    lock(&AREA_CLONES)
+        .iter()
+        .map(|cl| (cl.orig_start, cl.clone_start, cl.size()))
+        .collect()
+}
+
 /// patch 全部完成：尽量 seal 成只读；命名与 mprotect 在部分内核上互相打架，
 /// 最终形态是 `r--p [anon:linker_alloc]` 或退回 `rw-p [anon:linker_alloc]`（stock 同有），
 /// 内核不支持命名时则是无名 `r--p`（与 stock 无名只读区同形）。
