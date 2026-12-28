@@ -112,6 +112,33 @@ index 9eca6a0..96d466c 100644
    should_unmap_zygisk = true;
  
    /* INFO: Restore all ART pages that were stashed by ReZygisk before restoring the JNI hooks. */
+@@ -1318,16 +1351,17 @@ static void rz_app_specialize_pre(struct zygisk_context *ctx) {
+ 
+     struct stat st;
+     if (stat(data_dir, &st) == -1) {
+-      PLOGE("Failed to stat app data directory [%s]", data_dir);
+-
+-      (*ctx->env)->ReleaseStringUTFChars(ctx->env, *ctx->args.app->app_data_dir, data_dir);
+-
+-      return;
++      /* INFO: z-for-m8: system apps such as com.android.webview pass an app_data_dir
++                 that does not exist (/data/user/0/com.android.webview). Bailing out
++                 here skips rezygiskd_get_process_flags() and module loading and
++                 leaves the sandboxed child hung until ActivityManager kills it.
++                 Keep going with the isolated uid instead. */
++      LOGW("z-for-m8: cannot stat app data dir [%s], keeping isolated uid %d", data_dir, uid);
++    } else {
++      uid = st.st_uid;
++      LOGD("Isolated service being related to UID %d, app data dir: %s", uid, data_dir);
+     }
+ 
+-    uid = st.st_uid;
+-    LOGD("Isolated service being related to UID %d, app data dir: %s", uid, data_dir);
+-
+     (*ctx->env)->ReleaseStringUTFChars(ctx->env, *ctx->args.app->app_data_dir, data_dir);
+   }
+ 
+
 diff --git a/loader/src/ptracer/monitor.c b/loader/src/ptracer/monitor.c
 index 8bbeacf..8a7593b 100644
 --- a/loader/src/ptracer/monitor.c
