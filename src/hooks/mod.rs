@@ -2,6 +2,7 @@
 // 自研 Zygisk 改参 hook 总入口（不使用 LSPosed / Xposed）
 
 mod binder;
+mod msa_oaid;
 mod native;
 mod power;
 mod timezone;
@@ -292,6 +293,7 @@ impl HookConfig {
             || self.bluetooth_mac.is_some()
             || self.wifi_mac.is_some()
             || self.ip_address.is_some()
+            || self.oaid.is_some()
             || self.timezone.is_some()
             || (self.latitude.is_some() && self.longitude.is_some())
             || self.ram_gb.is_some()
@@ -319,6 +321,9 @@ pub(crate) fn install(
         active = true;
     }
     if native::install(api, env, &cfg) {
+        active = true;
+    }
+    if msa_oaid::install(env, cfg.oaid.as_deref()) {
         active = true;
     }
     if let Some(ref tz) = cfg.timezone {
