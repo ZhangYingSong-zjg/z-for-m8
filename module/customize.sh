@@ -86,7 +86,8 @@ if [ -f "$MODPATH/farm/farm-agent.sh" ] && [ -f "$MODPATH/farm/spoofctl" ]; then
     cp -f "$MODPATH/farm/spoofctl" "$FARM_DIR/spoofctl"
     [ -f "$MODPATH/farm/oaid-sync" ] && cp -f "$MODPATH/farm/oaid-sync" "$FARM_DIR/oaid-sync"
     [ -f "$MODPATH/farm/submodulectl" ] && cp -f "$MODPATH/farm/submodulectl" "$FARM_DIR/submodulectl"
-    chmod 755 "$FARM_DIR/farm-agent.sh" "$FARM_DIR/spoofctl" "$FARM_DIR/oaid-sync" "$FARM_DIR/submodulectl" 2>/dev/null
+    [ -f "$MODPATH/farm/omk-autoadd.sh" ] && cp -f "$MODPATH/farm/omk-autoadd.sh" "$FARM_DIR/omk-autoadd.sh"
+    chmod 755 "$FARM_DIR/farm-agent.sh" "$FARM_DIR/spoofctl" "$FARM_DIR/oaid-sync" "$FARM_DIR/submodulectl" "$FARM_DIR/omk-autoadd.sh" 2>/dev/null
     tr_print "- 群控代理已部署到: $FARM_DIR" "- Farm agent deployed to: $FARM_DIR"
 fi
 # 子模块开关：首次安装写入默认值，已有配置不覆盖

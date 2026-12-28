@@ -79,6 +79,20 @@ do_read() {
     if [ -n "$fp" ] && kill -0 "$fp" 2>/dev/null; then echo "farm_running=1"; else echo "farm_running=0"; fi
 }
 
+ensure_omk_autoadd() {
+    script="$FARM_DIR/omk-autoadd.sh"
+    [ -f "$script" ] || return 0
+    pid="$(cat /data/adb/z-for-m8/config/omk-autoadd.pid 2>/dev/null)"
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && grep -qa 'omk-autoadd' "/proc/$pid/cmdline" 2>/dev/null; then
+        return 0
+    fi
+    if command -v setsid >/dev/null 2>&1; then
+        setsid sh "$script" </dev/null >/dev/null 2>&1 &
+    else
+        sh "$script" </dev/null >/dev/null 2>&1 &
+    fi
+}
+
 run_action() {
     act="$1"
     [ -n "$act" ] || return 0
@@ -95,6 +109,8 @@ run_action() {
             ;;
         apply_flags)
             [ -f "$FLAGS" ] && . "$FLAGS"
+            : "${OAID_PROVIDER:=1}"
+            : "${OMK_AUTO_ADD:=1}"
             if [ "${OAID_PROVIDER:-1}" = "1" ]; then
                 if [ -f "$MODDIR/oaid-provider.apk" ] && command -v pm >/dev/null 2>&1; then
                     pm path com.uodis.opendevice >/dev/null 2>&1 || pm install -r "$MODDIR/oaid-provider.apk" >/dev/null 2>&1
@@ -104,7 +120,11 @@ run_action() {
             else
                 command -v pm >/dev/null 2>&1 && pm disable-user --user 0 com.uodis.opendevice >/dev/null 2>&1
             fi
-            log "action apply_flags OAID_PROVIDER=${OAID_PROVIDER:-1}"
+            if [ "${OMK_AUTO_ADD:-1}" != "1" ]; then
+                rm -f /data/adb/z-for-m8/config/omk-autoadd.seen /data/adb/z-for-m8/config/omk-autoadd.cur 2>/dev/null
+            fi
+            ensure_omk_autoadd
+            log "action apply_flags OAID_PROVIDER=${OAID_PROVIDER:-1} OMK_AUTO_ADD=${OMK_AUTO_ADD:-1}"
             return 0
             ;;
         sync_oaid)
