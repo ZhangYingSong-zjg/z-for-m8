@@ -3387,34 +3387,34 @@ fn init_service_manager_list_code(env: &mut EnvUnowned) {
         .resolve::<ThrowRuntimeExAndDefault>();
 }
 
-fn audio_get_obj<'local>(
-    jenv: &mut Env<'local>,
-    obj: &JObject<'local>,
-    name: &JNIStr,
-    sig: &JNIStr,
-) -> Option<JObject<'local>> {
-    match jenv.call_method(obj, name, sig, &[]) {
-        Ok(v) => v.l().ok(),
-        Err(_) => {
-            jenv.exception_clear();
-            None
+macro_rules! audio_get_obj {
+    ($jenv:expr, $obj:expr, $name:literal, $sig:literal) => {{
+        match $jenv.call_method($obj, jni_str!($name), jni_sig!($sig), &[]) {
+            Ok(v) => match v.l() {
+                Ok(o) if !o.is_null() => Some(o),
+                _ => {
+                    $jenv.exception_clear();
+                    None
+                }
+            },
+            Err(_) => {
+                $jenv.exception_clear();
+                None
+            }
         }
-    }
+    }};
 }
 
-fn audio_get_int<'local>(
-    jenv: &mut Env<'local>,
-    obj: &JObject<'local>,
-    name: &JNIStr,
-    sig: &JNIStr,
-) -> Option<i32> {
-    match jenv.call_method(obj, name, sig, &[]) {
-        Ok(v) => v.i().ok(),
-        Err(_) => {
-            jenv.exception_clear();
-            None
+macro_rules! audio_get_int {
+    ($jenv:expr, $obj:expr, $name:literal, $sig:literal) => {{
+        match $jenv.call_method($obj, jni_str!($name), jni_sig!($sig), &[]) {
+            Ok(v) => v.i().ok(),
+            Err(_) => {
+                $jenv.exception_clear();
+                None
+            }
         }
-    }
+    }};
 }
 
 /// 按配置改写 AudioManager.listAudioDevicePorts 填充的端口列表：
@@ -3449,8 +3449,8 @@ fn patch_audio_ports(jenv: &mut Env, list: &JObject, mode: super::power::Headset
                 continue;
             }
         };
-        let role = audio_get_int(jenv, &port, jni_str!("role"), jni_sig!("()I")).unwrap_or(-1);
-        let ty = audio_get_int(jenv, &port, jni_str!("type"), jni_sig!("()I")).unwrap_or(-1);
+        let role = audio_get_int!(jenv, &port, "role", "()I").unwrap_or(-1);
+        let ty = audio_get_int!(jenv, &port, "type", "()I").unwrap_or(-1);
         items.push((role, ty));
     }
     let is_wired = |ty: i32| ty == 4 || ty == 8; // OUT_WIRED_HEADSET / OUT_WIRED_HEADPHONES
@@ -3476,55 +3476,25 @@ fn patch_audio_ports(jenv: &mut Env, list: &JObject, mode: super::power::Headset
                 return;
             }
         };
-        let Some(handle) = audio_get_obj(
-            jenv,
-            &tpl,
-            jni_str!("handle"),
-            jni_sig!("()Landroid/media/AudioHandle;"),
-        ) else {
+        let Some(handle) = audio_get_obj!(jenv, &tpl, "handle", "()Landroid/media/AudioHandle;") else {
             return;
         };
-        let Some(name) = audio_get_obj(
-            jenv,
-            &tpl,
-            jni_str!("name"),
-            jni_sig!("()Ljava/lang/String;"),
-        ) else {
+        let Some(name) = audio_get_obj!(jenv, &tpl, "name", "()Ljava/lang/String;") else {
             return;
         };
-        let Some(sampling) = audio_get_obj(
-            jenv,
-            &tpl,
-            jni_str!("samplingRates"),
-            jni_sig!("()[I"),
-        ) else {
+        let Some(sampling) = audio_get_obj!(jenv, &tpl, "samplingRates", "()[I") else {
             return;
         };
-        let Some(chan_masks) = audio_get_obj(
-            jenv,
-            &tpl,
-            jni_str!("channelMasks"),
-            jni_sig!("()[I"),
-        ) else {
+        let Some(chan_masks) = audio_get_obj!(jenv, &tpl, "channelMasks", "()[I") else {
             return;
         };
-        let Some(chan_idx) = audio_get_obj(
-            jenv,
-            &tpl,
-            jni_str!("channelIndexMasks"),
-            jni_sig!("()[I"),
-        ) else {
+        let Some(chan_idx) = audio_get_obj!(jenv, &tpl, "channelIndexMasks", "()[I") else {
             return;
         };
-        let Some(formats) = audio_get_obj(jenv, &tpl, jni_str!("formats"), jni_sig!("()[I")) else {
+        let Some(formats) = audio_get_obj!(jenv, &tpl, "formats", "()[I") else {
             return;
         };
-        let Some(gains) = audio_get_obj(
-            jenv,
-            &tpl,
-            jni_str!("gains"),
-            jni_sig!("()[Landroid/media/AudioGain;"),
-        ) else {
+        let Some(gains) = audio_get_obj!(jenv, &tpl, "gains", "()[Landroid/media/AudioGain;") else {
             return;
         };
         let Ok(addr) = jenv.new_string("") else {
