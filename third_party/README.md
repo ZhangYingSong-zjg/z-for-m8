@@ -23,6 +23,6 @@
   - `bh_linker_is_support_dl_init_fini_monitor()` 固定返回 `false`，统一走 ByteHook 自带的 `bh_dl_monitor`：GOT hook `libdl.so` 的 `__loader_dlopen` / `__loader_android_dlopen_ext`，dlopen 返回后刷新 ELF 缓存并给新库补挂 hook；
   - `bh_linker_init()` 在 Android 8.0+ 直接返回成功，不读取 linker 内部符号或 `g_dl_mutex`；
   - arm64 的 `bh_linker_is_mutex_compatible()` 返回 `true`、`bh_linker_is_in_lock()` 返回 `false`，不再按 arm32 的 `pthread_mutex_t` 内部布局读取 `g_dl_mutex`。
-- `bh_cfi.c`：`bh_cfi_disable_slowpath()` 在符号未取到时先主动调一次 `bh_cfi_ctor()`，不依赖静态库 `.init_array` 构造函数的执行时机。
+- `bh_cfi.c`：`bh_cfi_disable_slowpath()` 在符号未取到时先主动调一次 `bh_cfi_ctor()`，不依赖静态库 `.init_array` 构造函数的执行时机；写完 `ret` 指令后把 `libdl.so` 对应页从 `RWX` 恢复为 `R-X`，避免留下可写可执行映射（Duck 会报高危）。
 
 升级 ByteHook 时需要重新应用上述修改，或改为上游已支持的静态注入监控方案。

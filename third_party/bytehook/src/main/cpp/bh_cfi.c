@@ -76,6 +76,11 @@ int bh_cfi_disable_slowpath(void) {
 
   __builtin___clear_cache(start, (void *)((size_t)end + sizeof(uint32_t)));
 
+  // ZFM: 补丁写完立刻把 libdl .text 恢复成只读可执行，别留着 RWX 映射（检测器会直接报高危）。
+  if (0 != bh_util_set_protect(start, (void *)((uintptr_t)end + sizeof(uint32_t)),
+                               PROT_READ | PROT_EXEC))
+    return -1;
+
   return 0;
 }
 
