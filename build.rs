@@ -90,10 +90,10 @@ fn build_native_hook_libs() {
         _ => return,
     };
 
-    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let sh_root = manifest_dir.join("third_party/shadowhook/src/main/cpp");
     let bh_root = manifest_dir.join("third_party/bytehook/src/main/cpp");
-    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
 
     let common_flags = |build: &mut cc::Build| {
         build
