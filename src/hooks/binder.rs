@@ -171,6 +171,9 @@ enum MethodAction {
 static BINDER_CFG: OnceLock<BinderConfig> = OnceLock::new();
 static ORIG_TRANSACT_NATIVE: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static ORIG_LIST_AUDIO_PORTS: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+static ORIG_PARCEL_READ_INT: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+static ORIG_PARCEL_READ_STRING16: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+static ORIG_PARCEL_READ_STRING8: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static PROXY_CACHE: OnceLock<Mutex<HashMap<(i64, i32), ServiceKind>>> = OnceLock::new();
 static TX_CACHE: OnceLock<Mutex<HashMap<(u8, i32), MethodAction>>> = OnceLock::new();
 static CALL_TX_CODE: OnceLock<i32> = OnceLock::new();
@@ -182,6 +185,8 @@ static BINDER_CALL_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::Atom
 
 thread_local! {
     static IN_HOOK: Cell<bool> = const { Cell::new(false) };
+    /// 实时电池广播的 Parcel 读取状态：bits0-15 剩余步数，bits16-23 阶段，bits24-31 键编号。
+    static BATT_PARCEL_STATE: Cell<u32> = const { Cell::new(0) };
 }
 
 struct ReentrancyGuard;
@@ -3587,6 +3592,179 @@ fn patch_audio_ports(jenv: &mut Env, list: &JObject, mode: super::power::Headset
     }
 }
 
+fn bp_battery_enabled() -> bool {
+    BINDER_CFG.get().is_some_and(|cfg| {
+        cfg.power.battery_level.is_some()
+            || cfg.power.battery_temp_decic.is_some()
+            || cfg.power.charging.is_some()
+    })
+}
+
+fn bp_pack(rem: u16, stage: u8, key: u8) -> u32 {
+    u32::from(rem) | (u32::from(stage) << 16) | (u32::from(key) << 24)
+}
+
+fn bp_unpack(v: u32) -> (u16, u8, u8) {
+    ((v & 0xffff) as u16, ((v >> 16) & 0xff) as u8, (v >> 24) as u8)
+}
+
+fn bp_key_id(s: &str) -> u8 {
+    match s {
+        "level" => 1,
+        "scale" => 2,
+        "status" => 3,
+        "plugged" => 4,
+        "temperature" => 5,
+        "voltage" => 6,
+        "charge_counter" => 7,
+        _ => 0,
+    }
+}
+
+fn bp_fake_int(key: u8) -> Option<jint> {
+    let cfg = BINDER_CFG.get()?;
+    let p = &cfg.power;
+    match key {
+        1 => p.battery_level.map(i32::from),
+        2 => p.battery_level.map(|_| 100),
+        3 => p.charging.map(|c| c.status()),
+        4 => p.charging.map(|c| c.plugged()),
+        5 => p.battery_temp_decic,
+        6 => p.battery_level.map(|l| 3800 + i32::from(l) * 4),
+        7 => p
+            .battery_level
+            .map(|l| (i32::from(l) * 4_500_000 / 100).max(0)),
+        _ => None,
+    }
+}
+
+fn bp_note_string(s: &str) {
+    if !bp_battery_enabled() {
+        return;
+    }
+    BATT_PARCEL_STATE.with(|c| {
+        if s == "android.intent.action.BATTERY_CHANGED" {
+            c.set(bp_pack(160, 0, 0));
+            return;
+        }
+        let (rem, stage, key) = bp_unpack(c.get());
+        if rem == 0 {
+            return;
+        }
+        let rem = rem - 1;
+        if stage == 0 {
+            let k = bp_key_id(s);
+            if k != 0 {
+                c.set(bp_pack(rem, 1, k));
+            } else {
+                c.set(bp_pack(rem, 0, 0));
+            }
+        } else if stage == 2 {
+            // 期望 int 值却读到了字符串，说明上一个键不是 int 值，状态复位。
+            c.set(bp_pack(rem, 0, 0));
+        } else {
+            c.set(bp_pack(rem, stage, key));
+        }
+    });
+}
+
+fn bp_note_int(orig: jint) -> jint {
+    if !bp_battery_enabled() {
+        return orig;
+    }
+    BATT_PARCEL_STATE.with(|c| {
+        let (rem, stage, key) = bp_unpack(c.get());
+        if rem == 0 {
+            return orig;
+        }
+        let rem = rem - 1;
+        let mut out = orig;
+        match stage {
+            1 => {
+                // 键后面的第一个 int 是 value 类型码（VAL_INTEGER 等），不能动。
+                c.set(bp_pack(rem, 2, key));
+            }
+            2 => {
+                if let Some(v) = bp_fake_int(key) {
+                    out = v;
+                }
+                c.set(bp_pack(rem, 0, 0));
+            }
+            _ => {
+                c.set(bp_pack(rem, stage, key));
+            }
+        }
+        out
+    })
+}
+
+type ParcelReadIntFn = unsafe extern "C" fn(*mut c_void, jobject, i64) -> jint;
+type ParcelReadStringFn = unsafe extern "C" fn(*mut c_void, jobject, i64) -> jobject;
+
+unsafe extern "C" fn hooked_parcel_read_int(
+    raw_env: *mut *const jni::sys::JNINativeInterface_,
+    _cls: jobject,
+    ptr: i64,
+) -> jint {
+    let ptr_orig = ORIG_PARCEL_READ_INT.load(Ordering::Acquire);
+    if ptr_orig.is_null() {
+        return 0;
+    }
+    let orig: ParcelReadIntFn = unsafe { core::mem::transmute(ptr_orig) };
+    let v = unsafe { orig(raw_env as *mut c_void, _cls, ptr) };
+    bp_note_int(v)
+}
+
+unsafe fn hooked_parcel_read_string_impl(
+    raw_env: *mut *const jni::sys::JNINativeInterface_,
+    cls: jobject,
+    ptr: i64,
+    which: u8,
+) -> jobject {
+    let ptr_orig = if which == 16 {
+        ORIG_PARCEL_READ_STRING16.load(Ordering::Acquire)
+    } else {
+        ORIG_PARCEL_READ_STRING8.load(Ordering::Acquire)
+    };
+    if ptr_orig.is_null() {
+        return core::ptr::null_mut();
+    }
+    let orig: ParcelReadStringFn = unsafe { core::mem::transmute(ptr_orig) };
+    let ret = unsafe { orig(raw_env as *mut c_void, cls, ptr) };
+    if ret.is_null() || !bp_battery_enabled() {
+        return ret;
+    }
+    let mut unowned = unsafe { EnvUnowned::from_raw(raw_env) };
+    let _ = unowned
+        .with_env(|jenv| -> Result<(), jni::errors::Error> {
+            let js = unsafe { JString::from_raw(jenv, ret) };
+            if let Ok(s) = js.try_to_string(jenv) {
+                bp_note_string(&s);
+            } else {
+                jenv.exception_clear();
+            }
+            Ok(())
+        })
+        .resolve::<ThrowRuntimeExAndDefault>();
+    ret
+}
+
+unsafe extern "C" fn hooked_parcel_read_string16(
+    raw_env: *mut *const jni::sys::JNINativeInterface_,
+    cls: jobject,
+    ptr: i64,
+) -> jobject {
+    unsafe { hooked_parcel_read_string_impl(raw_env, cls, ptr, 16) }
+}
+
+unsafe extern "C" fn hooked_parcel_read_string8(
+    raw_env: *mut *const jni::sys::JNINativeInterface_,
+    cls: jobject,
+    ptr: i64,
+) -> jobject {
+    unsafe { hooked_parcel_read_string_impl(raw_env, cls, ptr, 8) }
+}
+
 type ListAudioPortsFn = unsafe extern "C" fn(*mut c_void, jobject, jobject, jobject) -> jint;
 
 unsafe extern "C" fn hooked_list_audio_device_ports(
@@ -3707,6 +3885,48 @@ pub(super) fn install(
         {
             ORIG_LIST_AUDIO_PORTS.store(audio_methods[0].fnPtr, Ordering::Release);
             info!("Installed AudioSystem.listAudioPorts hook");
+        }
+    }
+
+    let want_parcel = hook_cfg.power.battery_level.is_some()
+        || hook_cfg.power.battery_temp_decic.is_some()
+        || hook_cfg.power.charging.is_some();
+    if want_parcel {
+        let mut parcel_methods = [
+            JNINativeMethod {
+                name: c"nativeReadInt".as_ptr() as *mut c_char,
+                signature: c"(J)I".as_ptr() as *mut c_char,
+                fnPtr: hooked_parcel_read_int as *mut c_void,
+            },
+            JNINativeMethod {
+                name: c"nativeReadString16".as_ptr() as *mut c_char,
+                signature: c"(J)Ljava/lang/String;".as_ptr() as *mut c_char,
+                fnPtr: hooked_parcel_read_string16 as *mut c_void,
+            },
+            JNINativeMethod {
+                name: c"nativeReadString8".as_ptr() as *mut c_char,
+                signature: c"(J)Ljava/lang/String;".as_ptr() as *mut c_char,
+                fnPtr: hooked_parcel_read_string8 as *mut c_void,
+            },
+        ];
+        let parcel_env = unsafe { EnvUnowned::from_raw(env.as_raw()) };
+        unsafe {
+            api.hook_jni_native_methods(parcel_env, jni_str!("android/os/Parcel"), &mut parcel_methods);
+        }
+        if !parcel_methods[0].fnPtr.is_null()
+            && parcel_methods[0].fnPtr != (hooked_parcel_read_int as *mut c_void)
+        {
+            ORIG_PARCEL_READ_INT.store(parcel_methods[0].fnPtr, Ordering::Release);
+        }
+        if !parcel_methods[1].fnPtr.is_null()
+            && parcel_methods[1].fnPtr != (hooked_parcel_read_string16 as *mut c_void)
+        {
+            ORIG_PARCEL_READ_STRING16.store(parcel_methods[1].fnPtr, Ordering::Release);
+        }
+        if !parcel_methods[2].fnPtr.is_null()
+            && parcel_methods[2].fnPtr != (hooked_parcel_read_string8 as *mut c_void)
+        {
+            ORIG_PARCEL_READ_STRING8.store(parcel_methods[2].fnPtr, Ordering::Release);
         }
     }
 
