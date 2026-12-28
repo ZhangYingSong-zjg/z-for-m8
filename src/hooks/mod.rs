@@ -369,8 +369,10 @@ pub(crate) fn install_rom_hide(api: &mut ZygiskApi<V4>, env: &mut EnvUnowned) ->
     active
 }
 
-/// 在 post_app_specialize 调用：补扫后加载的 .so，并再次应用时区。
+/// 在 post_app_specialize 调用：补扫后加载的 .so，再次应用时区；
+/// 对配置了 oaid 的 App，此时才真正启动 MSA OAID 兜底轮询线程（zygote 状态下 ART 拒绝 Attach）。
 pub(crate) fn post_specialize(api: &mut ZygiskApi<V4>, env: &mut EnvUnowned) {
+    msa_oaid::start(env);
     timezone::reapply(env);
     native::refresh_late_plt_hooks(api);
 }

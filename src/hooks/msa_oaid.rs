@@ -6,15 +6,18 @@
 // `com.android.id.impl.IdProviderImpl`（LineageOS 没有）→ ClassNotFoundException →
 // isSupported()==false → OAID 拿不到（空值/全 0 固定值）。
 //
-// 做法：App 进程启动时（pre_app_specialize）起一个短命轮询线程，等它主线程的
-// ContextClassLoader 换成 App 自己的 PathClassLoader 后，用这个 loader 载入
-// IdentifierManager，再用 JNI RegisterNatives 把 isSupported / getOAID / getVAID /
-// getAAID / getUDID 这几个 native 方法替换成返回配置值的实现。所有改动只存在于当前
-// App 进程的内存里，其他 App 不受影响。
+// 做法：pre_app_specialize 里只记下配置值；等 post_app_specialize（进程已完成
+// specialization，ART 才允许新线程 AttachCurrentThread —— 之前在 zygote 状态下
+// Attach 会被 ART 拒绝并打 "Attempt to attach a thread in the zygote"）再起一个短命
+// 轮询线程，等主线程的 ContextClassLoader 换成 App 自己的 PathClassLoader 后，用这个
+// loader 载入 IdentifierManager，再用 JNI RegisterNatives 把 isSupported / getOAID /
+// getVAID / getAAID / getUDID 这几个 native 方法替换成返回配置值的实现。所有改动只存在
+// 于当前 App 进程的内存里，其他 App 不受影响。
 
 use std::ffi::{c_char, c_void, CString};
 use std::ptr;
 use std::sync::RwLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use jni::EnvUnowned;
@@ -46,6 +49,9 @@ struct OaidSet {
 }
 
 static OAID_VALUES: RwLock<Option<OaidSet>> = RwLock::new(None);
+/// pre_app_specialize 里标记「本进程配置了 oaid」，等 post_app_specialize 再真正起线程。
+static OAID_PENDING: AtomicBool = AtomicBool::new(false);
+static OAID_STARTED: AtomicBool = AtomicBool::new(false);
 
 const TARGET_CLASS: &str = "com.bun.miitmdid.provider.xiaomi.IdentifierManager";
 
@@ -351,11 +357,23 @@ unsafe fn try_hook(env: *mut jni_sys::JNIEnv, baseline: &mut Option<jni_sys::job
 
 fn poll_thread(vm: *mut jni_sys::JavaVM) {
     let mut penv: *mut c_void = ptr::null_mut();
-    let rc = unsafe {
-        let inv = &**vm;
-        (inv.v1_2.AttachCurrentThread)(vm, &mut penv, ptr::null_mut())
-    };
-    if rc != 0 || penv.is_null() {
+    let mut rc: jni_sys::jint = 0;
+    let mut attached = false;
+    for _ in 1..=40 {
+        let mut cur: *mut c_void = ptr::null_mut();
+        rc = unsafe {
+            let inv = &**vm;
+            (inv.v1_2.AttachCurrentThread)(vm, &mut cur, ptr::null_mut())
+        };
+        if rc == 0 && !cur.is_null() {
+            penv = cur;
+            attached = true;
+            break;
+        }
+        // 万一调用时进程还没走出 zygote 状态，隔 25ms 再试（最多约 1 秒）
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    if !attached {
         alog(&format!("AttachCurrentThread failed rc={rc}"));
         return;
     }
@@ -408,9 +426,10 @@ fn poll_thread(vm: *mut jni_sys::JavaVM) {
     }
 }
 
-/// 在 pre_app_specialize 调用：配置了 oaid 的 App 进程启动 OAID 兜底钩子。
+/// 在 pre_app_specialize 调用：记下本进程的 oaid 配置，标记待启动。
+/// 真正起轮询线程要等 post_app_specialize（zygote 状态下 ART 不允许 AttachCurrentThread）。
 /// 返回 true 表示钩子已安排（模块需要保持常驻）。
-pub(super) fn install(env: &mut EnvUnowned, oaid: Option<&str>) -> bool {
+pub(super) fn install(_env: &mut EnvUnowned, oaid: Option<&str>) -> bool {
     let Some(oaid) = oaid.map(str::trim).filter(|s| !s.is_empty()) else {
         return false;
     };
@@ -427,10 +446,24 @@ pub(super) fn install(env: &mut EnvUnowned, oaid: Option<&str>) -> bool {
         });
     }
 
+    OAID_PENDING.store(true, Ordering::Release);
+    alog(&format!("install requested: oaid={oaid}"));
+    true
+}
+
+/// 在 post_app_specialize 调用：进程已完成 specialization（ART 的 zygote 标志已清掉），
+/// 这时起轮询线程才能成功 AttachCurrentThread。
+pub(super) fn start(env: &mut EnvUnowned) {
+    if !OAID_PENDING.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    if OAID_STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
     let raw_env = env.as_raw();
     if raw_env.is_null() {
-        alog("raw env null");
-        return false;
+        alog("post: raw env null");
+        return;
     }
     let mut vm: *mut jni_sys::JavaVM = ptr::null_mut();
     let rc = unsafe {
@@ -438,11 +471,9 @@ pub(super) fn install(env: &mut EnvUnowned, oaid: Option<&str>) -> bool {
         (iface.v1_2.GetJavaVM)(raw_env, &mut vm)
     };
     if rc != 0 || vm.is_null() {
-        alog(&format!("GetJavaVM failed rc={rc}"));
-        return false;
+        alog(&format!("post: GetJavaVM failed rc={rc}"));
+        return;
     }
-    alog(&format!("install requested: oaid={oaid}"));
-
     let vm_addr = vm as usize;
     let spawned = std::thread::Builder::new()
         .name("zfm-msa-oaid".to_string())
@@ -450,8 +481,8 @@ pub(super) fn install(env: &mut EnvUnowned, oaid: Option<&str>) -> bool {
             poll_thread(vm_addr as *mut jni_sys::JavaVM);
         });
     if let Err(e) = spawned {
-        alog(&format!("spawn poll thread failed: {e}"));
-        return false;
+        alog(&format!("post: spawn poll thread failed: {e}"));
+        return;
     }
-    true
+    alog("post: poll thread spawned");
 }
