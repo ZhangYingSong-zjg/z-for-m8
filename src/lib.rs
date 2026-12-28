@@ -78,20 +78,6 @@ struct MyModule;
 /// Zygisk Next 的 pre_app_specialize 在独立 app 子进程里执行，静态量不会污染其他 App。
 static KEEP_RESIDENT: AtomicBool = AtomicBool::new(false);
 
-/// 读 loader 传进来的 `is_child_zygote`。ReZygisk 的 `app_specialize_args_v5` 里它是
-/// `jboolean *`（1 字节），但 zygisk-api-rs 把字段标成了 `&jint`（4 字节）；只取最低字节，
-/// 免得把栈上相邻字节的垃圾读成 true。
-fn is_child_zygote(args: &<V4 as ZygiskRaw>::AppSpecializeArgs) -> bool {
-    match args.is_child_zygote {
-        Some(v) => {
-            let p = (v as *const _) as *const u8;
-            // SAFETY: v 指向 JNI wrapper 栈上的 jboolean 参数，至少 1 字节有效。
-            unsafe { *p != 0 }
-        }
-        None => false,
-    }
-}
-
 impl ZygiskModule for MyModule {
     type Api = V4;
 
@@ -118,13 +104,8 @@ impl ZygiskModule for MyModule {
         &self,
         mut api: ZygiskApi<V4>,
         mut env: EnvUnowned,
-        args: &<V4 as ZygiskRaw>::AppSpecializeArgs,
+        _args: &<V4 as ZygiskRaw>::AppSpecializeArgs,
     ) {
-        // child zygote（webview_zygote / app_zygote）：pre 里已经决定保留模块库、不装任何
-        // hook，这里既不能跑 hooks::post_specialize，也不能设 DlCloseModuleLibrary。
-        if is_child_zygote(args) {
-            return;
-        }
         if KEEP_RESIDENT.load(Ordering::Acquire) {
             hooks::post_specialize(&mut api, &mut env);
             // 安装了 Binder / PLT / JNI hook 的进程必须保留模块 .so，否则 hook 回调会跳空。
@@ -169,15 +150,6 @@ impl MyModule {
         env: &mut EnvUnowned,
         args: &mut <V4 as ZygiskRaw>::AppSpecializeArgs,
     ) -> anyhow::Result<()> {
-        // child zygote（webview_zygote / app_zygote 这类给别的进程当 zygote 的长驻进程）：
-        // 它之后还会 fork 沙箱子进程，子进程进 pre 阶段时要用模块入口指针调 on_load。
-        // 如果这里照常 DlCloseModuleLibrary，模块库被 unmap、zygisk_modules 数组却还留着入口
-        // 指针，之后每个 fork 出来的子进程一进 pre 就跳到已卸载地址 SIGSEGV（WebView 沙箱
-        // 起不来 = 作业帮 H5 板块没网）。所以 child zygote 只保留模块库，不装 hook、也不卸。
-        if is_child_zygote(args) {
-            return Ok(());
-        }
-
         let package_name = Self::extract_package_name(env, args)?;
         let user_id = Self::extract_android_user_id(args);
         let package_with_user = format!("{package_name}@{user_id}");

@@ -25,7 +25,7 @@ index aa2136a..6967a5d 100644
  
      return;
 diff --git a/loader/src/injector/hook.c b/loader/src/injector/hook.c
-index 9eca6a0..6029331 100644
+index 9eca6a0..220ecb3 100644
 --- a/loader/src/injector/hook.c
 +++ b/loader/src/injector/hook.c
 @@ -244,6 +244,25 @@ struct FileDescriptorInfo {
@@ -95,51 +95,28 @@ index 9eca6a0..6029331 100644
      };
      if (!maps->maps[maps->length - 1].path) {
        LOGE("Failed to duplicate path for ReZygisk");
-@@ -1260,6 +1293,16 @@ static void rz_run_modules_pre(struct zygisk_context *ctx) {
- static void rz_run_modules_post(struct zygisk_context *ctx) {
-   FLAG_SET(ctx, POST_SPECIALIZE);
+@@ -1291,6 +1324,20 @@ static void rz_run_modules_post(struct zygisk_context *ctx) {
+ static void rz_app_specialize_pre(struct zygisk_context *ctx) {
+   FLAG_SET(ctx, APP_SPECIALIZE);
  
-+  /* INFO: z-for-m8: a child zygote (webview_zygote, app_zygote) keeps running as a
-+             zygote server and forks more processes later. Those forks call
-+             zygisk_modules[i].zygisk_module_entry from rz_run_modules_pre in the
-+             child. If the module library were unloaded here, the entry pointer in
-+             zygisk_modules[] would stay non-NULL (rz_cleanup keeps the array for
-+             child zygotes) and every later fork would jump into an unmapped page
-+             and SIGSEGV. Never unload module libraries in a child zygote. */
-+  bool child_zygote = (FLAG_GET(ctx, APP_FORK_AND_SPECIALIZE) || FLAG_GET(ctx, APP_SPECIALIZE)) &&
-+                      ctx->args.app->is_child_zygote && *ctx->args.app->is_child_zygote;
++  /* INFO: z-for-m8: a child zygote (webview_zygote, app_zygote) is not an app
++             process: it is a long-lived zygote server that keeps forking more
++             processes. It must stay in exactly the state it inherited from its
++             parent zygote, so do not run any module callbacks for it: no
++             on_load, no pre/post app specialize, no DlClose handling and no
++             load state changes (rz_cleanup also bails out early for child
++             zygotes). The processes it forks later inherit a fully intact
++             module array and csoloader state and run the normal app path. */
++  if (ctx->args.app->is_child_zygote && *ctx->args.app->is_child_zygote) {
++    LOGI("z-for-m8: child zygote (uid=%d), skipping module callbacks", *ctx->args.app->uid);
 +
-   size_t modules_unloaded = 0;
-   for (size_t i = 0; i < zygisk_module_length; i++) {
-     struct rezygisk_module *m = &zygisk_modules[i];
-@@ -1267,7 +1310,26 @@ static void rz_run_modules_post(struct zygisk_context *ctx) {
-     if (FLAG_GET(ctx, APP_SPECIALIZE)) rz_module_call_post_app_specialize(m, ctx->args.app);
-     else if (FLAG_GET(ctx, SERVER_FORK_AND_SPECIALIZE)) rz_module_call_post_server_specialize(m, ctx->args.server);
- 
-+    if (m->unload && child_zygote) {
-+      LOGW("z-for-m8: child zygote, refusing to unload module library");
++    return;
++  }
 +
-+      m->unload = false;
-+    }
-+
-     if (!m->unload) {
-+      /* INFO: z-for-m8: in a child zygote do NOT csoloader_abandon() the module
-+                 (it zeroes m->lib while the library stays mapped). Forked
-+                 descendants inherit that zeroed state, and if one of them later
-+                 requests DlCloseModuleLibrary, rz_run_modules_post calls
-+                 csoloader_unload(&m->lib) -> linker_destroy() on a zeroed linker
-+                 and dereferences NULL. Keep the loader state fully intact in
-+                 child zygotes so descendants can still unload cleanly. */
-+      if (child_zygote) {
-+        LOGD("z-for-m8: child zygote, keeping module library state intact");
-+
-+        continue;
-+      }
-+
-       LOGD("Abandoning module library at %p", &m->lib);
- 
-       csoloader_abandon(&m->lib);
-@@ -1318,16 +1380,17 @@ static void rz_app_specialize_pre(struct zygisk_context *ctx) {
+   /* INFO: Isolated services have different UIDs than the main apps. Because
+               numerous root implementations base themselves in the UID of the
+               app, we need to ensure that the UID sent to ReZygiskd to search
+@@ -1318,16 +1365,17 @@ static void rz_app_specialize_pre(struct zygisk_context *ctx) {
  
      struct stat st;
      if (stat(data_dir, &st) == -1) {
@@ -165,14 +142,30 @@ index 9eca6a0..6029331 100644
      (*ctx->env)->ReleaseStringUTFChars(ctx->env, *ctx->args.app->app_data_dir, data_dir);
    }
  
-@@ -1480,6 +1543,16 @@ static void rz_cleanup(struct zygisk_context *ctx) {
+@@ -1401,7 +1449,10 @@ static void rz_app_specialize_pre(struct zygisk_context *ctx) {
+ }
+ 
+ static void rz_app_specialize_post(struct zygisk_context *ctx) {
+-  rz_run_modules_post(ctx);
++  /* INFO: z-for-m8: child zygotes never ran module callbacks in pre (see
++             rz_app_specialize_pre), so there is nothing to post for them. */
++  if (!(ctx->args.app->is_child_zygote && *ctx->args.app->is_child_zygote))
++    rz_run_modules_post(ctx);
+ 
+   /* INFO: Allow the process name string to be released */
+   (*ctx->env)->ReleaseStringUTFChars(ctx->env, *ctx->args.app->nice_name, ctx->process);
+@@ -1480,6 +1531,20 @@ static void rz_cleanup(struct zygisk_context *ctx) {
  
    if (!is_zygote_child(ctx)) return;
  
-+  /* INFO: z-for-m8: a child zygote (e.g. an app's zygotePreloadName process) is
-+             itself a long-lived zygote server. Do NOT restore PLT hooks or unload
-+             libzygisk there, otherwise its later forks hit the original
-+             FileDescriptorInfo::ReopenOrDetach and abort when SuSFS hides a path. */
++  /* INFO: z-for-m8: a child zygote (webview_zygote, an app's zygotePreloadName
++             process, ...) is itself a long-lived zygote server. Module callbacks
++             were skipped for it (see rz_app_specialize_pre), so its module state
++             is still exactly what it inherited from the parent zygote. Do NOT
++             restore PLT hooks, strip the module array or unload libzygisk here:
++             its later forks need the inherited state intact (and would otherwise
++             hit the original FileDescriptorInfo::ReopenOrDetach and abort when
++             SuSFS hides a path). */
 +  if ((FLAG_GET(ctx, APP_FORK_AND_SPECIALIZE) || FLAG_GET(ctx, APP_SPECIALIZE)) && ctx->args.app->is_child_zygote && *ctx->args.app->is_child_zygote) {
 +    LOGI("z-for-m8: child zygote (uid=%d), keeping zygisk hooks loaded", *ctx->args.app->uid);
 +
@@ -182,7 +175,17 @@ index 9eca6a0..6029331 100644
    should_unmap_zygisk = true;
  
    /* INFO: Restore all ART pages that were stashed by ReZygisk before restoring the JNI hooks. */
-
+@@ -1529,6 +1594,10 @@ static void rz_cleanup(struct zygisk_context *ctx) {
+     memset(&zygisk_modules[i], 0, sizeof(zygisk_modules[i]));
+   }
+ 
++  /* INFO: z-for-m8: keep the count consistent with the zeroed array so a later
++             specialize in this process never walks stale module entries. */
++  zygisk_module_length = 0;
++
+   enable_unloader = true;
+   pthread_mutex_destroy(&ctx->hook_info_lock);
+ }
 diff --git a/loader/src/ptracer/monitor.c b/loader/src/ptracer/monitor.c
 index 8bbeacf..8a7593b 100644
 --- a/loader/src/ptracer/monitor.c
