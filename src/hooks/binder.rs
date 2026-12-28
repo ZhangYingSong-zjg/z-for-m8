@@ -186,6 +186,10 @@ static BINDER_CALL_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::Atom
 /// bits0-15 剩余步数，bits16-23 阶段，bits24-31 键编号。
 static BATT_PARCEL_STATES: OnceLock<Mutex<HashMap<i64, u32>>> = OnceLock::new();
 static BATT_PARCEL_ACTIVE: AtomicI32 = AtomicI32::new(0);
+/// 读到电池广播 action 后，Bundle 可能稍后在主线程用另一个 Parcel 懒解析，
+/// 在这个短窗口内允许按电池 extras 的键名把那个 Parcel 挂上同一套拦截状态。
+static BATT_PENDING_UNTIL_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 thread_local! {
     static IN_HOOK: Cell<bool> = const { Cell::new(false) };
@@ -3644,12 +3648,24 @@ fn bp_states() -> &'static Mutex<HashMap<i64, u32>> {
     BATT_PARCEL_STATES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn bp_now_ms() -> u64 {
+    PROCESS_START
+        .get()
+        .map(|t| t.elapsed().as_millis() as u64)
+        .unwrap_or(0)
+}
+
 fn bp_note_string(ptr: i64, s: &str) {
     if !bp_battery_enabled() {
         return;
     }
     let action = s == "android.intent.action.BATTERY_CHANGED";
-    if !action && BATT_PARCEL_ACTIVE.load(Ordering::Acquire) <= 0 {
+    if action {
+        BATT_PENDING_UNTIL_MS.store(bp_now_ms() + 1500, Ordering::Release);
+    }
+    let pending = !action
+        && bp_now_ms() < BATT_PENDING_UNTIL_MS.load(Ordering::Acquire);
+    if !action && !pending && BATT_PARCEL_ACTIVE.load(Ordering::Acquire) <= 0 {
         return;
     }
     let Ok(mut map) = bp_states().lock() else {
@@ -3663,7 +3679,20 @@ fn bp_note_string(ptr: i64, s: &str) {
         map.insert(ptr, bp_pack(160, 0, 0));
         return;
     }
-    let Some(&state) = map.get(&ptr) else {
+    let state_opt = map.get(&ptr).copied();
+    let state = if let Some(st) = state_opt {
+        st
+    } else if pending {
+        let k = bp_key_id(s);
+        if k == 0 {
+            return;
+        }
+        diag(&format!("bp keyarm {s} ptr={ptr:x}"));
+        BATT_PENDING_UNTIL_MS.store(0, Ordering::Release);
+        BATT_PARCEL_ACTIVE.fetch_add(1, Ordering::Release);
+        map.insert(ptr, bp_pack(160, 1, k));
+        return;
+    } else {
         return;
     };
     let (rem, stage, key) = bp_unpack(state);
