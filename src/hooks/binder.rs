@@ -3559,7 +3559,7 @@ fn patch_audio_ports(jenv: &mut Env, list: &JObject, mode: super::power::Headset
 type ListAudioPortsFn = unsafe extern "C" fn(*mut c_void, jobject, jobject, jobject) -> jint;
 
 unsafe extern "C" fn hooked_list_audio_device_ports(
-    raw_env: *mut c_void,
+    raw_env: *mut *const jni::sys::JNINativeInterface_,
     thiz: jobject,
     ports: jobject,
     generation: jobject,
@@ -3569,7 +3569,7 @@ unsafe extern "C" fn hooked_list_audio_device_ports(
         return -1;
     }
     let orig: ListAudioPortsFn = unsafe { core::mem::transmute(ptr) };
-    let ret = unsafe { orig(raw_env, thiz, ports, generation) };
+    let ret = unsafe { orig(raw_env as *mut c_void, thiz, ports, generation) };
     if ret == 0 {
         if let Some(cfg) = BINDER_CFG.get() {
             if let Some(mode) = cfg.power.headset {
