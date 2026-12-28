@@ -1361,6 +1361,26 @@ fn read_parcel_call_int(jenv: &mut Env, parcel: &JObject) -> Option<i32> {
         .call_method(parcel, jni_str!("dataPosition"), jni_sig!("()I"), &[])
         .and_then(|v| v.i())
         .ok()?;
+    let _ = jenv.call_method(
+        parcel,
+        jni_str!("setDataPosition"),
+        jni_sig!("(I)V"),
+        &[JValue::Int(0)],
+    );
+    let mut raw = [0i32; 8];
+    for slot in raw.iter_mut() {
+        *slot = jenv
+            .call_method(parcel, jni_str!("readInt"), jni_sig!("()I"), &[])
+            .and_then(|v| v.i())
+            .unwrap_or(-1);
+    }
+    diag(&format!("parcel raw={raw:?}"));
+    let _ = jenv.call_method(
+        parcel,
+        jni_str!("setDataPosition"),
+        jni_sig!("(I)V"),
+        &[JValue::Int(0)],
+    );
     let mut step = || -> Option<i32> {
         // writeInterfaceToken 写的是：strict-mode 策略 int + 接口名字符串。
         let _ = jenv
@@ -1446,6 +1466,10 @@ fn bundle_put_string(jenv: &mut Env, bundle: &JObject, key: &str, value: Option<
 }
 
 fn patch_battery_intent(jenv: &mut Env, intent: &JObject, power: &PowerSpoof) -> bool {
+    diag(&format!(
+        "battintent level={:?} temp={:?} charging={:?}",
+        power.battery_level, power.battery_temp_decic, power.charging
+    ));
     if power.battery_level.is_none() && power.battery_temp_decic.is_none() && power.charging.is_none()
     {
         return false;
@@ -1481,12 +1505,15 @@ fn patch_battery_intent(jenv: &mut Env, intent: &JObject, power: &PowerSpoof) ->
         bundle_put_int(jenv, &extras, "plugged", charging.plugged());
     }
     // Intent.getExtras() 返回的是 mExtras 的拷贝，改完必须 replaceExtras 写回 Intent。
-    let _ = jenv.call_method(
-        intent,
-        jni_str!("replaceExtras"),
-        jni_sig!("(Landroid/os/Bundle;)V"),
-        &[JValue::Object(&extras)],
-    );
+    let replaced = jenv
+        .call_method(
+            intent,
+            jni_str!("replaceExtras"),
+            jni_sig!("(Landroid/os/Bundle;)V"),
+            &[JValue::Object(&extras)],
+        )
+        .is_ok();
+    diag(&format!("battintent replace ok={replaced}"));
     jenv.exception_clear();
     true
 }
