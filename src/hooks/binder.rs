@@ -1367,45 +1367,42 @@ fn read_parcel_call_int(jenv: &mut Env, parcel: &JObject) -> Option<i32> {
         jni_sig!("(I)V"),
         &[JValue::Int(0)],
     );
-    let mut raw = [0i32; 8];
-    for slot in raw.iter_mut() {
-        *slot = jenv
-            .call_method(parcel, jni_str!("readInt"), jni_sig!("()I"), &[])
-            .and_then(|v| v.i())
-            .unwrap_or(-1);
+    let mut token_desc = String::from("<err>");
+    match jenv
+        .call_method(
+            parcel,
+            jni_str!("readInterfaceToken"),
+            jni_sig!("()Ljava/lang/String;"),
+            &[],
+        )
+        .and_then(|v| v.l())
+    {
+        Ok(obj) if !obj.is_null() => {
+            let js = unsafe { JString::from_raw(jenv, obj.into_raw()) };
+            token_desc = js.try_to_string(jenv).unwrap_or_else(|_| "<bad>".to_string());
+        }
+        _ => {
+            jenv.exception_clear();
+        }
     }
-    diag(&format!("parcel raw={raw:?}"));
-    let _ = jenv.call_method(
-        parcel,
-        jni_str!("setDataPosition"),
-        jni_sig!("(I)V"),
-        &[JValue::Int(0)],
-    );
-    let mut step = || -> Option<i32> {
-        // writeInterfaceToken 写的是：strict-mode 策略 int + 接口名字符串。
-        let _ = jenv
-            .call_method(parcel, jni_str!("readInt"), jni_sig!("()I"), &[])
-            .and_then(|v| v.i())
-            .ok()?;
-        let _ = jenv
-            .call_method(parcel, jni_str!("readString"), jni_sig!("()Ljava/lang/String;"), &[])
-            .and_then(|v| v.l())
-            .ok()?;
-        jenv.call_method(parcel, jni_str!("readInt"), jni_sig!("()I"), &[])
-            .and_then(|v| v.i())
-            .ok()
-    };
-    let result = step();
+    let pos_after_token = jenv
+        .call_method(parcel, jni_str!("dataPosition"), jni_sig!("()I"), &[])
+        .and_then(|v| v.i())
+        .unwrap_or(-1);
+    let after = jenv
+        .call_method(parcel, jni_str!("readInt"), jni_sig!("()I"), &[])
+        .and_then(|v| v.i())
+        .unwrap_or(-1);
+    diag(&format!(
+        "parcel token={token_desc:?} pos={pos_after_token} after={after}"
+    ));
     let _ = jenv.call_method(
         parcel,
         jni_str!("setDataPosition"),
         jni_sig!("(I)V"),
         &[JValue::Int(pos)],
     );
-    if result.is_none() {
-        jenv.exception_clear();
-    }
-    result
+    if after < 0 { jenv.exception_clear(); None } else { Some(after) }
 }
 
 fn bundle_put_int(jenv: &mut Env, bundle: &JObject, key: &str, value: i32) {
@@ -1509,7 +1506,7 @@ fn patch_battery_intent(jenv: &mut Env, intent: &JObject, power: &PowerSpoof) ->
         .call_method(
             intent,
             jni_str!("replaceExtras"),
-            jni_sig!("(Landroid/os/Bundle;)V"),
+            jni_sig!("(Landroid/os/Bundle;)Landroid/content/Intent;"),
             &[JValue::Object(&extras)],
         )
         .is_ok();
@@ -1544,7 +1541,7 @@ fn patch_headset_intent(jenv: &mut Env, intent: &JObject, power: &PowerSpoof) ->
     let _ = jenv.call_method(
         intent,
         jni_str!("replaceExtras"),
-        jni_sig!("(Landroid/os/Bundle;)V"),
+        jni_sig!("(Landroid/os/Bundle;)Landroid/content/Intent;"),
         &[JValue::Object(&extras)],
     );
     jenv.exception_clear();
