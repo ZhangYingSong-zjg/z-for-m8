@@ -86,8 +86,7 @@ if [ -f "$MODPATH/farm/farm-agent.sh" ] && [ -f "$MODPATH/farm/spoofctl" ]; then
     cp -f "$MODPATH/farm/spoofctl" "$FARM_DIR/spoofctl"
     [ -f "$MODPATH/farm/oaid-sync" ] && cp -f "$MODPATH/farm/oaid-sync" "$FARM_DIR/oaid-sync"
     [ -f "$MODPATH/farm/submodulectl" ] && cp -f "$MODPATH/farm/submodulectl" "$FARM_DIR/submodulectl"
-    [ -f "$MODPATH/farm/omk-autoadd.sh" ] && cp -f "$MODPATH/farm/omk-autoadd.sh" "$FARM_DIR/omk-autoadd.sh"
-    chmod 755 "$FARM_DIR/farm-agent.sh" "$FARM_DIR/spoofctl" "$FARM_DIR/oaid-sync" "$FARM_DIR/submodulectl" "$FARM_DIR/omk-autoadd.sh" 2>/dev/null
+    chmod 755 "$FARM_DIR/farm-agent.sh" "$FARM_DIR/spoofctl" "$FARM_DIR/oaid-sync" "$FARM_DIR/submodulectl" 2>/dev/null
     tr_print "- 群控代理已部署到: $FARM_DIR" "- Farm agent deployed to: $FARM_DIR"
 fi
 # 子模块开关：首次安装写入默认值，已有配置不覆盖
@@ -124,23 +123,6 @@ fi
 if [ -d "$MODPATH/lib64" ]; then
     set_perm_recursive "$MODPATH/lib64" 0 0 0755 0644
     set_perm "$MODPATH/lib64/libzygisk.so" 0 0 0644 u:object_r:system_lib_file:s0
-fi
-if [ -f "$MODPATH/submods/omk/libs/arm64-v8a/inject" ]; then
-    chmod 0755 "$MODPATH/submods/omk/libs/arm64-v8a/inject" "$MODPATH/submods/omk/libs/arm64-v8a/keymint" 2>/dev/null
-    chmod 0755 "$MODPATH/submods/omk/daemon" "$MODPATH/submods/omk/daemon-injector" 2>/dev/null
-fi
-# 安装/更新 HMA-OSS-UID 管理器（配置仍保存在 /data/misc/hide_my_applist_*，换签名不会丢配置）
-# UID 版管理器与官方版签名不同，直接覆盖安装会失败，需先卸载旧版再装新版
-if [ -f "$MODPATH/submods/hma/manager.apk" ] && command -v pm >/dev/null 2>&1; then
-    if ! pm install -r "$MODPATH/submods/hma/manager.apk" >/dev/null 2>&1; then
-        pm uninstall org.frknkrc44.hma_oss >/dev/null 2>&1 || true
-        pm install "$MODPATH/submods/hma/manager.apk" >/dev/null 2>&1 || true
-    fi
-fi
-# 确保 HMA 子模块的伴随 so 权限正确（UID 版含 FuseHide 原生库）
-if [ -d "$MODPATH/submods/hma/lib" ]; then
-    set_perm_recursive "$MODPATH/submods/hma/lib" 0 0 0755 0644
-    find "$MODPATH/submods/hma/lib" -type f -name '*.so' -exec chcon u:object_r:system_lib_file:s0 {} + 2>/dev/null
 fi
 # 原 device_faker_cli 已不随模块打包（WebUI 转换已纯前端实现）。
 

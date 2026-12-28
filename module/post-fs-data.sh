@@ -26,13 +26,7 @@ chmod 0644 "$MODDIR/lib64/libzygisk.so" "$MODDIR/lib/libzygisk.so" 2>/dev/null
 chcon u:object_r:system_lib_file:s0 "$MODDIR/lib64/libzygisk.so" "$MODDIR/lib/libzygisk.so" 2>/dev/null
 chcon u:object_r:system_file:s0 "$MODDIR/bin/"* 2>/dev/null
 
-# 3) 内置 KeyMint (oh_my_keymint) post-fs-data：布置 keybox / injector 配置并准备状态目录
-OMK="$MODDIR/submods/omk"
-if [ -f "$OMK/post-fs-data.sh" ]; then
-    sh "$OMK/post-fs-data.sh" >/dev/null 2>&1
-fi
-
-# 4) 启动内置 ReZygisk monitor（替代独立 Zygisk Next / ReZygisk 模块）
+# 3) 启动内置 ReZygisk monitor（替代独立 Zygisk Next / ReZygisk 模块）
 # 将运行目录与 libzygisk.so 放到 /data/local 下的普通目录，避免给 zygote 授予 /data/adb 遍历权限而被 DirtySepolicy 检测
 MNT_DIR=/data/local/z-for-m8
 rm -rf "$MNT_DIR"
@@ -48,9 +42,6 @@ chmod 0644 "$MNT_DIR/lib64/libzygisk.so" "$MNT_DIR/lib/libzygisk.so" 2>/dev/null
 chmod 0555 "$MNT_DIR/run"
 chcon u:object_r:system_file:s0 "$MNT_DIR" "$MNT_DIR/lib64" "$MNT_DIR/lib" "$MNT_DIR/run" 2>/dev/null
 chcon u:object_r:system_lib_file:s0 "$MNT_DIR/lib64/libzygisk.so" "$MNT_DIR/lib/libzygisk.so" 2>/dev/null
-
-# 确保子模块 .so 可读
-chmod 0644 "$MODDIR/submods/hma/zygisk/"*.so "$MODDIR/submods/hma/lib/arm64-v8a/"*.so "$MODDIR/submods/omk/zygisk/"*.so 2>/dev/null
 
 # 4.1) 把启用模块镜像到 zygote 可读目录：zygote 的 SELinux 域无权穿越 /data/adb，
 #      直接按 /data/adb/modules/... 路径加载会让所有 Zygisk 模块(含 HMA)静默加载失败

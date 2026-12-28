@@ -1,9 +1,0 @@
-id=hma_oss_zygisk
-name=HMA-OSS-UID
-version=oss-179
-versionCode=7304673
-minSdkVersion=29
-author=酷安@月虹yh
-description=[✅ System service loaded] System service loaded by HMA; optional scoped ARM64 UID filtering and MediaProvider zero-width path protection
-entrypoint=org.frknkrc44.hma_oss.zygote.ZygoteEntry
-attachNativeLibs=false
