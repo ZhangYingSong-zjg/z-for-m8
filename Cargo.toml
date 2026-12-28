@@ -56,6 +56,7 @@ rsbinder = { version = "0.12", features = ["android_10_plus"] }
 
 [build-dependencies]
 rsbinder-aidl = "0.12"
+cc = "1.7.0"
 
 [lib]
 name = "zygisk"

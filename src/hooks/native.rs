@@ -9,7 +9,7 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use jni::errors::ThrowRuntimeExAndDefault;
@@ -46,18 +46,88 @@ struct GpuConfig {
     gl_version: CString,
 }
 
-struct FakeBuildProp {
+struct FakeFile {
     path: Vec<u8>,
     data: Vec<u8>,
     mtime: i64,
     mode: u32,
+    /// memfd 名，`/proc/self/fd/N` readlink 会显示 `/memfd:zfm-<idx> (deleted)`，
+    /// fstat/readlink hook 通过它识别本模块创建的假文件 fd，dup 后也仍然有效。
+    memfd_name: String,
+    // 真机原文件 stat 模板（dev/ino/uid/gid/rdev），让 stat(path) 与 fstat(fd) 完全一致。
+    stat_dev: u64,
+    stat_ino: u64,
+    stat_uid: u32,
+    stat_gid: u32,
+    stat_rdev: u64,
+}
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for b in bytes {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash | 1
+}
+
+/// 读取真机原文件的 stat 模板字段。arm64 上 `struct stat` 布局固定，直接按已知偏移读取，
+/// 与下面 `patch_fake_stat` 写入的偏移保持一致。
+#[cfg(all(target_os = "android", target_arch = "aarch64"))]
+fn capture_stat_template(path: &[u8]) -> Option<(u64, u64, u32, u32, u64, i64)> {
+    let cpath = CString::new(path).ok()?;
+    let mut st: libc::stat = unsafe { core::mem::zeroed() };
+    if unsafe { libc::stat(cpath.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    let base = (&st as *const libc::stat).cast::<u8>();
+    unsafe {
+        Some((
+            core::ptr::read_unaligned(base.add(0) as *const u64),
+            core::ptr::read_unaligned(base.add(8) as *const u64),
+            core::ptr::read_unaligned(base.add(24) as *const u32),
+            core::ptr::read_unaligned(base.add(28) as *const u32),
+            core::ptr::read_unaligned(base.add(32) as *const u64),
+            core::ptr::read_unaligned(base.add(88) as *const i64),
+        ))
+    }
+}
+
+#[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
+fn capture_stat_template(_path: &[u8]) -> Option<(u64, u64, u32, u32, u64, i64)> {
+    None
+}
+
+fn make_fake_file(
+    idx: usize,
+    path: &str,
+    data: Vec<u8>,
+    mtime_override: Option<i64>,
+    mode: u32,
+) -> FakeFile {
+    let path_bytes = path.as_bytes().to_vec();
+    let template = capture_stat_template(&path_bytes);
+    let stat_ino = template
+        .map(|(_, ino, _, _, _, _)| ino)
+        .unwrap_or_else(|| fnv1a(&path_bytes));
+    FakeFile {
+        path: path_bytes,
+        data,
+        mtime: mtime_override.unwrap_or_else(|| template.map(|t| t.5).unwrap_or(0)),
+        mode,
+        memfd_name: format!("zfm-{idx}"),
+        stat_dev: template.map(|t| t.0).unwrap_or(0),
+        stat_ino,
+        stat_uid: template.map(|t| t.2).unwrap_or(0),
+        stat_gid: template.map(|t| t.3).unwrap_or(0),
+        stat_rdev: template.map(|t| t.4).unwrap_or(0),
+    }
 }
 
 struct NativeConfig {
     wifi_mac_bytes: Option<Vec<u8>>,
-    meminfo_bytes: Option<Vec<u8>>,
-    power_files: Vec<(&'static [u8], Vec<u8>)>,
-    buildprops: Vec<FakeBuildProp>,
+    /// 所有虚拟文件：假 build.prop、已 patch 属性区副本、meminfo、网卡 MAC、电源 sysfs。
+    fake_files: Vec<FakeFile>,
     /// 当前 App 属性表的最终值（key, value）：拦截 getprop 子进程时按 key 返回。
     getprop_values: Vec<(String, String)>,
     /// 完整 `getprop` dump（已合并真机其它属性与模板假值）：`getprop` 无参调用返回。
@@ -78,6 +148,7 @@ struct NativeConfig {
 
 static NATIVE_CFG: OnceLock<NativeConfig> = OnceLock::new();
 static SEEN_PLT_FILES: OnceLock<Mutex<HashSet<(u64, u64)>>> = OnceLock::new();
+static BYTEHOOK_READY: AtomicBool = AtomicBool::new(false);
 
 static ORIG_OPEN: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static ORIG_OPEN64: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
@@ -94,8 +165,13 @@ static ORIG_LSTAT: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static ORIG_LSTAT64: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static ORIG_FSTATAT: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static ORIG_FSTATAT64: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+static ORIG_FSTAT: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+static ORIG_FSTAT64: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static ORIG_ACCESS: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static ORIG_FACCESSAT: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+static ORIG_READLINK: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+static ORIG_READLINK_CHK: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+static ORIG_READLINKAT: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static ORIG_GETIFADDRS: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static ORIG_SYSINFO: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static ORIG_GL_GET_STRING: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
@@ -154,19 +230,33 @@ fn build_meminfo(ram_gb: u32) -> Vec<u8> {
     .into_bytes()
 }
 
+unsafe fn raw_readlink_bytes(path: &[u8], buf: &mut [u8]) -> isize {
+    let Ok(cpath) = CString::new(path) else {
+        return -1;
+    };
+    let orig = ORIG_READLINK.load(Ordering::Acquire);
+    if !orig.is_null() {
+        let func: unsafe extern "C" fn(*const c_char, *mut c_char, usize) -> isize =
+            unsafe { core::mem::transmute(orig) };
+        unsafe { func(cpath.as_ptr(), buf.as_mut_ptr().cast::<c_char>(), buf.len()) }
+    } else {
+        unsafe {
+            libc::readlink(
+                cpath.as_ptr(),
+                buf.as_mut_ptr().cast::<c_char>(),
+                buf.len(),
+            )
+        }
+    }
+}
+
 fn resolve_relative_dirfd(dirfd: c_int, rel_path: &[u8]) -> Option<Vec<u8>> {
     if dirfd < 0 || dirfd == libc::AT_FDCWD || rel_path.is_empty() || rel_path.starts_with(b"/") {
         return None;
     }
-    let link_path = format!("/proc/self/fd/{dirfd}\0");
+    let link_path = format!("/proc/self/fd/{dirfd}");
     let mut buf = [0u8; 512];
-    let n = unsafe {
-        libc::readlink(
-            link_path.as_ptr().cast::<c_char>(),
-            buf.as_mut_ptr().cast::<c_char>(),
-            buf.len(),
-        )
-    };
+    let n = unsafe { raw_readlink_bytes(link_path.as_bytes(), &mut buf) };
     if n <= 0 || (n as usize) >= buf.len() {
         return None;
     }
@@ -192,22 +282,100 @@ fn resolve_relative_dirfd(dirfd: c_int, rel_path: &[u8]) -> Option<Vec<u8>> {
     Some(joined)
 }
 
-fn lookup_buildprop_index(cfg: &NativeConfig, dirfd: c_int, path_bytes: &[u8]) -> Option<usize> {
-    if cfg.buildprops.is_empty() {
+fn resolve_effective_path(dirfd: c_int, path_bytes: &[u8]) -> Option<Vec<u8>> {
+    if path_bytes.starts_with(b"/") {
+        Some(path_bytes.to_vec())
+    } else {
+        resolve_relative_dirfd(dirfd, path_bytes)
+    }
+}
+
+fn parse_digits(bytes: &[u8]) -> Option<c_int> {
+    if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit) {
         return None;
     }
-    let resolved_buf;
-    let effective_path: &[u8] = if path_bytes.starts_with(b"/") {
-        path_bytes
-    } else if let Some(joined) = resolve_relative_dirfd(dirfd, path_bytes) {
-        resolved_buf = joined;
-        &resolved_buf
-    } else {
+    let mut value: c_int = 0;
+    for &b in bytes {
+        value = value.checked_mul(10)?.checked_add(c_int::from(b - b'0'))?;
+    }
+    Some(value)
+}
+
+/// 识别 `/proc/self/fd/N`（以及本进程 `/proc/<pid>/fd/N`）路径，返回 fd 号。
+fn parse_proc_fd_path(path: &[u8]) -> Option<c_int> {
+    if let Some(rest) = path.strip_prefix(b"/proc/self/fd/") {
+        return parse_digits(rest);
+    }
+    let rest = path.strip_prefix(b"/proc/")?;
+    let slash = rest.iter().position(|b| *b == b'/')?;
+    let pid = parse_digits(&rest[..slash])?;
+    if pid != unsafe { libc::getpid() } {
         return None;
-    };
-    cfg.buildprops
+    }
+    let fd_part = rest[slash + 1..].strip_prefix(b"fd/")?;
+    parse_digits(fd_part)
+}
+
+/// 通过 `/proc/self/fd/<fd>` 的链接判断 fd 是否由本模块的假文件 memfd 创建。
+/// 不依赖 fd 表：close 后 fd 被复用不会误判，dup/dup2 后的新 fd 也能认出来。
+fn fake_file_index_from_fd(cfg: &NativeConfig, fd: c_int) -> Option<usize> {
+    if fd < 0 {
+        return None;
+    }
+    let link_path = format!("/proc/self/fd/{fd}");
+    let mut buf = [0u8; 128];
+    let n = unsafe { raw_readlink_bytes(link_path.as_bytes(), &mut buf) };
+    if n <= 0 || (n as usize) >= buf.len() {
+        return None;
+    }
+    let link = &buf[..n as usize];
+    let rest = link.strip_prefix(b"/memfd:zfm-")?;
+    let end = rest
         .iter()
-        .position(|item| item.path.as_slice() == effective_path)
+        .position(|b| !b.is_ascii_digit())
+        .unwrap_or(rest.len());
+    if end == 0 {
+        return None;
+    }
+    let idx: usize = core::str::from_utf8(&rest[..end]).ok()?.parse().ok()?;
+    (idx < cfg.fake_files.len()).then_some(idx)
+}
+
+fn fake_file_for_fd(fd: c_int) -> Option<&'static FakeFile> {
+    let cfg = NATIVE_CFG.get()?;
+    let idx = fake_file_index_from_fd(cfg, fd)?;
+    cfg.fake_files.get(idx)
+}
+
+/// 把 `dirfd + path` 归一化为假文件索引。
+/// `follow` 为 true 时允许解析 `/proc/self/fd/N` 符号链接（stat/open/access）；
+/// lstat 或 fstatat(AT_SYMLINK_NOFOLLOW) 传 false，保留符号链接本身的语义。
+fn lookup_fake_file_index(
+    cfg: &NativeConfig,
+    dirfd: c_int,
+    path_bytes: &[u8],
+    follow: bool,
+) -> Option<usize> {
+    if path_bytes.is_empty() {
+        // fstatat(fd, "", &st, AT_EMPTY_PATH) 直接按 fd 匹配。
+        return (dirfd >= 0)
+            .then(|| fake_file_index_from_fd(cfg, dirfd))
+            .flatten();
+    }
+    let effective = resolve_effective_path(dirfd, path_bytes)?;
+    if let Some(idx) = cfg
+        .fake_files
+        .iter()
+        .position(|item| item.path.as_slice() == effective.as_slice())
+    {
+        return Some(idx);
+    }
+    if follow
+        && let Some(fd) = parse_proc_fd_path(&effective)
+    {
+        return fake_file_index_from_fd(cfg, fd);
+    }
+    None
 }
 
 fn maybe_virtual_fs_fd(dirfd: c_int, path_bytes: &[u8], flags: c_int) -> Option<c_int> {
@@ -215,44 +383,10 @@ fn maybe_virtual_fs_fd(dirfd: c_int, path_bytes: &[u8], flags: c_int) -> Option<
     if (flags & libc::O_ACCMODE) != libc::O_RDONLY {
         return None;
     }
-    if let Some(idx) = lookup_buildprop_index(cfg, dirfd, path_bytes) {
-        return sys::memfd_create_bytes(c"", &cfg.buildprops[idx].data);
-    }
-    let resolved_buf;
-    let effective_path: &[u8] = if path_bytes.starts_with(b"/") {
-        path_bytes
-    } else if let Some(joined) = resolve_relative_dirfd(dirfd, path_bytes) {
-        resolved_buf = joined;
-        &resolved_buf
-    } else {
-        return None;
-    };
-    if !effective_path.starts_with(b"/proc/") && !effective_path.starts_with(b"/sys/") {
-        return None;
-    }
-
-    if let Some(ref meminfo) = cfg.meminfo_bytes
-        && effective_path == b"/proc/meminfo"
-    {
-        return sys::memfd_create_bytes(c"", meminfo);
-    }
-    if let Some(ref mac) = cfg.wifi_mac_bytes
-        && matches!(
-            effective_path,
-            b"/sys/class/net/wlan0/address"
-                | b"/sys/class/net/wlan1/address"
-                | b"/sys/class/net/eth0/address"
-                | b"/sys/class/net/p2p0/address"
-        )
-    {
-        return sys::memfd_create_bytes(c"", mac);
-    }
-    for (path, data) in &cfg.power_files {
-        if effective_path == *path {
-            return sys::memfd_create_bytes(c"", data);
-        }
-    }
-    None
+    let idx = lookup_fake_file_index(cfg, dirfd, path_bytes, true)?;
+    let ff = cfg.fake_files.get(idx)?;
+    let name = CString::new(ff.memfd_name.as_str()).ok()?;
+    sys::memfd_create_bytes(&name, &ff.data)
 }
 
 /// 生成 getprop 子进程拦截用的完整属性表与 dump：
@@ -701,65 +835,69 @@ unsafe extern "C" fn hooked_execvpe(
 }
 
 #[cfg(all(target_os = "android", target_arch = "aarch64"))]
-unsafe fn patch_fake_stat(buf: *mut libc::stat, bp: &FakeBuildProp, orig_ok: bool) {
+unsafe fn patch_fake_stat(buf: *mut libc::stat, ff: &FakeFile, orig_ok: bool) {
     let base = buf.cast::<u8>();
-    let size = bp.data.len() as u64;
+    let size = ff.data.len() as u64;
     if !orig_ok {
-            unsafe {
-                core::ptr::write_bytes(base, 0, 128);
-                core::ptr::write_unaligned(base.add(16) as *mut u32, (libc::S_IFREG | bp.mode) as u32);
-                core::ptr::write_unaligned(base.add(20) as *mut u32, 1);
-            }
-        } else {
-            // 原始 stat 的属主/组保持 root:root；权限统一成假文件的权限。
-            unsafe {
-                core::ptr::write_unaligned(base.add(16) as *mut u32, (libc::S_IFREG | bp.mode) as u32);
-            }
-        }
-        unsafe {
-            core::ptr::write_unaligned(base.add(48) as *mut u64, size);
+        unsafe { core::ptr::write_bytes(base, 0, 128) };
+    }
+    unsafe {
+        // 与 stat(path) / fstat(fd) 两条路径写同一份模板字段，避免 inode、属主、
+        // 设备号在 memfd 与真实属性区文件之间对不上。
+        core::ptr::write_unaligned(base.add(0) as *mut u64, ff.stat_dev);
+        core::ptr::write_unaligned(base.add(8) as *mut u64, ff.stat_ino);
+        core::ptr::write_unaligned(base.add(16) as *mut u32, (libc::S_IFREG | ff.mode) as u32);
+        core::ptr::write_unaligned(base.add(20) as *mut u32, 1);
+        core::ptr::write_unaligned(base.add(24) as *mut u32, ff.stat_uid);
+        core::ptr::write_unaligned(base.add(28) as *mut u32, ff.stat_gid);
+        core::ptr::write_unaligned(base.add(32) as *mut u64, ff.stat_rdev);
+        core::ptr::write_unaligned(base.add(40) as *mut u64, 0);
+        core::ptr::write_unaligned(base.add(48) as *mut u64, size);
         core::ptr::write_unaligned(base.add(56) as *mut u32, 4096);
+        core::ptr::write_unaligned(base.add(60) as *mut u32, 0);
         core::ptr::write_unaligned(base.add(64) as *mut u64, size.div_ceil(512));
-        let mtime = bp.mtime.max(0) as u64;
+        let mtime = ff.mtime.max(0) as u64;
         core::ptr::write_unaligned(base.add(72) as *mut u64, mtime);
         core::ptr::write_unaligned(base.add(80) as *mut u64, 0);
         core::ptr::write_unaligned(base.add(88) as *mut u64, mtime);
         core::ptr::write_unaligned(base.add(96) as *mut u64, 0);
         core::ptr::write_unaligned(base.add(104) as *mut u64, mtime);
         core::ptr::write_unaligned(base.add(112) as *mut u64, 0);
+        core::ptr::write_unaligned(base.add(120) as *mut u32, 0);
+        core::ptr::write_unaligned(base.add(124) as *mut u32, 0);
     }
 }
 
 #[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
-unsafe fn patch_fake_stat(_buf: *mut libc::stat, _bp: &FakeBuildProp, _orig_ok: bool) {}
+unsafe fn patch_fake_stat(_buf: *mut libc::stat, _ff: &FakeFile, _orig_ok: bool) {}
 
 unsafe fn finalize_stat(
     dirfd: c_int,
     pathname: *const c_char,
     buf: *mut libc::stat,
     ret: c_int,
+    follow: bool,
 ) -> c_int {
     if pathname.is_null() || buf.is_null() {
         return ret;
     }
-    let bytes = unsafe { CStr::from_ptr(pathname) }.to_bytes();
-    let idx = NATIVE_CFG
-        .get()
-        .and_then(|cfg| lookup_buildprop_index(cfg, dirfd, bytes));
-    let Some(idx) = idx else {
-        return ret;
-    };
     let Some(cfg) = NATIVE_CFG.get() else {
         return ret;
     };
-    let bp = &cfg.buildprops[idx];
+    let bytes = unsafe { CStr::from_ptr(pathname) }.to_bytes();
+    let Some(idx) = lookup_fake_file_index(cfg, dirfd, bytes, follow) else {
+        return ret;
+    };
+    let Some(ff) = cfg.fake_files.get(idx) else {
+        return ret;
+    };
     if ret == 0 {
-        unsafe { patch_fake_stat(buf, bp, true) };
+        unsafe { patch_fake_stat(buf, ff, true) };
         return 0;
     }
     #[cfg(all(target_os = "android", target_arch = "aarch64"))]
     {
-        unsafe { patch_fake_stat(buf, bp, false) };
+        unsafe { patch_fake_stat(buf, ff, false) };
         return 0;
     }
     #[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
@@ -794,7 +932,7 @@ unsafe extern "C" fn hooked_stat(pathname: *const c_char, buf: *mut libc::stat) 
             unsafe { orig(pathname, buf) }
         }
     };
-    unsafe { finalize_stat(libc::AT_FDCWD, pathname, buf, ret) }
+    unsafe { finalize_stat(libc::AT_FDCWD, pathname, buf, ret, true) }
 }
 
 unsafe extern "C" fn hooked_lstat(pathname: *const c_char, buf: *mut libc::stat) -> c_int {
@@ -823,7 +961,7 @@ unsafe extern "C" fn hooked_lstat(pathname: *const c_char, buf: *mut libc::stat)
             unsafe { orig(pathname, buf) }
         }
     };
-    unsafe { finalize_stat(libc::AT_FDCWD, pathname, buf, ret) }
+    unsafe { finalize_stat(libc::AT_FDCWD, pathname, buf, ret, false) }
 }
 
 unsafe extern "C" fn hooked_fstatat(
@@ -869,7 +1007,8 @@ unsafe extern "C" fn hooked_fstatat(
             unsafe { orig(dirfd, pathname, buf, flags) }
         }
     };
-    unsafe { finalize_stat(dirfd, pathname, buf, ret) }
+    let follow = (flags & libc::AT_SYMLINK_NOFOLLOW) == 0;
+    unsafe { finalize_stat(dirfd, pathname, buf, ret, follow) }
 }
 
 /// libcore 在 64 位 Android 上走的是 `stat64` / `lstat64` / `fstatat64`，
@@ -893,7 +1032,7 @@ unsafe extern "C" fn hooked_stat64(pathname: *const c_char, buf: *mut libc::stat
         return call_orig(pathname, buf);
     };
     let ret = call_orig(pathname, buf);
-    unsafe { finalize_stat(libc::AT_FDCWD, pathname, buf, ret) }
+    unsafe { finalize_stat(libc::AT_FDCWD, pathname, buf, ret, true) }
 }
 
 unsafe extern "C" fn hooked_lstat64(pathname: *const c_char, buf: *mut libc::stat) -> c_int {
@@ -914,7 +1053,7 @@ unsafe extern "C" fn hooked_lstat64(pathname: *const c_char, buf: *mut libc::sta
         return call_orig(pathname, buf);
     };
     let ret = call_orig(pathname, buf);
-    unsafe { finalize_stat(libc::AT_FDCWD, pathname, buf, ret) }
+    unsafe { finalize_stat(libc::AT_FDCWD, pathname, buf, ret, false) }
 }
 
 unsafe extern "C" fn hooked_fstatat64(
@@ -944,7 +1083,167 @@ unsafe extern "C" fn hooked_fstatat64(
         return call_orig(dirfd, pathname, buf, flags);
     };
     let ret = call_orig(dirfd, pathname, buf, flags);
-    unsafe { finalize_stat(dirfd, pathname, buf, ret) }
+    let follow = (flags & libc::AT_SYMLINK_NOFOLLOW) == 0;
+    unsafe { finalize_stat(dirfd, pathname, buf, ret, follow) }
+}
+
+unsafe fn fstat_impl(
+    orig_atomic: &AtomicPtr<c_void>,
+    fd: c_int,
+    buf: *mut libc::stat,
+) -> c_int {
+    let call_orig = |f: c_int, b: *mut libc::stat| -> c_int {
+        let orig_ptr = orig_atomic.load(Ordering::Acquire);
+        if orig_ptr.is_null() {
+            unsafe { libc::fstat(f, b) }
+        } else {
+            let orig: unsafe extern "C" fn(c_int, *mut libc::stat) -> c_int =
+                unsafe { core::mem::transmute(orig_ptr) };
+            unsafe { orig(f, b) }
+        }
+    };
+    if buf.is_null() {
+        return call_orig(fd, buf);
+    }
+    let Some(_guard) = FsGuard::enter() else {
+        return call_orig(fd, buf);
+    };
+    let ret = call_orig(fd, buf);
+    if ret == 0
+        && let Some(ff) = fake_file_for_fd(fd)
+    {
+        unsafe { patch_fake_stat(buf, ff, true) };
+    }
+    ret
+}
+
+unsafe extern "C" fn hooked_fstat(fd: c_int, buf: *mut libc::stat) -> c_int {
+    unsafe { fstat_impl(&ORIG_FSTAT, fd, buf) }
+}
+
+unsafe extern "C" fn hooked_fstat64(fd: c_int, buf: *mut libc::stat) -> c_int {
+    unsafe { fstat_impl(&ORIG_FSTAT64, fd, buf) }
+}
+
+unsafe fn copy_fake_link_target(ff: &FakeFile, buf: *mut c_char, bufsiz: usize) -> libc::ssize_t {
+    if buf.is_null() {
+        return -1;
+    }
+    let n = ff.path.len().min(bufsiz);
+    unsafe { core::ptr::copy_nonoverlapping(ff.path.as_ptr(), buf.cast::<u8>(), n) };
+    n as libc::ssize_t
+}
+
+unsafe fn readlink_impl(
+    orig_atomic: &AtomicPtr<c_void>,
+    path: *const c_char,
+    buf: *mut c_char,
+    bufsiz: usize,
+) -> libc::ssize_t {
+    let call_orig = |p: *const c_char, b: *mut c_char, n: usize| -> libc::ssize_t {
+        let orig_ptr = orig_atomic.load(Ordering::Acquire);
+        if orig_ptr.is_null() {
+            unsafe { libc::readlink(p, b, n) }
+        } else {
+            let orig: unsafe extern "C" fn(*const c_char, *mut c_char, usize) -> libc::ssize_t =
+                unsafe { core::mem::transmute(orig_ptr) };
+            unsafe { orig(p, b, n) }
+        }
+    };
+    if path.is_null() {
+        return call_orig(path, buf, bufsiz);
+    }
+    let Some(_guard) = FsGuard::enter() else {
+        return call_orig(path, buf, bufsiz);
+    };
+    let bytes = unsafe { CStr::from_ptr(path) }.to_bytes();
+    if bytes.starts_with(b"/")
+        && let Some(fd) = parse_proc_fd_path(bytes)
+        && let Some(ff) = fake_file_for_fd(fd)
+    {
+        return unsafe { copy_fake_link_target(ff, buf, bufsiz) };
+    }
+    call_orig(path, buf, bufsiz)
+}
+
+unsafe extern "C" fn hooked_readlink(
+    path: *const c_char,
+    buf: *mut c_char,
+    bufsiz: usize,
+) -> libc::ssize_t {
+    unsafe { readlink_impl(&ORIG_READLINK, path, buf, bufsiz) }
+}
+
+unsafe extern "C" fn hooked_readlink_chk(
+    path: *const c_char,
+    buf: *mut c_char,
+    len: usize,
+    buflen: usize,
+) -> libc::ssize_t {
+    let call_orig = |p: *const c_char, b: *mut c_char, n: usize| -> libc::ssize_t {
+        let orig_ptr = ORIG_READLINK_CHK.load(Ordering::Acquire);
+        if orig_ptr.is_null() {
+            unsafe { libc::readlink(p, b, n) }
+        } else {
+            let orig: unsafe extern "C" fn(
+                *const c_char,
+                *mut c_char,
+                usize,
+                usize,
+            ) -> libc::ssize_t = unsafe { core::mem::transmute(orig_ptr) };
+            unsafe { orig(p, b, n, buflen) }
+        }
+    };
+    if path.is_null() {
+        return call_orig(path, buf, len, buflen);
+    }
+    let Some(_guard) = FsGuard::enter() else {
+        return call_orig(path, buf, len, buflen);
+    };
+    let bytes = unsafe { CStr::from_ptr(path) }.to_bytes();
+    if bytes.starts_with(b"/")
+        && let Some(fd) = parse_proc_fd_path(bytes)
+        && let Some(ff) = fake_file_for_fd(fd)
+    {
+        return unsafe { copy_fake_link_target(ff, buf, len) };
+    }
+    call_orig(path, buf, len, buflen)
+}
+
+unsafe extern "C" fn hooked_readlinkat(
+    dirfd: c_int,
+    path: *const c_char,
+    buf: *mut c_char,
+    bufsiz: usize,
+) -> libc::ssize_t {
+    let call_orig = |d: c_int, p: *const c_char, b: *mut c_char, n: usize| -> libc::ssize_t {
+        let orig_ptr = ORIG_READLINKAT.load(Ordering::Acquire);
+        if orig_ptr.is_null() {
+            unsafe { libc::readlinkat(d, p, b, n) }
+        } else {
+            let orig: unsafe extern "C" fn(
+                c_int,
+                *const c_char,
+                *mut c_char,
+                usize,
+            ) -> libc::ssize_t = unsafe { core::mem::transmute(orig_ptr) };
+            unsafe { orig(d, p, b, n) }
+        }
+    };
+    if path.is_null() {
+        return call_orig(dirfd, path, buf, bufsiz);
+    }
+    let Some(_guard) = FsGuard::enter() else {
+        return call_orig(dirfd, path, buf, bufsiz);
+    };
+    let bytes = unsafe { CStr::from_ptr(path) }.to_bytes();
+    if let Some(effective) = resolve_effective_path(dirfd, bytes)
+        && let Some(fd) = parse_proc_fd_path(&effective)
+        && let Some(ff) = fake_file_for_fd(fd)
+    {
+        return unsafe { copy_fake_link_target(ff, buf, bufsiz) };
+    }
+    call_orig(dirfd, path, buf, bufsiz)
 }
 
 unsafe fn access_decision(dirfd: c_int, pathname: *const c_char, mode: c_int) -> Option<c_int> {
@@ -953,7 +1252,7 @@ unsafe fn access_decision(dirfd: c_int, pathname: *const c_char, mode: c_int) ->
     }
     let bytes = unsafe { CStr::from_ptr(pathname) }.to_bytes();
     let cfg = NATIVE_CFG.get()?;
-    lookup_buildprop_index(cfg, dirfd, bytes)?;
+    lookup_fake_file_index(cfg, dirfd, bytes, true)?;
     if mode == libc::F_OK || (mode & libc::R_OK) != 0 && (mode & (libc::W_OK | libc::X_OK)) == 0 {
         Some(0)
     } else {
@@ -1342,6 +1641,229 @@ fn encode_dev(dev_str: &str) -> Option<u64> {
     Some(((maj & 0xfff) << 8) | (min & 0xff) | ((maj & !0xfff) << 32) | ((min & !0xff) << 12))
 }
 
+type PltHookEntry = (&'static CStr, *const (), &'static AtomicPtr<c_void>);
+
+/// 当前进程需要挂上的原生 PLT 级 hook 清单。ByteHook 主路径与 Zygisk PLT 兜底路径
+/// 共用这份清单，避免两条路径符号覆盖不一致。
+fn active_plt_hook_entries(cfg: &NativeConfig) -> Vec<PltHookEntry> {
+    let mut entries: Vec<PltHookEntry> = Vec::new();
+    if cfg.need_vfs {
+        entries.extend([
+            (c"openat", hooked_openat as *const (), &ORIG_OPENAT),
+            (c"openat64", hooked_openat64 as *const (), &ORIG_OPENAT64),
+            (c"__openat_2", hooked_openat_2 as *const (), &ORIG_OPENAT_2),
+            (c"open", hooked_open as *const (), &ORIG_OPEN),
+            (c"open64", hooked_open64 as *const (), &ORIG_OPEN64),
+            (c"__open_2", hooked_open_2 as *const (), &ORIG_OPEN_2),
+            (c"fopen", hooked_fopen as *const (), &ORIG_FOPEN),
+            (c"fopen64", hooked_fopen64 as *const (), &ORIG_FOPEN64),
+            (c"openat2", hooked_openat2 as *const (), &ORIG_OPENAT2),
+            (c"stat", hooked_stat as *const (), &ORIG_STAT),
+            (c"stat64", hooked_stat64 as *const (), &ORIG_STAT64),
+            (c"lstat", hooked_lstat as *const (), &ORIG_LSTAT),
+            (c"lstat64", hooked_lstat64 as *const (), &ORIG_LSTAT64),
+            (c"fstatat", hooked_fstatat as *const (), &ORIG_FSTATAT),
+            (c"fstatat64", hooked_fstatat64 as *const (), &ORIG_FSTATAT64),
+            (c"fstat", hooked_fstat as *const (), &ORIG_FSTAT),
+            (c"fstat64", hooked_fstat64 as *const (), &ORIG_FSTAT64),
+            (c"access", hooked_access as *const (), &ORIG_ACCESS),
+            (c"faccessat", hooked_faccessat as *const (), &ORIG_FACCESSAT),
+            (c"readlink", hooked_readlink as *const (), &ORIG_READLINK),
+            (c"__readlink_chk", hooked_readlink_chk as *const (), &ORIG_READLINK_CHK),
+            (c"readlinkat", hooked_readlinkat as *const (), &ORIG_READLINKAT),
+        ]);
+    }
+    if cfg.need_exec_hook {
+        entries.extend([
+            (c"execv", hooked_execv as *const (), &ORIG_EXECV),
+            (c"execve", hooked_execve as *const (), &ORIG_EXECVE),
+            (c"execvp", hooked_execvp as *const (), &ORIG_EXECVP),
+            (c"execvpe", hooked_execvpe as *const (), &ORIG_EXECVPE),
+        ]);
+    }
+    if cfg.need_getifaddrs {
+        entries.push((
+            c"getifaddrs",
+            hooked_getifaddrs as *const (),
+            &ORIG_GETIFADDRS,
+        ));
+    }
+    if cfg.need_sysinfo {
+        entries.push((c"sysinfo", hooked_sysinfo as *const (), &ORIG_SYSINFO));
+    }
+    if cfg.need_platform_gl {
+        entries.push((
+            c"glGetString",
+            hooked_gl_get_string as *const (),
+            &ORIG_GL_GET_STRING,
+        ));
+    }
+    entries
+}
+
+// ── ByteHook v1.1.2（静态链接，手动模式）──────────────────────────────────────
+//
+// 以前用 Zygisk Next 的 plt_hook_register：只在 specialize 阶段扫一遍已经加载的
+// 库，App 启动后才加载的私有 .so（例如 Duck 的 libduckdetector.so、Flutter 的
+// libapp.so）完全漏掉。这里换成 ByteHook 手动模式：
+// - 进程内 dlopen 监控直接 hook libdl.so 的 __loader_dlopen /
+//   __loader_android_dlopen_ext GOT 槽（不走 ShadowHook 的 dl_init 回调，因为
+//   后者依赖 libshadowhook_nothing.so，Zygisk 注入的 App 命名空间加载不到）；
+// - 新 .so dlopen 返回后，ByteHook 刷新 ELF 缓存并把所有任务补挂到新库；
+// - ByteHook 把导入符号的 GOT 槽直接改到我们的 Rust 代理函数；
+// - 回调提前把原函数地址写进各 ORIG_* 原子量，代理函数沿用现有实现不返工；
+// - 不用自动模式的 trampoline/hub，也不需要 BYTEHOOK_CALL_PREV/STACK_SCOPE。
+// 仅当前目标 App 进程中初始化，其他 App 不受影响；关闭模块后根本不会走到这里。
+
+const BYTEHOOK_MODE_MANUAL: c_int = 1;
+const BYTEHOOK_STATUS_CODE_OK: c_int = 0;
+const BYTEHOOK_STATUS_CODE_ORIG_ADDR: c_int = 23;
+
+type BytehookHookedCb = unsafe extern "C" fn(
+    task_stub: *mut c_void,
+    status_code: c_int,
+    caller_path_name: *const c_char,
+    sym_name: *const c_char,
+    new_func: *mut c_void,
+    prev_func: *mut c_void,
+    arg: *mut c_void,
+);
+type BytehookCallerAllowFilter =
+    unsafe extern "C" fn(caller_path_name: *const c_char, arg: *mut c_void) -> bool;
+
+unsafe extern "C" {
+    fn bytehook_init(mode: c_int, debug: bool) -> c_int;
+    fn bytehook_get_version() -> *const c_char;
+    fn bytehook_hook_partial(
+        caller_allow_filter: BytehookCallerAllowFilter,
+        caller_allow_filter_arg: *mut c_void,
+        callee_path_name: *const c_char,
+        sym_name: *const c_char,
+        new_func: *mut c_void,
+        hooked: BytehookHookedCb,
+        hooked_arg: *mut c_void,
+    ) -> *mut c_void;
+}
+
+/// 传给 ByteHook 的 caller 过滤：只 hook 第三方/系统 App 共享库，跳过模块自身、
+/// linker/libc/libdl/libm 以及 Zygisk 区域，防止钩子代理自己调进自己的 GOT。
+unsafe extern "C" fn bytehook_caller_allow(
+    caller_path_name: *const c_char,
+    _arg: *mut c_void,
+) -> bool {
+    if caller_path_name.is_null() {
+        return false;
+    }
+    let path = unsafe { CStr::from_ptr(caller_path_name) }.to_bytes();
+    if path.is_empty() || path[0] == b'[' {
+        return false;
+    }
+    if path.starts_with(b"/data/local/z-for-m8/")
+        || path.starts_with(b"/data/adb/")
+        || path.starts_with(b"/memfd:")
+        || path
+            .windows(b"/mods/z-for-m8/".len())
+            .any(|w| w == b"/mods/z-for-m8/")
+    {
+        return false;
+    }
+    let base = path.rsplit(|c| *c == b'/').next().unwrap_or(path);
+    if !base.ends_with(b".so") && !base.windows(4).any(|w| w == b".so ") {
+        return false;
+    }
+    if base == b"arm64-v8a.so"
+        || base == b"armeabi-v7a.so"
+        || base.starts_with(b"linker")
+        || base.starts_with(b"libc.so")
+        || base.starts_with(b"libdl.so")
+        || base.starts_with(b"libm.so")
+        || base.starts_with(b"libbytehook.so")
+        || base.starts_with(b"libshadowhook.so")
+        || base.starts_with(b"libzygisk")
+    {
+        return false;
+    }
+    true
+}
+
+/// ByteHook 在改写 GOT 前（ORIG_ADDR）及改写后（OK）都会回调；把原函数地址保存到
+/// 对应 ORIG_* 原子量，代理函数即可直接调用真 libc。手动模式下 ByteHook 不做
+/// trampoline，这里也不做任何日志/内存分配，避免在 dlopen 持锁路径里重入。
+unsafe extern "C" fn bytehook_on_hooked(
+    _task_stub: *mut c_void,
+    status_code: c_int,
+    _caller_path_name: *const c_char,
+    _sym_name: *const c_char,
+    _new_func: *mut c_void,
+    prev_func: *mut c_void,
+    arg: *mut c_void,
+) {
+    if status_code != BYTEHOOK_STATUS_CODE_OK && status_code != BYTEHOOK_STATUS_CODE_ORIG_ADDR {
+        return;
+    }
+    if arg.is_null() || prev_func.is_null() {
+        return;
+    }
+    let atomic = unsafe { &*(arg as *const AtomicPtr<c_void>) };
+    let _ = atomic.compare_exchange(
+        core::ptr::null_mut(),
+        prev_func,
+        Ordering::Release,
+        Ordering::Acquire,
+    );
+}
+
+fn register_bytehook_hooks(cfg: &NativeConfig) -> usize {
+    let entries = active_plt_hook_entries(cfg);
+    if entries.is_empty() {
+        return 0;
+    }
+    let total = entries.len();
+    unsafe {
+        let bh_ret = bytehook_init(BYTEHOOK_MODE_MANUAL, false);
+        if bh_ret != 0 {
+            warn!("native hook: bytehook_init failed: {bh_ret}");
+            return 0;
+        }
+    }
+    let mut registered = 0usize;
+    for (sym, hook_fn, orig_atomic) in entries {
+        let arg = (orig_atomic as *const AtomicPtr<c_void>).cast_mut().cast::<c_void>();
+        let stub = unsafe {
+            bytehook_hook_partial(
+                bytehook_caller_allow,
+                core::ptr::null_mut(),
+                core::ptr::null(),
+                sym.as_ptr(),
+                hook_fn as *mut c_void,
+                bytehook_on_hooked,
+                arg,
+            )
+        };
+        if stub.is_null() {
+            warn!(
+                "native hook: bytehook_hook_partial failed for {}",
+                sym.to_string_lossy()
+            );
+        } else {
+            registered += 1;
+        }
+    }
+    if registered > 0 {
+        BYTEHOOK_READY.store(true, Ordering::Release);
+        let version = unsafe {
+            let ptr = bytehook_get_version();
+            if ptr.is_null() {
+                "unknown".to_string()
+            } else {
+                CStr::from_ptr(ptr).to_string_lossy().into_owned()
+            }
+        };
+        info!("native hook: {version} ready (manual), tasks={registered}/{total}");
+    }
+    registered
+}
+
 fn register_plt_hooks_for_unseen(api: &mut ZygiskApi<V4>) -> usize {
     let Some(cfg) = NATIVE_CFG.get() else {
         return 0;
@@ -1396,85 +1918,12 @@ fn register_plt_hooks_for_unseen(api: &mut ZygiskApi<V4>) -> usize {
         let dev_t_val = dev as _;
         let ino_t_val = region.inode as _;
 
-        if cfg.need_vfs {
-            for (sym, atomic, hook_fn) in [
-                (c"openat", &ORIG_OPENAT, hooked_openat as *const ()),
-                (c"openat64", &ORIG_OPENAT64, hooked_openat64 as *const ()),
-                (c"__openat_2", &ORIG_OPENAT_2, hooked_openat_2 as *const ()),
-                (c"open", &ORIG_OPEN, hooked_open as *const ()),
-                (c"open64", &ORIG_OPEN64, hooked_open64 as *const ()),
-                (c"__open_2", &ORIG_OPEN_2, hooked_open_2 as *const ()),
-                (c"fopen", &ORIG_FOPEN, hooked_fopen as *const ()),
-                (c"fopen64", &ORIG_FOPEN64, hooked_fopen64 as *const ()),
-                (c"openat2", &ORIG_OPENAT2, hooked_openat2 as *const ()),
-                (c"stat", &ORIG_STAT, hooked_stat as *const ()),
-                (c"stat64", &ORIG_STAT64, hooked_stat64 as *const ()),
-                (c"lstat", &ORIG_LSTAT, hooked_lstat as *const ()),
-                (c"lstat64", &ORIG_LSTAT64, hooked_lstat64 as *const ()),
-                (c"fstatat", &ORIG_FSTATAT, hooked_fstatat as *const ()),
-                (c"fstatat64", &ORIG_FSTATAT64, hooked_fstatat64 as *const ()),
-                (c"access", &ORIG_ACCESS, hooked_access as *const ()),
-                (c"faccessat", &ORIG_FACCESSAT, hooked_faccessat as *const ()),
-            ] {
-                let mut slot = Box::new(core::ptr::null::<()>());
-                unsafe {
-                    api.plt_hook_register(dev_t_val, ino_t_val, sym, hook_fn, slot.as_mut());
-                }
-                slots.push((atomic, hook_fn, slot));
-            }
-        }
-        if cfg.need_exec_hook {
-            for (sym, atomic, hook_fn) in [
-                (c"execv", &ORIG_EXECV, hooked_execv as *const ()),
-                (c"execve", &ORIG_EXECVE, hooked_execve as *const ()),
-                (c"execvp", &ORIG_EXECVP, hooked_execvp as *const ()),
-                (c"execvpe", &ORIG_EXECVPE, hooked_execvpe as *const ()),
-            ] {
-                let mut slot = Box::new(core::ptr::null::<()>());
-                unsafe {
-                    api.plt_hook_register(dev_t_val, ino_t_val, sym, hook_fn, slot.as_mut());
-                }
-                slots.push((atomic, hook_fn, slot));
-            }
-        }
-        if cfg.need_getifaddrs {
+        for (sym, hook_fn, atomic) in active_plt_hook_entries(cfg) {
             let mut slot = Box::new(core::ptr::null::<()>());
             unsafe {
-                api.plt_hook_register(
-                    dev_t_val,
-                    ino_t_val,
-                    c"getifaddrs",
-                    hooked_getifaddrs as *const (),
-                    slot.as_mut(),
-                );
+                api.plt_hook_register(dev_t_val, ino_t_val, sym, hook_fn, slot.as_mut());
             }
-            slots.push((&ORIG_GETIFADDRS, hooked_getifaddrs as *const (), slot));
-        }
-        if cfg.need_sysinfo {
-            let mut slot = Box::new(core::ptr::null::<()>());
-            unsafe {
-                api.plt_hook_register(
-                    dev_t_val,
-                    ino_t_val,
-                    c"sysinfo",
-                    hooked_sysinfo as *const (),
-                    slot.as_mut(),
-                );
-            }
-            slots.push((&ORIG_SYSINFO, hooked_sysinfo as *const (), slot));
-        }
-        if cfg.need_platform_gl {
-            let mut slot = Box::new(core::ptr::null::<()>());
-            unsafe {
-                api.plt_hook_register(
-                    dev_t_val,
-                    ino_t_val,
-                    c"glGetString",
-                    hooked_gl_get_string as *const (),
-                    slot.as_mut(),
-                );
-            }
-            slots.push((&ORIG_GL_GET_STRING, hooked_gl_get_string as *const (), slot));
+            slots.push((atomic, hook_fn, slot));
         }
     }
 
@@ -1519,49 +1968,66 @@ pub(super) fn install(
         .map(|m| format!("{m}\n").into_bytes());
     let meminfo_bytes = hook_cfg.ram_gb.map(build_meminfo);
     let power_files = build_power_files(&hook_cfg.power);
-    let mut buildprops: Vec<FakeBuildProp> = hook_cfg
-        .fake_buildprops
-        .iter()
-        .map(|(path, data)| FakeBuildProp {
-            path: path.as_bytes().to_vec(),
-            data: data.clone(),
-            mtime: hook_cfg.build_date_utc.unwrap_or(0),
-            mode: 0o644,
-        })
-        .collect();
+    let mut fake_files: Vec<FakeFile> = Vec::new();
+    for (path, data) in &hook_cfg.fake_buildprops {
+        let idx = fake_files.len();
+        fake_files.push(make_fake_file(
+            idx,
+            path,
+            data.clone(),
+            Some(hook_cfg.build_date_utc.unwrap_or(0)),
+            0o644,
+        ));
+    }
     // 已 patch 的属性区私有副本：以虚拟文件形式承接 `/dev/__properties__/<ctx>` 的
-    // open/stat/access。mtime 沿用真机属性区文件的时间，权限沿用 0444，避免
-    // Duck 这类直接扫属性区文件的检测器看到“文件被换过”。
+    // open/stat/fstat/access/readlink。mtime/inode/属主沿用真机属性区文件，权限 0444，
+    // 避免 Duck 这类直接扫属性区文件的检测器看到“文件被换过”。
     for (path, data) in &hook_cfg.fake_prop_areas {
-        let mtime = std::fs::metadata(path)
-            .ok()
-            .and_then(|meta| {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::MetadataExt;
-                    Some(meta.mtime())
-                }
-                #[cfg(not(unix))]
-                {
-                    let _ = meta;
-                    None
-                }
-            })
-            .unwrap_or(0);
-        buildprops.push(FakeBuildProp {
-            path: path.as_bytes().to_vec(),
-            data: data.clone(),
-            mtime,
-            mode: 0o444,
-        });
+        let idx = fake_files.len();
+        fake_files.push(make_fake_file(idx, path, data.clone(), None, 0o444));
+    }
+    if let Some(ref meminfo) = meminfo_bytes {
+        let idx = fake_files.len();
+        fake_files.push(make_fake_file(
+            idx,
+            "/proc/meminfo",
+            meminfo.clone(),
+            None,
+            0o444,
+        ));
+    }
+    if let Some(ref mac) = wifi_mac_bytes {
+        for path in [
+            "/sys/class/net/wlan0/address",
+            "/sys/class/net/wlan1/address",
+            "/sys/class/net/eth0/address",
+            "/sys/class/net/p2p0/address",
+        ] {
+            let idx = fake_files.len();
+            fake_files.push(make_fake_file(idx, path, mac.clone(), None, 0o444));
+        }
+    }
+    for (path, data) in &power_files {
+        let path_text = String::from_utf8_lossy(path);
+        let idx = fake_files.len();
+        fake_files.push(make_fake_file(
+            idx,
+            &path_text,
+            data.clone(),
+            None,
+            0o444,
+        ));
     }
     let (getprop_values, getprop_dump) = build_getprop_state(&hook_cfg.prop_values);
     let need_exec_hook = !getprop_values.is_empty();
     debug!(
-        "native install: fake files={} (buildprops={}, prop_areas={}) getprop_values={} exec_hook={}",
-        buildprops.len(),
+        "native install: fake files={} (buildprops={}, prop_areas={}, meminfo={}, wifi_mac={}, power={}) getprop_values={} exec_hook={}",
+        fake_files.len(),
         hook_cfg.fake_buildprops.len(),
         hook_cfg.fake_prop_areas.len(),
+        meminfo_bytes.is_some(),
+        wifi_mac_bytes.is_some(),
+        power_files.len(),
         getprop_values.len(),
         need_exec_hook
     );
@@ -1602,10 +2068,7 @@ pub(super) fn install(
             .and_then(parse_ipv4_octets)
             .unwrap_or([10, 0, 0, 2])
     });
-    let need_vfs = wifi_mac_bytes.is_some()
-        || meminfo_bytes.is_some()
-        || !power_files.is_empty()
-        || !buildprops.is_empty();
+    let need_vfs = !fake_files.is_empty();
     let need_getifaddrs = wifi_mac_bytes.is_some() || hook_cfg.force_cellular;
     let need_sysinfo = hook_cfg.ram_gb.is_some();
     let need_platform_gl = gpu.is_some();
@@ -1616,9 +2079,7 @@ pub(super) fn install(
 
     let _ = NATIVE_CFG.set(NativeConfig {
         wifi_mac_bytes,
-        meminfo_bytes,
-        power_files,
-        buildprops,
+        fake_files,
         getprop_values,
         getprop_dump,
         ram_gb: hook_cfg.ram_gb,
@@ -1678,11 +2139,30 @@ pub(super) fn install(
         }
     }
 
-    let plt_hooked = register_plt_hooks_for_unseen(api);
+    let need_plt_hooks =
+        need_vfs || need_exec_hook || need_getifaddrs || need_sysinfo || need_platform_gl;
+    let mut plt_hooked = 0usize;
+    let mut plt_backend = "none";
+    if need_plt_hooks {
+        if let Some(cfg) = NATIVE_CFG.get() {
+            plt_hooked = register_bytehook_hooks(cfg);
+        }
+        if plt_hooked > 0 {
+            plt_backend = "bytehook";
+        } else {
+            // 极端情况下 ShadowHook/ByteHook 初始化失败（比如 linker 结构不兼容），
+            // 退回上一版 Zygisk PLT 兜底；它覆盖不了后加载 .so，但至少已有库还有 hook。
+            warn!("native hook: ByteHook unavailable, falling back to Zygisk PLT hook");
+            plt_hooked = register_plt_hooks_for_unseen(api);
+            if plt_hooked > 0 {
+                plt_backend = "zygisk-plt";
+            }
+        }
+    }
     let any = gles_hooked || sysprop_hooked || plt_hooked > 0;
     if any {
         info!(
-            "Installed Zygisk native hooks: vfs={} getifaddrs={} sysinfo={} gles={} gpu={} sysprop={} net={} carrier={} plt={}",
+            "Installed Zygisk native hooks: vfs={} getifaddrs={} sysinfo={} gles={} gpu={} sysprop={} net={} carrier={} plt={} backend={}",
             need_vfs,
             need_getifaddrs,
             need_sysinfo,
@@ -1691,14 +2171,20 @@ pub(super) fn install(
             sysprop_hooked,
             hook_cfg.mobile_network.short_name(),
             hook_cfg.carrier.key(),
-            plt_hooked
+            plt_hooked,
+            plt_backend
         );
     }
     any
 }
 
-/// Android 进程在 specialize 之后还会加载新的 .so；post 阶段补扫一次。
+/// Android 进程在 specialize 之后还会加载新的 .so。ByteHook 已通过 ShadowHook 的
+/// dl_init 回调自动覆盖后加载库，不再需要 post 阶段重扫；只有退回 Zygisk PLT 兜底
+/// 时才补扫一次。
 pub(super) fn refresh_late_plt_hooks(api: &mut ZygiskApi<V4>) {
+    if BYTEHOOK_READY.load(Ordering::Acquire) {
+        return;
+    }
     if NATIVE_CFG.get().is_some() {
         let extra = register_plt_hooks_for_unseen(api);
         if extra > 0 {
