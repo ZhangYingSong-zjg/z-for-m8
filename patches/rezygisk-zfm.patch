@@ -25,7 +25,7 @@ index aa2136a..6967a5d 100644
  
      return;
 diff --git a/loader/src/injector/hook.c b/loader/src/injector/hook.c
-index 9eca6a0..a88b7ef 100644
+index 9eca6a0..6029331 100644
 --- a/loader/src/injector/hook.c
 +++ b/loader/src/injector/hook.c
 @@ -244,6 +244,25 @@ struct FileDescriptorInfo {
@@ -112,7 +112,7 @@ index 9eca6a0..a88b7ef 100644
    size_t modules_unloaded = 0;
    for (size_t i = 0; i < zygisk_module_length; i++) {
      struct rezygisk_module *m = &zygisk_modules[i];
-@@ -1267,6 +1310,12 @@ static void rz_run_modules_post(struct zygisk_context *ctx) {
+@@ -1267,7 +1310,26 @@ static void rz_run_modules_post(struct zygisk_context *ctx) {
      if (FLAG_GET(ctx, APP_SPECIALIZE)) rz_module_call_post_app_specialize(m, ctx->args.app);
      else if (FLAG_GET(ctx, SERVER_FORK_AND_SPECIALIZE)) rz_module_call_post_server_specialize(m, ctx->args.server);
  
@@ -123,9 +123,23 @@ index 9eca6a0..a88b7ef 100644
 +    }
 +
      if (!m->unload) {
++      /* INFO: z-for-m8: in a child zygote do NOT csoloader_abandon() the module
++                 (it zeroes m->lib while the library stays mapped). Forked
++                 descendants inherit that zeroed state, and if one of them later
++                 requests DlCloseModuleLibrary, rz_run_modules_post calls
++                 csoloader_unload(&m->lib) -> linker_destroy() on a zeroed linker
++                 and dereferences NULL. Keep the loader state fully intact in
++                 child zygotes so descendants can still unload cleanly. */
++      if (child_zygote) {
++        LOGD("z-for-m8: child zygote, keeping module library state intact");
++
++        continue;
++      }
++
        LOGD("Abandoning module library at %p", &m->lib);
  
-@@ -1318,16 +1367,17 @@ static void rz_app_specialize_pre(struct zygisk_context *ctx) {
+       csoloader_abandon(&m->lib);
+@@ -1318,16 +1380,17 @@ static void rz_app_specialize_pre(struct zygisk_context *ctx) {
  
      struct stat st;
      if (stat(data_dir, &st) == -1) {
@@ -151,7 +165,7 @@ index 9eca6a0..a88b7ef 100644
      (*ctx->env)->ReleaseStringUTFChars(ctx->env, *ctx->args.app->app_data_dir, data_dir);
    }
  
-@@ -1480,6 +1530,16 @@ static void rz_cleanup(struct zygisk_context *ctx) {
+@@ -1480,6 +1543,16 @@ static void rz_cleanup(struct zygisk_context *ctx) {
  
    if (!is_zygote_child(ctx)) return;
  
