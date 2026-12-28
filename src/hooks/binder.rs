@@ -23,6 +23,28 @@ use zygisk_api::api::{V4, ZygiskApi};
 use super::{Carrier, HookConfig, MobileNetwork};
 use super::power::PowerSpoof;
 
+#[cfg(target_os = "android")]
+#[link(name = "log")]
+unsafe extern "C" {
+    fn __android_log_print(prio: i32, tag: *const c_char, fmt: *const c_char, ...) -> i32;
+}
+
+/// 临时诊断：直接写 logcat（file_logger 在 pre_app_specialize 之后不会 flush 缓冲区）。
+pub(super) fn diag(msg: &str) {
+    #[cfg(target_os = "android")]
+    {
+        if let Ok(c) = std::ffi::CString::new(msg) {
+            unsafe {
+                __android_log_print(4, c"ZFMDBG".as_ptr(), c"%s".as_ptr(), c.as_ptr());
+            }
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = msg;
+    }
+}
+
 const TRANSACTION_INTERFACE: i32 = 1_598_968_902;
 const TRANSACTION_PING: i32 = 1_599_098_439;
 const TRANSACTION_DUMP: i32 = 1_598_246_212;
@@ -233,6 +255,10 @@ unsafe extern "C" fn hooked_transact_native(
     let mut content_call_kind = ContentCallKind::None;
     let mut battery_prop_id: i32 = -1;
 
+    if n < 80 {
+        diag(&format!("call#{n} code={code} flags={flags}"));
+    }
+
     let mut unowned = unsafe { EnvUnowned::from_raw(raw_env) };
     unowned
         .with_env(|jenv| -> Result<(), jni::errors::Error> {
@@ -252,6 +278,11 @@ unsafe extern "C" fn hooked_transact_native(
                 return Ok(());
             }
             let act = resolve_action(jenv, service, code, cfg);
+            if service != ServiceKind::Other
+                && matches!(service, ServiceKind::Battery | ServiceKind::BatteryStats | ServiceKind::Oaid | ServiceKind::Activity)
+            {
+                diag(&format!("probe svc={service:?} code={code} act={act:?}"));
+            }
             if matches!(service, ServiceKind::Battery | ServiceKind::BatteryStats | ServiceKind::Oaid)
                 || matches!(act, MethodAction::RegisterReceiver | MethodAction::BatteryProperty | MethodAction::BatteryCharging)
             {
@@ -926,6 +957,8 @@ fn resolve_action(
         }
     }
 
+    diag(&format!("resolve svc={service:?} code={code} name={method_name:?}"));
+
     let action = match (service, method_name.as_str()) {
         (ServiceKind::Connectivity, "getNetworkCapabilities") => {
             MethodAction::GetNetworkCapabilities
@@ -1481,6 +1514,7 @@ fn patch_headset_intent(jenv: &mut Env, intent: &JObject, power: &PowerSpoof) ->
 
 /// 改写 registerReceiver 返回的 sticky Intent（电量/温度/充电状态/耳机状态）。
 fn patch_receiver_intent_reply(jenv: &mut Env, reply: &JObject, power: &PowerSpoof) {
+    diag("receiver patch enter");
     reset_reply_cursor(jenv, reply);
     if jenv
         .call_method(reply, jni_str!("readException"), jni_sig!("()V"), &[])
@@ -1499,10 +1533,12 @@ fn patch_receiver_intent_reply(jenv: &mut Env, reply: &JObject, power: &PowerSpo
         return;
     };
     if present == 0 {
+        diag("receiver patch: no present");
         info!("receiver patch: no sticky intent in reply");
         reset_reply_cursor(jenv, reply);
         return;
     }
+    diag(&format!("receiver patch present={present}"));
     let Ok(intent_cls) = jenv.find_class(jni_str!("android/content/Intent")) else {
         jenv.exception_clear();
         reset_reply_cursor(jenv, reply);
@@ -1558,6 +1594,7 @@ fn patch_receiver_intent_reply(jenv: &mut Env, reply: &JObject, power: &PowerSpo
         Some("android.intent.action.HEADSET_PLUG") => patch_headset_intent(jenv, &intent_obj, power),
         _ => false,
     };
+    diag(&format!("receiver patch action={action:?} patched={patched}"));
     if !patched {
         reset_reply_cursor(jenv, reply);
         return;
@@ -1592,6 +1629,7 @@ fn patch_battery_property_reply(
         6 => power.charging.map(|m| i64::from(m.status())),
         _ => None,
     };
+    diag(&format!("battprop id={prop_id} new={new_value:?}"));
     let Some(new_value) = new_value else {
         return;
     };
@@ -1621,6 +1659,7 @@ fn patch_battery_property_reply(
         reset_reply_cursor(jenv, reply);
         return;
     };
+    diag(&format!("battprop head result={result} present={present}"));
     info!("battery reply head: result={result} present={present}");
     if result != 0 || present == 0 {
         reset_reply_cursor(jenv, reply);
@@ -1684,6 +1723,7 @@ fn patch_battery_property_reply(
     );
     jenv.exception_clear();
     reset_reply_cursor(jenv, reply);
+    diag(&format!("battprop wrote new={new_value}"));
 }
 
 /// 改写 BatteryManager.isCharging() 走到的 IBatteryStats.isCharging() 回包。
