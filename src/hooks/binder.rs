@@ -119,6 +119,7 @@ enum ServiceKind {
     Battery,
     BatteryStats,
     Oaid,
+    MsaId,
     Other,
 }
 
@@ -162,6 +163,8 @@ enum MethodAction {
     BatteryCharging,
     Oaid,
     OaidTrackLimited,
+    OaidEmpty,
+    OaidFlagTrue,
     ListServices,
 }
 
@@ -513,6 +516,16 @@ unsafe extern "C" fn hooked_transact_native(
                         replace_int_reply(jenv, &reply_obj, 0, true);
                     }
                 }
+                MethodAction::OaidEmpty => {
+                    if cfg.oaid.is_some() {
+                        replace_string_reply(jenv, &reply_obj, "", true);
+                    }
+                }
+                MethodAction::OaidFlagTrue => {
+                    if cfg.oaid.is_some() {
+                        replace_int_reply(jenv, &reply_obj, 1, true);
+                    }
+                }
                 MethodAction::ListServices => {
                     filter_service_list_reply(jenv, &reply_obj);
                 }
@@ -611,6 +624,8 @@ fn classify_proxy(jenv: &mut Env, proxy: &JObject) -> ServiceKind {
         "com.uodis.opendevice.aidl.OpenDeviceIdentifierService"
         | "com.uodis.opendevice.aidl.IOpenDeviceIdentifierService"
         | "com.uodis.opendevice.IOpenDeviceIdentifierService" => ServiceKind::Oaid,
+        // MSA 旧版 SDK 的 AIDL：getOAID/getAAID/getVAID/isDataArrived/isSupported/shutDown。
+        "com.bun.lib.MsaIdInterface" => ServiceKind::MsaId,
         _ => ServiceKind::Other,
     };
     info!("binder classify: desc={desc} kind={kind:?}");
@@ -848,6 +863,21 @@ fn resolve_action(
             MethodAction::OaidTrackLimited
         } else {
             MethodAction::None
+        };
+    }
+
+    if service == ServiceKind::MsaId {
+        // MsaIdInterface：1=getOAID，2=getAAID，3=getVAID，4=isDataArrived，5=isSupported。
+        // AAID 暂不投放，先返回空串；VAID 与 OAID 共用本 App 的假身份。
+        return if cfg.oaid.is_none() {
+            MethodAction::None
+        } else {
+            match code {
+                1 | 3 => MethodAction::Oaid,
+                2 => MethodAction::OaidEmpty,
+                4 | 5 => MethodAction::OaidFlagTrue,
+                _ => MethodAction::None,
+            }
         };
     }
 
@@ -3479,7 +3509,8 @@ fn patch_audio_ports(jenv: &mut Env, list: &JObject, mode: super::power::Headset
         let Some(handle) = audio_get_obj!(jenv, &tpl, "handle", "()Landroid/media/AudioHandle;") else {
             return;
         };
-        let Some(name) = audio_get_obj!(jenv, &tpl, "name", "()Ljava/lang/String;") else {
+        let Ok(wired_name) = jenv.new_string("Wired Headset") else {
+            jenv.exception_clear();
             return;
         };
         let Some(sampling) = audio_get_obj!(jenv, &tpl, "samplingRates", "()[I") else {
@@ -3508,7 +3539,7 @@ fn patch_audio_ports(jenv: &mut Env, list: &JObject, mode: super::power::Headset
         let null_obj = JObject::null();
         let args = [
             JValue::Object(&handle),
-            JValue::Object(&name),
+            JValue::Object(&wired_name),
             JValue::Object(&sampling),
             JValue::Object(&chan_masks),
             JValue::Object(&chan_idx),
