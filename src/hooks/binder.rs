@@ -161,11 +161,13 @@ enum MethodAction {
     BatteryProperty,
     BatteryCharging,
     Oaid,
+    OaidTrackLimited,
     ListServices,
 }
 
 static BINDER_CFG: OnceLock<BinderConfig> = OnceLock::new();
 static ORIG_TRANSACT_NATIVE: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+static ORIG_LIST_AUDIO_PORTS: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static PROXY_CACHE: OnceLock<Mutex<HashMap<(i64, i32), ServiceKind>>> = OnceLock::new();
 static TX_CACHE: OnceLock<Mutex<HashMap<(u8, i32), MethodAction>>> = OnceLock::new();
 static CALL_TX_CODE: OnceLock<i32> = OnceLock::new();
@@ -506,6 +508,11 @@ unsafe extern "C" fn hooked_transact_native(
                         replace_string_reply(jenv, &reply_obj, oaid, true);
                     }
                 }
+                MethodAction::OaidTrackLimited => {
+                    if cfg.oaid.is_some() {
+                        replace_int_reply(jenv, &reply_obj, 0, true);
+                    }
+                }
                 MethodAction::ListServices => {
                     filter_service_list_reply(jenv, &reply_obj);
                 }
@@ -833,8 +840,12 @@ fn resolve_action(
     }
     if service == ServiceKind::Oaid {
         // OaidService AIDL：事务 1 = getOaid():String，事务 2 = isOaidTrackLimited():boolean。
-        return if cfg.oaid.is_some() && code == 1 {
+        return if cfg.oaid.is_none() {
+            MethodAction::None
+        } else if code == 1 {
             MethodAction::Oaid
+        } else if code == 2 {
+            MethodAction::OaidTrackLimited
         } else {
             MethodAction::None
         };
@@ -3376,6 +3387,235 @@ fn init_service_manager_list_code(env: &mut EnvUnowned) {
         .resolve::<ThrowRuntimeExAndDefault>();
 }
 
+fn audio_get_obj<'local>(
+    jenv: &mut Env<'local>,
+    obj: &JObject<'local>,
+    name: &JNIStr,
+    sig: &JNIStr,
+) -> Option<JObject<'local>> {
+    match jenv.call_method(obj, name, sig, &[]) {
+        Ok(v) => v.l().ok(),
+        Err(_) => {
+            jenv.exception_clear();
+            None
+        }
+    }
+}
+
+fn audio_get_int<'local>(
+    jenv: &mut Env<'local>,
+    obj: &JObject<'local>,
+    name: &JNIStr,
+    sig: &JNIStr,
+) -> Option<i32> {
+    match jenv.call_method(obj, name, sig, &[]) {
+        Ok(v) => v.i().ok(),
+        Err(_) => {
+            jenv.exception_clear();
+            None
+        }
+    }
+}
+
+/// 按配置改写 AudioManager.listAudioDevicePorts 填充的端口列表：
+/// - headset=unplugged：移除系统的有线耳机/耳麦端口；
+/// - headset=plugged：如果没有有线耳机端口，就补一个 TYPE_WIRED_HEADSET 的假端口。
+fn patch_audio_ports(jenv: &mut Env, list: &JObject, mode: super::power::HeadsetMode) {
+    let plugged = matches!(mode, super::power::HeadsetMode::Plugged);
+    let size = match jenv
+        .call_method(list, jni_str!("size"), jni_sig!("()I"), &[])
+        .and_then(|v| v.i())
+    {
+        Ok(v) => v,
+        Err(_) => {
+            jenv.exception_clear();
+            return;
+        }
+    };
+    let mut items: Vec<(i32, i32)> = Vec::new();
+    for i in 0..size {
+        let port = match jenv
+            .call_method(
+                list,
+                jni_str!("get"),
+                jni_sig!("(I)Ljava/lang/Object;"),
+                &[JValue::Int(i)],
+            )
+            .and_then(|v| v.l())
+        {
+            Ok(o) if !o.is_null() => o,
+            _ => {
+                jenv.exception_clear();
+                continue;
+            }
+        };
+        let role = audio_get_int(jenv, &port, jni_str!("role"), jni_sig!("()I")).unwrap_or(-1);
+        let ty = audio_get_int(jenv, &port, jni_str!("type"), jni_sig!("()I")).unwrap_or(-1);
+        items.push((role, ty));
+    }
+    let is_wired = |ty: i32| ty == 4 || ty == 8; // OUT_WIRED_HEADSET / OUT_WIRED_HEADPHONES
+    if plugged {
+        if items.iter().any(|(role, ty)| *role == 2 && is_wired(*ty)) {
+            return;
+        }
+        let Some(tpl_idx) = items.iter().position(|(role, _)| *role == 2) else {
+            return;
+        };
+        let tpl = match jenv
+            .call_method(
+                list,
+                jni_str!("get"),
+                jni_sig!("(I)Ljava/lang/Object;"),
+                &[JValue::Int(tpl_idx as i32)],
+            )
+            .and_then(|v| v.l())
+        {
+            Ok(o) if !o.is_null() => o,
+            _ => {
+                jenv.exception_clear();
+                return;
+            }
+        };
+        let Some(handle) = audio_get_obj(
+            jenv,
+            &tpl,
+            jni_str!("handle"),
+            jni_sig!("()Landroid/media/AudioHandle;"),
+        ) else {
+            return;
+        };
+        let Some(name) = audio_get_obj(
+            jenv,
+            &tpl,
+            jni_str!("name"),
+            jni_sig!("()Ljava/lang/String;"),
+        ) else {
+            return;
+        };
+        let Some(sampling) = audio_get_obj(
+            jenv,
+            &tpl,
+            jni_str!("samplingRates"),
+            jni_sig!("()[I"),
+        ) else {
+            return;
+        };
+        let Some(chan_masks) = audio_get_obj(
+            jenv,
+            &tpl,
+            jni_str!("channelMasks"),
+            jni_sig!("()[I"),
+        ) else {
+            return;
+        };
+        let Some(chan_idx) = audio_get_obj(
+            jenv,
+            &tpl,
+            jni_str!("channelIndexMasks"),
+            jni_sig!("()[I"),
+        ) else {
+            return;
+        };
+        let Some(formats) = audio_get_obj(jenv, &tpl, jni_str!("formats"), jni_sig!("()[I")) else {
+            return;
+        };
+        let Some(gains) = audio_get_obj(
+            jenv,
+            &tpl,
+            jni_str!("gains"),
+            jni_sig!("()[Landroid/media/AudioGain;"),
+        ) else {
+            return;
+        };
+        let Ok(addr) = jenv.new_string("") else {
+            jenv.exception_clear();
+            return;
+        };
+        let Ok(cls) = jenv.find_class(jni_str!("android/media/AudioDevicePort")) else {
+            jenv.exception_clear();
+            return;
+        };
+        let null_obj = JObject::null();
+        let args = [
+            JValue::Object(&handle),
+            JValue::Object(&name),
+            JValue::Object(&sampling),
+            JValue::Object(&chan_masks),
+            JValue::Object(&chan_idx),
+            JValue::Object(&formats),
+            JValue::Object(&gains),
+            JValue::Int(4), // AUDIO_DEVICE_OUT_WIRED_HEADSET
+            JValue::Object(&addr),
+            JValue::Object(&null_obj),
+            JValue::Object(&null_obj),
+        ];
+        match jenv.new_object(
+            &cls,
+            jni_sig!(
+                "(Landroid/media/AudioHandle;Ljava/lang/String;[I[I[I[I[Landroid/media/AudioGain;ILjava/lang/String;[I[I)V"
+            ),
+            &args,
+        ) {
+            Ok(fake) => {
+                let _ = jenv.call_method(
+                    list,
+                    jni_str!("add"),
+                    jni_sig!("(Ljava/lang/Object;)Z"),
+                    &[JValue::Object(&fake)],
+                );
+                jenv.exception_clear();
+            }
+            Err(_) => {
+                jenv.exception_clear();
+            }
+        }
+    } else {
+        for i in (0..size).rev() {
+            if let Some((_, ty)) = items.get(i as usize) {
+                if is_wired(*ty) {
+                    let _ = jenv.call_method(
+                        list,
+                        jni_str!("remove"),
+                        jni_sig!("(I)Ljava/lang/Object;"),
+                        &[JValue::Int(i)],
+                    );
+                    jenv.exception_clear();
+                }
+            }
+        }
+    }
+}
+
+type ListAudioPortsFn = unsafe extern "C" fn(*mut c_void, jobject, jobject) -> jint;
+
+unsafe extern "C" fn hooked_list_audio_device_ports(
+    raw_env: *mut c_void,
+    thiz: jobject,
+    ports: jobject,
+) -> jint {
+    let ptr = ORIG_LIST_AUDIO_PORTS.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return -1;
+    }
+    let orig: ListAudioPortsFn = unsafe { core::mem::transmute(ptr) };
+    let ret = unsafe { orig(raw_env, thiz, ports) };
+    if ret == 0 {
+        if let Some(cfg) = BINDER_CFG.get() {
+            if let Some(mode) = cfg.power.headset {
+                let mut unowned = unsafe { EnvUnowned::from_raw(raw_env) };
+                let _ = unowned
+                    .with_env(|jenv| -> Result<(), jni::errors::Error> {
+                        let list = ManuallyDrop::new(unsafe { JObject::from_raw(jenv, ports) });
+                        patch_audio_ports(jenv, &list, mode);
+                        Ok(())
+                    })
+                    .resolve::<ThrowRuntimeExAndDefault>();
+            }
+        }
+    }
+    ret
+}
+
 /// 安装 BinderProxy 原生 method hook；成功返回 true。
 pub(super) fn install(
     api: &mut ZygiskApi<V4>,
@@ -3449,6 +3689,25 @@ pub(super) fn install(
     }
 
     ORIG_TRANSACT_NATIVE.store(methods[0].fnPtr, Ordering::Release);
+
+    if hook_cfg.power.headset.is_some() {
+        let mut audio_methods = [JNINativeMethod {
+            name: c"listAudioDevicePorts".as_ptr() as *mut c_char,
+            signature: c"(Ljava/util/ArrayList;)I".as_ptr() as *mut c_char,
+            fnPtr: hooked_list_audio_device_ports as *mut c_void,
+        }];
+        let audio_env = unsafe { EnvUnowned::from_raw(env.as_raw()) };
+        unsafe {
+            api.hook_jni_native_methods(audio_env, jni_str!("android/media/AudioManager"), &mut audio_methods);
+        }
+        if !audio_methods[0].fnPtr.is_null()
+            && audio_methods[0].fnPtr != (hooked_list_audio_device_ports as *mut c_void)
+        {
+            ORIG_LIST_AUDIO_PORTS.store(audio_methods[0].fnPtr, Ordering::Release);
+            info!("Installed AudioManager.listAudioDevicePorts hook");
+        }
+    }
+
     info!(
         "Installed Zygisk BinderProxy hook: aid={} serial={} imei={} bt={} wifi={} cellular={} net={}/{} ram={:?} loc={} power={}",
         cfg.android_id.as_deref().unwrap_or("-"),
