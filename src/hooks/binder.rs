@@ -3586,19 +3586,20 @@ fn patch_audio_ports(jenv: &mut Env, list: &JObject, mode: super::power::Headset
     }
 }
 
-type ListAudioPortsFn = unsafe extern "C" fn(*mut c_void, jobject, jobject) -> jint;
+type ListAudioPortsFn = unsafe extern "C" fn(*mut c_void, jobject, jobject, jobject) -> jint;
 
 unsafe extern "C" fn hooked_list_audio_device_ports(
     raw_env: *mut c_void,
     thiz: jobject,
     ports: jobject,
+    generation: jobject,
 ) -> jint {
     let ptr = ORIG_LIST_AUDIO_PORTS.load(Ordering::Acquire);
     if ptr.is_null() {
         return -1;
     }
     let orig: ListAudioPortsFn = unsafe { core::mem::transmute(ptr) };
-    let ret = unsafe { orig(raw_env, thiz, ports) };
+    let ret = unsafe { orig(raw_env, thiz, ports, generation) };
     if ret == 0 {
         if let Some(cfg) = BINDER_CFG.get() {
             if let Some(mode) = cfg.power.headset {
@@ -3692,19 +3693,19 @@ pub(super) fn install(
 
     if hook_cfg.power.headset.is_some() {
         let mut audio_methods = [JNINativeMethod {
-            name: c"listAudioDevicePorts".as_ptr() as *mut c_char,
-            signature: c"(Ljava/util/ArrayList;)I".as_ptr() as *mut c_char,
+            name: c"listAudioPorts".as_ptr() as *mut c_char,
+            signature: c"(Ljava/util/ArrayList;[I)I".as_ptr() as *mut c_char,
             fnPtr: hooked_list_audio_device_ports as *mut c_void,
         }];
         let audio_env = unsafe { EnvUnowned::from_raw(env.as_raw()) };
         unsafe {
-            api.hook_jni_native_methods(audio_env, jni_str!("android/media/AudioManager"), &mut audio_methods);
+            api.hook_jni_native_methods(audio_env, jni_str!("android/media/AudioSystem"), &mut audio_methods);
         }
         if !audio_methods[0].fnPtr.is_null()
             && audio_methods[0].fnPtr != (hooked_list_audio_device_ports as *mut c_void)
         {
             ORIG_LIST_AUDIO_PORTS.store(audio_methods[0].fnPtr, Ordering::Release);
-            info!("Installed AudioManager.listAudioDevicePorts hook");
+            info!("Installed AudioSystem.listAudioPorts hook");
         }
     }
 
