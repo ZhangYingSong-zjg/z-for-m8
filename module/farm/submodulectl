@@ -1,0 +1,223 @@
+#!/system/bin/sh
+# z-for-m8 子模块配置读写器（由 farm-agent 调用）
+# 用法：
+#   submodulectl read
+#   submodulectl write <module> <file_key> <encoding> <action> <base64_content>
+#   submodulectl action <action>
+# 说明：只操作模块自己的配置目录和各子模块既有运行配置，不动系统分区。
+
+FARM_DIR="${FARM_DIR:-/data/adb/farm}"
+MODDIR="/data/adb/modules/z-for-m8"
+ARCH_DIR="/data/adb/z-for-m8/archive/submodules"
+FLAGS="/data/adb/z-for-m8/config/submodules.conf"
+OMK_DIR="/data/misc/keystore/omk"
+OMK_STATE="/data/adb/omk"
+LOG="$FARM_DIR/logs/submodule.log"
+
+mkdir -p "$FARM_DIR/logs" "$ARCH_DIR" /data/adb/z-for-m8/config 2>/dev/null
+
+log() {
+    echo "$(date '+%m-%d %H:%M:%S' 2>/dev/null) $*" >> "$LOG" 2>/dev/null
+}
+
+find_hma_file() {
+    for d in /data/misc/hide_my_applist*; do
+        if [ -f "$d/config.json" ]; then
+            printf '%s' "$d/config.json"
+            return 0
+        fi
+    done
+    return 1
+}
+
+b64file() {
+    f="$1"; enc="$2"
+    if [ ! -f "$f" ]; then
+        printf '-'
+        return 0
+    fi
+    if [ "$enc" = "gz" ]; then
+        gzip -c "$f" 2>/dev/null | base64 2>/dev/null | tr -d '\n'
+    else
+        base64 "$f" 2>/dev/null | tr -d '\n'
+    fi
+}
+
+do_read() {
+    hma="$(find_hma_file)"
+    echo "ZFM_SUB_READ_V2"
+    echo "FILE hma_config gz $(b64file "$hma" gz)"
+    echo "FILE omk_injector raw $(b64file "$OMK_DIR/injector.toml" raw)"
+    echo "FILE omk_keybox raw $(b64file "$OMK_DIR/keybox.xml" raw)"
+    echo "FILE omk_config raw $(b64file "$OMK_DIR/config.toml" raw)"
+    echo "FILE flags raw $(b64file "$FLAGS" raw)"
+    echo "FILE farm_conf raw $(b64file "$FARM_DIR/agent.conf" raw)"
+    echo "INFO"
+    echo "hma_path=$hma"
+    kvp="$(cat "$OMK_STATE/keymint-daemon.pid" 2>/dev/null)"
+    insp="$(cat "$OMK_STATE/injector-daemon.pid" 2>/dev/null)"
+    echo "keymint_pid=${kvp:-0}"
+    if [ -n "$kvp" ] && kill -0 "$kvp" 2>/dev/null; then echo "keymint_running=1"; else echo "keymint_running=0"; fi
+    echo "injector_pid=${insp:-0}"
+    if [ -n "$insp" ] && kill -0 "$insp" 2>/dev/null; then echo "injector_running=1"; else echo "injector_running=0"; fi
+    if command -v pm >/dev/null 2>&1 && pm path com.uodis.opendevice >/dev/null 2>&1; then
+        echo "oaid_provider=installed"
+        if pm list packages -d 2>/dev/null | grep -q '^package:com.uodis.opendevice$'; then
+            echo "oaid_provider_enabled=0"
+        else
+            echo "oaid_provider_enabled=1"
+        fi
+    else
+        echo "oaid_provider=missing"
+        echo "oaid_provider_enabled=0"
+    fi
+    echo "thermal_engine=$(getprop init.svc.thermal-engine 2>/dev/null)"
+    echo "shutdown_temp=$(cmd overlay lookup --user 0 android android:integer/config_shutdownBatteryTemperature 2>/dev/null)"
+    echo "module_version=$(grep '^version=' "$MODDIR/module.prop" 2>/dev/null | head -n 1 | cut -d= -f2-)"
+    fp="$(cat "$FARM_DIR/agent.pid" 2>/dev/null)"
+    echo "farm_pid=${fp:-0}"
+    if [ -n "$fp" ] && kill -0 "$fp" 2>/dev/null; then echo "farm_running=1"; else echo "farm_running=0"; fi
+}
+
+run_action() {
+    act="$1"
+    [ -n "$act" ] || return 0
+    case "$act" in
+        none)
+            return 0
+            ;;
+        restart_omk)
+            mkdir -p "$OMK_STATE" 2>/dev/null
+            : > "$OMK_STATE/restart.keymint"
+            : > "$OMK_STATE/restart.injector"
+            log "action restart_omk"
+            return 0
+            ;;
+        apply_flags)
+            [ -f "$FLAGS" ] && . "$FLAGS"
+            if [ "${OAID_PROVIDER:-1}" = "1" ]; then
+                if [ -f "$MODDIR/oaid-provider.apk" ] && command -v pm >/dev/null 2>&1; then
+                    pm path com.uodis.opendevice >/dev/null 2>&1 || pm install -r "$MODDIR/oaid-provider.apk" >/dev/null 2>&1
+                fi
+                command -v pm >/dev/null 2>&1 && pm enable --user 0 com.uodis.opendevice >/dev/null 2>&1
+                [ -x "$FARM_DIR/oaid-sync" ] && "$FARM_DIR/oaid-sync" >/dev/null 2>&1
+            else
+                command -v pm >/dev/null 2>&1 && pm disable-user --user 0 com.uodis.opendevice >/dev/null 2>&1
+            fi
+            log "action apply_flags OAID_PROVIDER=${OAID_PROVIDER:-1}"
+            return 0
+            ;;
+        sync_oaid)
+            [ -x "$FARM_DIR/oaid-sync" ] && "$FARM_DIR/oaid-sync" 2>/dev/null
+            log "action sync_oaid"
+            return 0
+            ;;
+        restart_farm)
+            pid="$(cat "$FARM_DIR/agent.pid" 2>/dev/null)"
+            tmp="/data/local/tmp/zfm_restart_farm.sh"
+            cat > "$tmp" <<EOF
+#!/system/bin/sh
+sleep 2
+[ -n "$pid" ] && kill -9 "$pid" 2>/dev/null
+rm -f "$FARM_DIR/agent.pid"
+cd "$FARM_DIR" || exit 0
+setsid sh "$FARM_DIR/farm-agent.sh" >/dev/null 2>&1 &
+EOF
+            chmod 755 "$tmp" 2>/dev/null
+            if command -v setsid >/dev/null 2>&1; then
+                setsid sh "$tmp" >/dev/null 2>&1 &
+            else
+                sh "$tmp" >/dev/null 2>&1 &
+            fi
+            log "action restart_farm"
+            return 0
+            ;;
+        *)
+            echo "unknown action: $act"
+            return 1
+            ;;
+    esac
+}
+
+do_write() {
+    module="$1"; file_key="$2"; enc="$3"; actions="$4"; b64="$5"
+    [ -n "$file_key" ] && [ -n "$b64" ] && [ "$b64" != "-" ] || { echo "missing arguments"; return 1; }
+    case "$file_key" in
+        hma_config)
+            target="$(find_hma_file)"
+            [ -n "$target" ] || { echo "hma config not found"; return 1; }
+            owner="system:system"; mode="600"; sel="u:object_r:system_data_file:s0"
+            ;;
+        omk_injector)
+            target="$OMK_DIR/injector.toml"; owner="1017:1017"; mode="600"; sel=""
+            ;;
+        omk_keybox)
+            target="$OMK_DIR/keybox.xml"; owner="1017:1017"; mode="600"; sel=""
+            ;;
+        omk_config)
+            target="$OMK_DIR/config.toml"; owner="1017:1017"; mode="660"; sel=""
+            ;;
+        flags)
+            target="$FLAGS"; owner="0:0"; mode="600"; sel=""
+            ;;
+        farm_conf)
+            target="$FARM_DIR/agent.conf"; owner="0:0"; mode="600"; sel=""
+            ;;
+        *)
+            echo "unknown file_key: $file_key"
+            return 1
+            ;;
+    esac
+
+    tmp="$target.tmp.$$"
+    if [ "$enc" = "gz" ]; then
+        printf '%s' "$b64" | base64 -d 2>/dev/null | gzip -dc > "$tmp" 2>/dev/null
+    else
+        printf '%s' "$b64" | base64 -d > "$tmp" 2>/dev/null
+    fi
+    rc=$?
+    if [ "$rc" -ne 0 ] || [ ! -s "$tmp" ]; then
+        rm -f "$tmp"
+        echo "decode failed"
+        return 1
+    fi
+
+    if [ -f "$target" ]; then
+        bak="$ARCH_DIR/${file_key}-$(date '+%Y%m%d-%H%M%S' 2>/dev/null).bak"
+        cp -f "$target" "$bak" 2>/dev/null
+        chmod 600 "$bak" 2>/dev/null
+    fi
+    chown "$owner" "$tmp" 2>/dev/null
+    chmod "$mode" "$tmp" 2>/dev/null
+    [ -n "$sel" ] && chcon "$sel" "$tmp" 2>/dev/null
+    mv -f "$tmp" "$target" || { rm -f "$tmp"; echo "write failed"; return 1; }
+    [ -n "$sel" ] && chcon "$sel" "$target" 2>/dev/null
+    log "write $file_key module=$module bytes=$(wc -c < "$target" 2>/dev/null)"
+
+    oldifs="$IFS"
+    IFS=','
+    for a in $actions; do
+        IFS="$oldifs"
+        run_action "$a" || true
+        IFS=','
+    done
+    IFS="$oldifs"
+    echo "ok module=$module file=$file_key bytes=$(wc -c < "$target" 2>/dev/null)"
+    return 0
+}
+
+case "$1" in
+    read)
+        do_read
+        ;;
+    write)
+        do_write "$2" "$3" "$4" "$5" "$6"
+        ;;
+    action)
+        run_action "$2"
+        ;;
+    *)
+        echo "usage: submodulectl read|write|action"
+        exit 2
+        ;;
+esac

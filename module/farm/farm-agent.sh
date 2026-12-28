@@ -282,13 +282,46 @@ run_command() {
                 code=1
             fi
             ;;
+        submodule.read)
+            if [ -x "$FARM_DIR/submodulectl" ]; then
+                out=$("$FARM_DIR/submodulectl" read 2>&1)
+                code=$?
+            else
+                out="submodulectl missing"
+                code=1
+            fi
+            ;;
+        submodule.write)
+            oldifs=$IFS
+            IFS='|'
+            set -- $payload
+            IFS=$oldifs
+            if [ -x "$FARM_DIR/submodulectl" ]; then
+                out=$("$FARM_DIR/submodulectl" write "$1" "$2" "$3" "$4" "$5" 2>&1)
+                code=$?
+            else
+                out="submodulectl missing"
+                code=1
+            fi
+            ;;
+        submodule.action)
+            if [ -x "$FARM_DIR/submodulectl" ]; then
+                out=$("$FARM_DIR/submodulectl" action "$payload" 2>&1)
+                code=$?
+            else
+                out="submodulectl missing"
+                code=1
+            fi
+            ;;
         *)
             out="unknown command type: $ctype"
             code=2
             ;;
     esac
     if [ "$code" -eq 0 ]; then ok=true; else ok=false; fi
-    out_trim=$(printf '%s' "$out" | head -c 24000)
+    out_limit=24000
+    [ "$ctype" = "submodule.read" ] && out_limit=240000
+    out_trim=$(printf '%s' "$out" | head -c "$out_limit")
     ob64=$(printf '%s' "$out_trim" | base64 | tr -d '\n')
     body=$(printf '{"ok":%s,"code":%s,"msg":"done","output_b64":"%s"}' "$ok" "$code" "$ob64")
     api -X POST "$FARM_URL/api/commands/$cid/result" -d "$body" >/dev/null
@@ -320,10 +353,29 @@ while true; do
     fi
 
     resp=$(api -X POST "$FARM_URL/api/devices/$DEVICE_ID/commands/claim" -d '{}')
-    cid=$(printf '%s' "$resp" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+    # 避免 sed 在几十 KB 的单行 JSON 上回溯卡死：直接用 shell 参数展开截取字段
+    cid=""
+    case "$resp" in
+        *'"id":"'*)
+            cid="${resp#*'"id":"'}"
+            cid="${cid%%'"'*}"
+            ;;
+    esac
     if [ -n "$cid" ]; then
-        ctype=$(printf '%s' "$resp" | sed -n 's/.*"type":"\([^"]*\)".*/\1/p')
-        payload_b64=$(printf '%s' "$resp" | sed -n 's/.*"payload":"\([^"]*\)".*/\1/p')
+        ctype=""
+        case "$resp" in
+            *'"type":"'*)
+                ctype="${resp#*'"type":"'}"
+                ctype="${ctype%%'"'*}"
+                ;;
+        esac
+        payload_b64=""
+        case "$resp" in
+            *'"payload":"'*)
+                payload_b64="${resp#*'"payload":"'}"
+                payload_b64="${payload_b64%%'"'*}"
+                ;;
+        esac
         payload=$(printf '%s' "$payload_b64" | base64 -d 2>/dev/null)
         run_command "$ctype" "$payload"
     else

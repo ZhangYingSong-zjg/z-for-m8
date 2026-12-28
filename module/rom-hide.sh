@@ -9,6 +9,12 @@ LOG_DIR="/data/adb/z-for-m8/logs"
 LOG="$LOG_DIR/rom-hide.log"
 mkdir -p "$LOG_DIR" 2>/dev/null
 
+# 子模块开关（总控台「模块设置」写入；缺失时全部按默认开启）
+FLAGS="/data/adb/z-for-m8/config/submodules.conf"
+[ -f "$FLAGS" ] && . "$FLAGS"
+: "${ROM_PROPS:=1}"
+: "${ROM_SUSFS:=1}"
+
 log() {
     echo "$(date '+%m-%d %H:%M:%S' 2>/dev/null) $*" >> "$LOG" 2>/dev/null
 }
@@ -141,7 +147,8 @@ ensure_hma_config() {
     fi
     [ -n "$hdir" ] || return 0
 
-    if [ ! -f "$hdir/config.json" ] || ! cmp -s "$init_cfg" "$hdir/config.json"; then
+    # 只在运行配置缺失时用种子初始化，避免每次开机覆盖总控台对 HMA 的修改
+    if [ ! -f "$hdir/config.json" ]; then
         cp -f "$init_cfg" "$hdir/config.json" 2>/dev/null || return 0
         chown system:system "$hdir" "$hdir/config.json" 2>/dev/null
         chmod 700 "$hdir" 2>/dev/null
@@ -151,8 +158,16 @@ ensure_hma_config() {
     fi
 }
 
-sanitize_props
-hide_paths
+if [ "${ROM_PROPS:-1}" = "1" ]; then
+    sanitize_props
+else
+    log "ROM_PROPS=0 skip sanitize_props"
+fi
+if [ "${ROM_SUSFS:-1}" = "1" ]; then
+    hide_paths
+else
+    log "ROM_SUSFS=0 skip hide_paths"
+fi
 ensure_hma_config
 log "rom-hide done"
 exit 0

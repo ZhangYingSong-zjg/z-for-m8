@@ -85,8 +85,14 @@ if [ -f "$MODPATH/farm/farm-agent.sh" ] && [ -f "$MODPATH/farm/spoofctl" ]; then
     cp -f "$MODPATH/farm/farm-agent.sh" "$FARM_DIR/farm-agent.sh"
     cp -f "$MODPATH/farm/spoofctl" "$FARM_DIR/spoofctl"
     [ -f "$MODPATH/farm/oaid-sync" ] && cp -f "$MODPATH/farm/oaid-sync" "$FARM_DIR/oaid-sync"
-    chmod 755 "$FARM_DIR/farm-agent.sh" "$FARM_DIR/spoofctl" "$FARM_DIR/oaid-sync" 2>/dev/null
+    [ -f "$MODPATH/farm/submodulectl" ] && cp -f "$MODPATH/farm/submodulectl" "$FARM_DIR/submodulectl"
+    chmod 755 "$FARM_DIR/farm-agent.sh" "$FARM_DIR/spoofctl" "$FARM_DIR/oaid-sync" "$FARM_DIR/submodulectl" 2>/dev/null
     tr_print "- 群控代理已部署到: $FARM_DIR" "- Farm agent deployed to: $FARM_DIR"
+fi
+# 子模块开关：首次安装写入默认值，已有配置不覆盖
+if [ -f "$MODPATH/submodules.default.conf" ] && [ ! -f "$CONFIG_DIR/submodules.conf" ]; then
+    cp -f "$MODPATH/submodules.default.conf" "$CONFIG_DIR/submodules.conf"
+    chmod 600 "$CONFIG_DIR/submodules.conf"
 fi
 # OAID Provider：普通数据区 App，不改系统分区；安装失败时由 service.sh 开机重试
 if [ -f "$MODPATH/oaid-provider.apk" ] && command -v pm >/dev/null 2>&1; then

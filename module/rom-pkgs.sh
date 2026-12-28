@@ -7,9 +7,17 @@ LOG_DIR="/data/adb/z-for-m8/logs"
 LOG="$LOG_DIR/rom-hide.log"
 mkdir -p "$LOG_DIR" 2>/dev/null
 
+FLAGS="/data/adb/z-for-m8/config/submodules.conf"
+[ -f "$FLAGS" ] && . "$FLAGS"
+
 log() {
     echo "$(date '+%m-%d %H:%M:%S' 2>/dev/null) $*" >> "$LOG" 2>/dev/null
 }
+
+if [ "${ROM_PKGS:-1}" != "1" ]; then
+    log "ROM_PKGS=0 skip rom-pkgs"
+    exit 0
+fi
 
 i=0
 while [ "$(getprop sys.boot_completed 2>/dev/null)" != "1" ] && [ "$i" -lt 60 ]; do
