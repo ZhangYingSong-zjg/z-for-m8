@@ -17,15 +17,19 @@ use crate::config::MergedAppConfig;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum MobileNetwork {
     FourG,
-    #[default]
     FiveG,
+    /// 不伪装网络：沿用设备真实网络（WiFi / 蜂窝均可）。
+    /// 默认值。只有显式配了 4g/5g 才强制蜂窝，避免身份改参把 App 的网络判断搞坏。
+    #[default]
+    Keep,
 }
 
 impl MobileNetwork {
     fn from_config(value: Option<&str>) -> Self {
-        match value.map(str::trim).map(str::to_ascii_lowercase) {
-            Some(v) if v == "4g" || v == "lte" => Self::FourG,
-            _ => Self::FiveG,
+        match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("4g") | Some("lte") => Self::FourG,
+            Some("5g") | Some("nr") => Self::FiveG,
+            _ => Self::Keep,
         }
     }
 
@@ -43,7 +47,11 @@ impl MobileNetwork {
     }
 
     pub(super) fn short_name(self) -> &'static str {
-        if self.is_5g() { "5G" } else { "4G" }
+        match self {
+            Self::FiveG => "5G",
+            Self::FourG => "4G",
+            Self::Keep => "keep",
+        }
     }
 }
 
@@ -258,9 +266,13 @@ impl HookConfig {
             },
             rom_hide: false,
         };
-        // 工作室机器无 SIM、通过网卡联网：只要该 App 有任意改参配置，就统一按 4G/5G 移动数据呈现。
-        // 这里不能把 rom_hide 算进「有改参配置」，否则没配改参的 App 也会被强行改成蜂窝网络。
-        cfg.force_cellular = cfg.has_any();
+        // 网络伪装与身份伪装解耦：只有显式配了 mobile_network = "4g"/"5g" 才强制蜂窝。
+        // 身份字段（imei/oaid/android_id/mac/serial/gpu/location/power…）只改身份，不动网络，
+        // 否则 App 会看到「系统说 5G 移动数据、实际是 WiFi 且无 SIM」的自相矛盾状态而判成断网。
+        cfg.force_cellular = matches!(
+            cfg.mobile_network,
+            MobileNetwork::FourG | MobileNetwork::FiveG
+        );
         cfg.rom_hide = true;
         cfg
     }

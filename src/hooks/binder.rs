@@ -1035,7 +1035,7 @@ fn resolve_action(
         (ServiceKind::BatteryStats, "isCharging") => MethodAction::BatteryCharging,
         (ServiceKind::Location, "getLastLocation") => MethodAction::GetLastLocation,
         (ServiceKind::Wifi, "getConnectionInfo") => MethodAction::GetWifiConnectionInfo,
-        (ServiceKind::Wifi, "getWifiEnabledState" | "getWifiState") => {
+        (ServiceKind::Wifi, "getWifiEnabledState" | "getWifiState") if cfg.force_cellular => {
             MethodAction::GetWifiEnabledState
         }
         (ServiceKind::DeviceIdentifiers, name) if name.contains("Serial") => {
@@ -1046,29 +1046,36 @@ fn resolve_action(
         {
             MethodAction::Imei
         }
-        (ServiceKind::Telephony, name) if name.starts_with("getDataState") => {
+        (ServiceKind::Telephony, name)
+            if cfg.force_cellular && name.starts_with("getDataState") =>
+        {
             MethodAction::TelephonyDataState
         }
         (ServiceKind::Telephony, name)
-            if name.contains("NetworkType") && !name.contains("Name") =>
+            if cfg.force_cellular && name.contains("NetworkType") && !name.contains("Name") =>
         {
             MethodAction::TelephonyNetworkType
         }
-        (ServiceKind::Telephony, name) if name.starts_with("getSimState") => {
+        (ServiceKind::Telephony, name) if cfg.force_cellular && name.starts_with("getSimState") => {
             MethodAction::TelephonySimState
         }
-        (ServiceKind::Telephony, name) if name.starts_with("getActivePhoneType") => {
+        (ServiceKind::Telephony, name)
+            if cfg.force_cellular && name.starts_with("getActivePhoneType") =>
+        {
             MethodAction::TelephonyPhoneType
         }
-        (ServiceKind::Telephony, name) if name.starts_with("getNetworkCountryIso") => {
+        (ServiceKind::Telephony, name)
+            if cfg.force_cellular && name.starts_with("getNetworkCountryIso") =>
+        {
             MethodAction::TelephonyCountryIso
         }
         (ServiceKind::Telephony, name)
-            if name.starts_with("isDataEnabled") || name == "getDataEnabled" =>
+            if cfg.force_cellular
+                && (name.starts_with("isDataEnabled") || name == "getDataEnabled") =>
         {
             MethodAction::TelephonyDataEnabled
         }
-        (ServiceKind::Telephony, name) if name.starts_with("hasIccCard") => {
+        (ServiceKind::Telephony, name) if cfg.force_cellular && name.starts_with("hasIccCard") => {
             MethodAction::TelephonyHasIcc
         }
         (
