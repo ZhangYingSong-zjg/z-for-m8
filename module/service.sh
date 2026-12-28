@@ -19,6 +19,7 @@ fi
 : "${THERMAL_OFF:=1}"
 : "${THERMAL_SHUTDOWN_TEMP:=90}"
 : "${OAID_PROVIDER:=1}"
+: "${OMK_AUTO_ADD:=1}"
 
 # 0) libstagefright NoMount 重定向：让普通 App 读不到带 lineage 符号的原生库副本
 if [ "$ROM_NOMOUNT" = "1" ] && [ -x /data/adb/ksu/bin/ksud ]; then
@@ -34,7 +35,17 @@ if [ "$ROM_PKGS" = "1" ] && [ -f "$MODDIR/rom-pkgs.sh" ]; then
     fi
 fi
 
-# 1) 温控关闭（原 thermal-off 模块；THERMAL_OFF=0 时脚本自行撤掉旧 overlay 并恢复 thermal-engine）
+# 1) 内置 KeyMint (oh_my_keymint) 服务：启动 keymint / injector 守护并做环境属性隐藏
+OMK_SERVICE="$MODDIR/submods/omk/service.sh"
+if [ -f "$OMK_SERVICE" ]; then
+    if command -v setsid >/dev/null 2>&1; then
+        setsid sh "$OMK_SERVICE" >/dev/null 2>&1 &
+    else
+        sh "$OMK_SERVICE" >/dev/null 2>&1 &
+    fi
+fi
+
+# 2) 温控关闭（原 thermal-off 模块；THERMAL_OFF=0 时脚本自行撤掉旧 overlay 并恢复 thermal-engine）
 if [ -f "$MODDIR/thermal-off.sh" ]; then
     if command -v setsid >/dev/null 2>&1; then
         setsid sh "$MODDIR/thermal-off.sh" >/dev/null 2>&1 &
@@ -57,7 +68,20 @@ if [ -f "$MODDIR/farm/farm-agent.sh" ] && [ -f "$MODDIR/farm/spoofctl" ]; then
     cp -f "$MODDIR/farm/spoofctl" "$FARM_DIR/spoofctl"
     [ -f "$MODDIR/farm/oaid-sync" ] && cp -f "$MODDIR/farm/oaid-sync" "$FARM_DIR/oaid-sync"
     [ -f "$MODDIR/farm/submodulectl" ] && cp -f "$MODDIR/farm/submodulectl" "$FARM_DIR/submodulectl"
-    chmod 755 "$FARM_DIR/farm-agent.sh" "$FARM_DIR/spoofctl" "$FARM_DIR/oaid-sync" "$FARM_DIR/submodulectl" 2>/dev/null
+    [ -f "$MODDIR/farm/omk-autoadd.sh" ] && cp -f "$MODDIR/farm/omk-autoadd.sh" "$FARM_DIR/omk-autoadd.sh"
+    chmod 755 "$FARM_DIR/farm-agent.sh" "$FARM_DIR/spoofctl" "$FARM_DIR/oaid-sync" "$FARM_DIR/submodulectl" "$FARM_DIR/omk-autoadd.sh" 2>/dev/null
+fi
+
+# 4.1) OMK 自动收录新装 App 常驻进程（开关 OMK_AUTO_ADD，默认开；进程自己读开关，切换后无需重启）
+if [ -f "$FARM_DIR/omk-autoadd.sh" ]; then
+    old_pid=$(cat "$CFG_DIR/omk-autoadd.pid" 2>/dev/null)
+    if [ -z "$old_pid" ] || ! kill -0 "$old_pid" 2>/dev/null || ! grep -qa 'omk-autoadd' "/proc/$old_pid/cmdline" 2>/dev/null; then
+        if command -v setsid >/dev/null 2>&1; then
+            setsid sh "$FARM_DIR/omk-autoadd.sh" </dev/null >/dev/null 2>&1 &
+        else
+            sh "$FARM_DIR/omk-autoadd.sh" </dev/null >/dev/null 2>&1 &
+        fi
+    fi
 fi
 
 # 5) OAID Provider（可关闭）：启用时补装并把当前 App 的 OAID 映射同步过去

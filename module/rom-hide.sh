@@ -133,6 +133,31 @@ hide_paths() {
     done
 }
 
+ensure_hma_config() {
+    init_cfg="/data/adb/modules/z-for-m8/rom-hide/hma-config.json"
+    [ -f "$init_cfg" ] || return 0
+
+    hdir=""
+    for d in /data/misc/hide_my_applist*; do
+        [ -d "$d" ] && hdir="$d" && break
+    done
+    if [ -z "$hdir" ]; then
+        hdir="/data/misc/hide_my_applist_zform8"
+        mkdir -p "$hdir" 2>/dev/null
+    fi
+    [ -n "$hdir" ] || return 0
+
+    # 只在运行配置缺失时用种子初始化，避免每次开机覆盖总控台对 HMA 的修改
+    if [ ! -f "$hdir/config.json" ]; then
+        cp -f "$init_cfg" "$hdir/config.json" 2>/dev/null || return 0
+        chown system:system "$hdir" "$hdir/config.json" 2>/dev/null
+        chmod 700 "$hdir" 2>/dev/null
+        chmod 600 "$hdir/config.json" 2>/dev/null
+        chcon u:object_r:system_data_file:s0 "$hdir" "$hdir/config.json" 2>/dev/null
+        log "seeded HMA config $hdir/config.json"
+    fi
+}
+
 if [ "${ROM_PROPS:-1}" = "1" ]; then
     sanitize_props
 else
@@ -143,5 +168,6 @@ if [ "${ROM_SUSFS:-1}" = "1" ]; then
 else
     log "ROM_SUSFS=0 skip hide_paths"
 fi
+ensure_hma_config
 log "rom-hide done"
 exit 0
