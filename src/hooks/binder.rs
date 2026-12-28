@@ -1361,24 +1361,21 @@ fn read_parcel_call_int(jenv: &mut Env, parcel: &JObject) -> Option<i32> {
         .call_method(parcel, jni_str!("dataPosition"), jni_sig!("()I"), &[])
         .and_then(|v| v.i())
         .ok()?;
-    let _ = jenv.call_method(
-        parcel,
-        jni_str!("setDataPosition"),
-        jni_sig!("(I)V"),
-        &[JValue::Int(0)],
-    );
-    let result = match jenv.call_method(
-        parcel,
-        jni_str!("readInterfaceToken"),
-        jni_sig!("()Ljava/lang/CharSequence;"),
-        &[],
-    ) {
-        Ok(_) => jenv
+    let mut step = || -> Option<i32> {
+        // writeInterfaceToken 写的是：strict-mode 策略 int + 接口名字符串。
+        let _ = jenv
             .call_method(parcel, jni_str!("readInt"), jni_sig!("()I"), &[])
             .and_then(|v| v.i())
-            .ok(),
-        Err(_) => None,
+            .ok()?;
+        let _ = jenv
+            .call_method(parcel, jni_str!("readString"), jni_sig!("()Ljava/lang/String;"), &[])
+            .and_then(|v| v.l())
+            .ok()?;
+        jenv.call_method(parcel, jni_str!("readInt"), jni_sig!("()I"), &[])
+            .and_then(|v| v.i())
+            .ok()
     };
+    let result = step();
     let _ = jenv.call_method(
         parcel,
         jni_str!("setDataPosition"),
@@ -1483,6 +1480,14 @@ fn patch_battery_intent(jenv: &mut Env, intent: &JObject, power: &PowerSpoof) ->
         bundle_put_int(jenv, &extras, "status", charging.status());
         bundle_put_int(jenv, &extras, "plugged", charging.plugged());
     }
+    // Intent.getExtras() 返回的是 mExtras 的拷贝，改完必须 replaceExtras 写回 Intent。
+    let _ = jenv.call_method(
+        intent,
+        jni_str!("replaceExtras"),
+        jni_sig!("(Landroid/os/Bundle;)V"),
+        &[JValue::Object(&extras)],
+    );
+    jenv.exception_clear();
     true
 }
 
@@ -1509,6 +1514,13 @@ fn patch_headset_intent(jenv: &mut Env, intent: &JObject, power: &PowerSpoof) ->
         "name",
         if plugged { Some("Wired Headset") } else { None },
     );
+    let _ = jenv.call_method(
+        intent,
+        jni_str!("replaceExtras"),
+        jni_sig!("(Landroid/os/Bundle;)V"),
+        &[JValue::Object(&extras)],
+    );
+    jenv.exception_clear();
     true
 }
 
@@ -1695,12 +1707,13 @@ fn patch_battery_property_reply(
         reset_reply_cursor(jenv, reply);
         return;
     };
-    let _ = jenv.call_method(
+    let set_ret = jenv.call_method(
         &prop_obj,
         jni_str!("setLong"),
         jni_sig!("(J)V"),
         &[JValue::Long(new_value)],
     );
+    diag(&format!("battprop setLong ok={}", set_ret.is_ok()));
     jenv.exception_clear();
     clear_and_write_no_exception(jenv, reply);
     let _ = jenv.call_method(
