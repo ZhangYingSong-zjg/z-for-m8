@@ -1195,10 +1195,10 @@ unsafe extern "C" fn hooked_readlink_chk(
         }
     };
     if path.is_null() {
-        return call_orig(path, buf, len, buflen);
+        return call_orig(path, buf, len);
     }
     let Some(_guard) = FsGuard::enter() else {
-        return call_orig(path, buf, len, buflen);
+        return call_orig(path, buf, len);
     };
     let bytes = unsafe { CStr::from_ptr(path) }.to_bytes();
     if bytes.starts_with(b"/")
@@ -1207,7 +1207,7 @@ unsafe extern "C" fn hooked_readlink_chk(
     {
         return unsafe { copy_fake_link_target(ff, buf, len) };
     }
-    call_orig(path, buf, len, buflen)
+    call_orig(path, buf, len)
 }
 
 unsafe extern "C" fn hooked_readlinkat(
