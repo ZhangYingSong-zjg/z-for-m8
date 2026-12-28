@@ -299,7 +299,12 @@ unsafe extern "C" fn hooked_transact_native(
                 }
             } else if act == MethodAction::BatteryProperty {
                 let data_obj = ManuallyDrop::new(unsafe { JObject::from_raw(jenv, data) });
-                battery_prop_id = read_parcel_call_int(jenv, &data_obj).unwrap_or(-1);
+                battery_prop_id = read_parcel_call_int(
+                    jenv,
+                    &data_obj,
+                    "android.os.IBatteryPropertiesRegistrar",
+                )
+                .unwrap_or(-1);
                 if battery_prop_id < 0 {
                     return Ok(());
                 }
@@ -1356,53 +1361,60 @@ fn clear_and_write_no_exception(jenv: &mut Env, reply: &JObject) {
 }
 
 /// 读取 Binder data Parcel 里接口令牌后的第一个 int（BatteryProperties.getProperty 的 id）。
-fn read_parcel_call_int(jenv: &mut Env, parcel: &JObject) -> Option<i32> {
+fn read_parcel_call_int(jenv: &mut Env, parcel: &JObject, expected_token: &str) -> Option<i32> {
     let pos = jenv
         .call_method(parcel, jni_str!("dataPosition"), jni_sig!("()I"), &[])
         .and_then(|v| v.i())
         .ok()?;
-    let _ = jenv.call_method(
-        parcel,
-        jni_str!("setDataPosition"),
-        jni_sig!("(I)V"),
-        &[JValue::Int(0)],
-    );
-    let mut token_desc = String::from("<err>");
-    match jenv
-        .call_method(
+    // Android 15 的 Parcel data 在接口令牌字符串前有系统保留前缀（实测 12 字节），
+    // 这里按 4 字节步进扫描找到接口令牌字符串，再读其后的第一个 int。
+    let mut found = None;
+    for off in [12i32, 0, 4, 8, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60] {
+        let _ = jenv.call_method(
             parcel,
-            jni_str!("readInterfaceToken"),
-            jni_sig!("()Ljava/lang/String;"),
-            &[],
-        )
-        .and_then(|v| v.l())
-    {
-        Ok(obj) if !obj.is_null() => {
-            let js = unsafe { JString::from_raw(jenv, obj.into_raw()) };
-            token_desc = js.try_to_string(jenv).unwrap_or_else(|_| "<bad>".to_string());
-        }
-        _ => {
-            jenv.exception_clear();
+            jni_str!("setDataPosition"),
+            jni_sig!("(I)V"),
+            &[JValue::Int(off)],
+        );
+        let tok = jenv
+            .call_method(
+                parcel,
+                jni_str!("readString"),
+                jni_sig!("()Ljava/lang/String;"),
+                &[],
+            )
+            .and_then(|v| v.l())
+            .ok()
+            .and_then(|obj| {
+                if obj.is_null() {
+                    None
+                } else {
+                    let js = unsafe { JString::from_raw(jenv, obj.into_raw()) };
+                    js.try_to_string(jenv).ok()
+                }
+            });
+        jenv.exception_clear();
+        if tok.as_deref() == Some(expected_token) {
+            found = jenv
+                .call_method(parcel, jni_str!("readInt"), jni_sig!("()I"), &[])
+                .and_then(|v| v.i())
+                .ok();
+            break;
         }
     }
-    let pos_after_token = jenv
-        .call_method(parcel, jni_str!("dataPosition"), jni_sig!("()I"), &[])
-        .and_then(|v| v.i())
-        .unwrap_or(-1);
-    let after = jenv
-        .call_method(parcel, jni_str!("readInt"), jni_sig!("()I"), &[])
-        .and_then(|v| v.i())
-        .unwrap_or(-1);
-    diag(&format!(
-        "parcel token={token_desc:?} pos={pos_after_token} after={after}"
-    ));
     let _ = jenv.call_method(
         parcel,
         jni_str!("setDataPosition"),
         jni_sig!("(I)V"),
         &[JValue::Int(pos)],
     );
-    if after < 0 { jenv.exception_clear(); None } else { Some(after) }
+    jenv.exception_clear();
+    if let Some(id) = found {
+        diag(&format!("parcel token={expected_token} id={id}"));
+    } else {
+        diag("parcel token not found");
+    }
+    found
 }
 
 fn bundle_put_int(jenv: &mut Env, bundle: &JObject, key: &str, value: i32) {
