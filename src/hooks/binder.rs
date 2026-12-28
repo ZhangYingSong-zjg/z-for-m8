@@ -182,11 +182,13 @@ static PROCESS_START: OnceLock<std::time::Instant> = OnceLock::new();
 /// android.os.IServiceManager$Stub.TRANSACTION_listServices（运行时从 framework 读取，默认 4）。
 static SM_LIST_CODE: AtomicI32 = AtomicI32::new(4);
 static BINDER_CALL_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// 实时电池广播的 Parcel 读取状态（按 Parcel 原生指针隔离）：
+/// bits0-15 剩余步数，bits16-23 阶段，bits24-31 键编号。
+static BATT_PARCEL_STATES: OnceLock<Mutex<HashMap<i64, u32>>> = OnceLock::new();
+static BATT_PARCEL_ACTIVE: AtomicI32 = AtomicI32::new(0);
 
 thread_local! {
     static IN_HOOK: Cell<bool> = const { Cell::new(false) };
-    /// 实时电池广播的 Parcel 读取状态：bits0-15 剩余步数，bits16-23 阶段，bits24-31 键编号。
-    static BATT_PARCEL_STATE: Cell<u32> = const { Cell::new(0) };
 }
 
 struct ReentrancyGuard;
@@ -3638,64 +3640,91 @@ fn bp_fake_int(key: u8) -> Option<jint> {
     }
 }
 
-fn bp_note_string(s: &str) {
+fn bp_states() -> &'static Mutex<HashMap<i64, u32>> {
+    BATT_PARCEL_STATES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn bp_note_string(ptr: i64, s: &str) {
     if !bp_battery_enabled() {
         return;
     }
-    BATT_PARCEL_STATE.with(|c| {
-        if s == "android.intent.action.BATTERY_CHANGED" {
-            c.set(bp_pack(160, 0, 0));
-            return;
+    let action = s == "android.intent.action.BATTERY_CHANGED";
+    if !action && BATT_PARCEL_ACTIVE.load(Ordering::Acquire) <= 0 {
+        return;
+    }
+    let Ok(mut map) = bp_states().lock() else {
+        return;
+    };
+    if action {
+        diag(&format!("bp arm ptr={ptr:x}"));
+        if !map.contains_key(&ptr) {
+            BATT_PARCEL_ACTIVE.fetch_add(1, Ordering::Release);
         }
-        let (rem, stage, key) = bp_unpack(c.get());
-        if rem == 0 {
-            return;
-        }
-        let rem = rem - 1;
-        if stage == 0 {
-            let k = bp_key_id(s);
-            if k != 0 {
-                c.set(bp_pack(rem, 1, k));
-            } else {
-                c.set(bp_pack(rem, 0, 0));
-            }
-        } else if stage == 2 {
-            // 期望 int 值却读到了字符串，说明上一个键不是 int 值，状态复位。
-            c.set(bp_pack(rem, 0, 0));
+        map.insert(ptr, bp_pack(160, 0, 0));
+        return;
+    }
+    let Some(&state) = map.get(&ptr) else {
+        return;
+    };
+    let (rem, stage, key) = bp_unpack(state);
+    if rem == 0 {
+        map.remove(&ptr);
+        BATT_PARCEL_ACTIVE.fetch_sub(1, Ordering::Release);
+        return;
+    }
+    let rem = rem - 1;
+    if stage == 0 {
+        let k = bp_key_id(s);
+        if k != 0 {
+            diag(&format!("bp key {s} ptr={ptr:x}"));
+            map.insert(ptr, bp_pack(rem, 1, k));
         } else {
-            c.set(bp_pack(rem, stage, key));
+            map.insert(ptr, bp_pack(rem, 0, 0));
         }
-    });
+    } else if stage == 2 {
+        // 期望 int 值却读到了字符串，说明上一个键不是 int 值，状态复位。
+        map.insert(ptr, bp_pack(rem, 0, 0));
+    } else {
+        map.insert(ptr, bp_pack(rem, stage, key));
+    }
 }
 
-fn bp_note_int(orig: jint) -> jint {
-    if !bp_battery_enabled() {
+fn bp_note_int(ptr: i64, orig: jint) -> jint {
+    if !bp_battery_enabled() || BATT_PARCEL_ACTIVE.load(Ordering::Acquire) <= 0 {
         return orig;
     }
-    BATT_PARCEL_STATE.with(|c| {
-        let (rem, stage, key) = bp_unpack(c.get());
-        if rem == 0 {
-            return orig;
+    let Ok(mut map) = bp_states().lock() else {
+        return orig;
+    };
+    let Some(&state) = map.get(&ptr) else {
+        return orig;
+    };
+    let (rem, stage, key) = bp_unpack(state);
+    if rem == 0 {
+        map.remove(&ptr);
+        BATT_PARCEL_ACTIVE.fetch_sub(1, Ordering::Release);
+        return orig;
+    }
+    let rem = rem - 1;
+    let mut out = orig;
+    match stage {
+        1 => {
+            // 键后面的第一个 int 是 value 类型码（VAL_INTEGER 等），不能动。
+            diag(&format!("bp type key={key} orig={orig} ptr={ptr:x}"));
+            map.insert(ptr, bp_pack(rem, 2, key));
         }
-        let rem = rem - 1;
-        let mut out = orig;
-        match stage {
-            1 => {
-                // 键后面的第一个 int 是 value 类型码（VAL_INTEGER 等），不能动。
-                c.set(bp_pack(rem, 2, key));
+        2 => {
+            if let Some(v) = bp_fake_int(key) {
+                out = v;
             }
-            2 => {
-                if let Some(v) = bp_fake_int(key) {
-                    out = v;
-                }
-                c.set(bp_pack(rem, 0, 0));
-            }
-            _ => {
-                c.set(bp_pack(rem, stage, key));
-            }
+            diag(&format!("bp val key={key} orig={orig} -> {out} ptr={ptr:x}"));
+            map.insert(ptr, bp_pack(rem, 0, 0));
         }
-        out
-    })
+        _ => {
+            map.insert(ptr, bp_pack(rem, stage, key));
+        }
+    }
+    out
 }
 
 type ParcelReadIntFn = unsafe extern "C" fn(*mut c_void, jobject, i64) -> jint;
@@ -3712,7 +3741,7 @@ unsafe extern "C" fn hooked_parcel_read_int(
     }
     let orig: ParcelReadIntFn = unsafe { core::mem::transmute(ptr_orig) };
     let v = unsafe { orig(raw_env as *mut c_void, _cls, ptr) };
-    bp_note_int(v)
+    bp_note_int(ptr, v)
 }
 
 unsafe fn hooked_parcel_read_string_impl(
@@ -3739,7 +3768,7 @@ unsafe fn hooked_parcel_read_string_impl(
         .with_env(|jenv| -> Result<(), jni::errors::Error> {
             let js = unsafe { JString::from_raw(jenv, ret) };
             if let Ok(s) = js.try_to_string(jenv) {
-                bp_note_string(&s);
+                bp_note_string(ptr, &s);
             } else {
                 jenv.exception_clear();
             }
