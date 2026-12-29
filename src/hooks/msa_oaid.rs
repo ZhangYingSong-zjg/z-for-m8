@@ -708,8 +708,7 @@ fn poll_thread(vm: *mut jni_sys::JavaVM) {
                 saw_null = true;
             }
             Ok(loader) => {
-                let iface = unsafe { &**env };
-                let api = &iface.v1_2;
+                let api = unsafe { &(**env).v1_2 };
                 match baseline {
                     None if saw_null => accepted = Some(loader),
                     None => {
