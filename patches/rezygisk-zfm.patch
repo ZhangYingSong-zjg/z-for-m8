@@ -11,6 +11,59 @@ index 984c82d..cb11ed1 100644
  
  static inline const char *rezygiskd_get_path() {
    return TMP_PATH;
+diff --git a/loader/src/include/logging.h b/loader/src/include/logging.h
+index 2896536..1ab47ee 100644
+--- a/loader/src/include/logging.h
++++ b/loader/src/include/logging.h
+@@ -5,6 +5,7 @@
+ #include <string.h>
+ 
+ #include <android/log.h>
++#include <sys/system_properties.h>
+ 
+ #include "misc.h"
+ 
+@@ -12,18 +13,34 @@
+   #define LOG_TAG "zygisk-core" LP_SELECT("32", "64")
+ #endif
+ 
++/* INFO: z-for-m8: the loader logs from inside the target app process (same UID),
++           so the app itself (or any detector running inside it) can read these
++           logcat lines and spot the zygisk runtime ("zygisk-core64: z-for-m8: ...").
++           Keep loader logging off unless `debug.zfm.log` is set to 1
++           (checked once per process, so restart the target app after changing it). */
++static inline int zfm_loader_log_enabled(void) {
++  static int state = -1;
++  if (state < 0) {
++    char v[PROP_VALUE_MAX] = {0};
++    state = (__system_property_get("debug.zfm.log", v) > 0 && v[0] == '1');
++  }
++  return state;
++}
++
++#define ZFM_LOG(...) do { if (zfm_loader_log_enabled()) __android_log_print(__VA_ARGS__); } while (0)
++
+ #ifndef NDEBUG
+-  #define LOGD(...) __android_log_print(ANDROID_LOG_DEBUG, LOG_TAG, __VA_ARGS__)
+-  #define LOGV(...) __android_log_print(ANDROID_LOG_VERBOSE, LOG_TAG, __VA_ARGS__)
++  #define LOGD(...) ZFM_LOG(ANDROID_LOG_DEBUG, LOG_TAG, __VA_ARGS__)
++  #define LOGV(...) ZFM_LOG(ANDROID_LOG_VERBOSE, LOG_TAG, __VA_ARGS__)
+ #else
+   #define LOGD(...)
+   #define LOGV(...)
+ #endif
+ 
+-#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
+-#define LOGW(...) __android_log_print(ANDROID_LOG_WARN, LOG_TAG, __VA_ARGS__)
+-#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
+-#define LOGF(...) __android_log_print(ANDROID_LOG_FATAL, LOG_TAG, __VA_ARGS__)
++#define LOGI(...) ZFM_LOG(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
++#define LOGW(...) ZFM_LOG(ANDROID_LOG_WARN, LOG_TAG, __VA_ARGS__)
++#define LOGE(...) ZFM_LOG(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
++#define LOGF(...) ZFM_LOG(ANDROID_LOG_FATAL, LOG_TAG, __VA_ARGS__)
+ #define PLOGE(fmt, args...) LOGE(fmt " failed with %d: %s", ##args, errno, strerror(errno))
+ 
+ #endif /* LOGGING_H */
 diff --git a/loader/src/injector/entry.c b/loader/src/injector/entry.c
 index aa2136a..6967a5d 100644
 --- a/loader/src/injector/entry.c
