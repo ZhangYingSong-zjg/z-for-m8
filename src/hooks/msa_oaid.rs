@@ -161,11 +161,29 @@ impl Drop for LocalRefs {
     }
 }
 
-/// 用 App 的 PathClassLoader 载入一个类（返回局部引用 jclass，可能为 null）。
+/// 用指定的 classloader 载入一个类（返回局部引用 jclass，可能为 null）。
 unsafe fn load_via_loader(
     env: *mut jni_sys::JNIEnv,
     loader: jni_sys::jobject,
     name: &str,
+) -> jni_sys::jclass {
+    unsafe { load_via_loader_impl(env, loader, name, true) }
+}
+
+/// 同上，失败时不打日志（轮询探测类加载器能力时用，免得刷屏）。
+unsafe fn load_via_loader_quiet(
+    env: *mut jni_sys::JNIEnv,
+    loader: jni_sys::jobject,
+    name: &str,
+) -> jni_sys::jclass {
+    unsafe { load_via_loader_impl(env, loader, name, false) }
+}
+
+unsafe fn load_via_loader_impl(
+    env: *mut jni_sys::JNIEnv,
+    loader: jni_sys::jobject,
+    name: &str,
+    verbose: bool,
 ) -> jni_sys::jclass {
     if env.is_null() || loader.is_null() {
         return ptr::null_mut();
@@ -194,7 +212,9 @@ unsafe fn load_via_loader(
         (api.DeleteLocalRef)(env, cl_cls);
         if (api.ExceptionCheck)(env) {
             let desc = take_exception_text(env);
-            alog(&format!("loadClass({name}) failed: {desc}"));
+            if verbose {
+                alog(&format!("loadClass({name}) failed: {desc}"));
+            }
             return ptr::null_mut();
         }
         cls
@@ -603,13 +623,13 @@ unsafe fn class_name_of(env: *mut jni_sys::JNIEnv, obj: jni_sys::jobject) -> Str
 unsafe fn activity_thread_loader(
     env: *mut jni_sys::JNIEnv,
     refs: &mut LocalRefs,
-) -> Option<jni_sys::jobject> {
+) -> Result<jni_sys::jobject, &'static str> {
     unsafe {
         let iface = &**env;
         let api = &iface.v1_2;
         let at_cls = refs.keep((api.FindClass)(env, c"android/app/ActivityThread".as_ptr()));
         if at_cls.is_null() || clear_exception(env) {
-            return None;
+            return Err("FindClass ActivityThread");
         }
         let cur_mid = (api.GetStaticMethodID)(
             env,
@@ -618,11 +638,11 @@ unsafe fn activity_thread_loader(
             c"()Landroid/app/ActivityThread;".as_ptr(),
         );
         if cur_mid.is_null() || clear_exception(env) {
-            return None;
+            return Err("GetStaticMethodID currentActivityThread");
         }
         let at = refs.keep((api.CallStaticObjectMethodA)(env, at_cls, cur_mid, ptr::null()));
         if at.is_null() || clear_exception(env) {
-            return None;
+            return Err("currentActivityThread() null");
         }
         let bind_fid = (api.GetFieldID)(
             env,
@@ -631,15 +651,15 @@ unsafe fn activity_thread_loader(
             c"Landroid/app/ActivityThread$AppBindData;".as_ptr(),
         );
         if bind_fid.is_null() || clear_exception(env) {
-            return None;
+            return Err("GetFieldID mBoundApplication");
         }
         let data = refs.keep((api.GetObjectField)(env, at, bind_fid));
         if data.is_null() || clear_exception(env) {
-            return None;
+            return Err("mBoundApplication null");
         }
         let data_cls = refs.keep((api.FindClass)(env, c"android/app/ActivityThread$AppBindData".as_ptr()));
         if data_cls.is_null() || clear_exception(env) {
-            return None;
+            return Err("FindClass AppBindData");
         }
         let info_fid = (api.GetFieldID)(
             env,
@@ -648,15 +668,15 @@ unsafe fn activity_thread_loader(
             c"Landroid/app/LoadedApk;".as_ptr(),
         );
         if info_fid.is_null() || clear_exception(env) {
-            return None;
+            return Err("GetFieldID AppBindData.info");
         }
         let info = refs.keep((api.GetObjectField)(env, data, info_fid));
         if info.is_null() || clear_exception(env) {
-            return None;
+            return Err("AppBindData.info null");
         }
         let lp_cls = refs.keep((api.FindClass)(env, c"android/app/LoadedApk".as_ptr()));
         if lp_cls.is_null() || clear_exception(env) {
-            return None;
+            return Err("FindClass LoadedApk");
         }
         let get_cl = (api.GetMethodID)(
             env,
@@ -665,13 +685,13 @@ unsafe fn activity_thread_loader(
             c"()Ljava/lang/ClassLoader;".as_ptr(),
         );
         if get_cl.is_null() || clear_exception(env) {
-            return None;
+            return Err("GetMethodID LoadedApk.getClassLoader");
         }
         let loader = refs.keep((api.CallObjectMethodA)(env, info, get_cl, ptr::null()));
         if loader.is_null() || clear_exception(env) {
-            return None;
+            return Err("LoadedApk.getClassLoader() null");
         }
-        Some(loader)
+        Ok(loader)
     }
 }
 
@@ -852,34 +872,49 @@ fn poll_thread(vm: *mut jni_sys::JavaVM) {
 
     // 阶段一：拿到 App 真正的 PathClassLoader
     //  - 首选 ActivityThread.mBoundApplication.info.getClassLoader()（LoadedApk.mClassLoader）
-    //  - 备选主线程 contextCL，但跳过 LoadedApk$WarningContextClassLoader（它只转到 system loader）
+    //  - 备选主线程 contextCL：但它可能还是系统加载器 PathClassLoader["."]（载不到 App 的类），
+    //    或被包成 LoadedApk$WarningContextClassLoader；必须真能载到目标类之一才认。
     let mut app_loader_g: jni_sys::jobject = ptr::null_mut();
+    let mut last_wait_reason: &str = "";
     loop {
         let mut refs = LocalRefs { env, refs: Vec::with_capacity(24) };
-        let (loader_opt, from_at) = match unsafe { activity_thread_loader(env, &mut refs) } {
-            Some(l) => (Some(l), true),
-            None => {
-                let ccl = unsafe { main_thread_loader(env, &mut refs) };
-                match ccl {
-                    Ok(l) if !l.is_null() => {
-                        let cn = unsafe { class_name_of(env, l) };
-                        if cn.ends_with("WarningContextClassLoader") {
-                            (None, false)
-                        } else {
-                            (Some(l), false)
-                        }
-                    }
-                    _ => (None, false),
+        let api = unsafe { &(**env).v1_2 };
+        let mut loader_opt: Option<jni_sys::jobject> = None;
+        let mut src = "";
+        match unsafe { activity_thread_loader(env, &mut refs) } {
+            Ok(l) => {
+                loader_opt = Some(l);
+                src = "ActivityThread";
+            }
+            Err(reason) => {
+                if reason != last_wait_reason {
+                    alog(&format!("activity_thread loader wait: {reason}"));
+                    last_wait_reason = reason;
                 }
             }
-        };
+        }
+        if loader_opt.is_none() {
+            if let Ok(l) = unsafe { main_thread_loader(env, &mut refs) } {
+                if !l.is_null() {
+                    let cn = unsafe { class_name_of(env, l) };
+                    if !cn.ends_with("WarningContextClassLoader") {
+                        for probe in [IDM_CLASS, BUN_E_CLASS, SHUZILM_DUHELPER_CLASS] {
+                            let c = unsafe { load_via_loader_quiet(env, l, probe) };
+                            if !c.is_null() {
+                                unsafe { (api.DeleteLocalRef)(env, c) };
+                                loader_opt = Some(l);
+                                src = "mainThread CCL(probe ok)";
+                                break;
+                            }
+                            unsafe { clear_exception(env) };
+                        }
+                    }
+                }
+            }
+        }
         if let Some(l) = loader_opt {
             let cn = unsafe { class_name_of(env, l) };
-            alog(&format!(
-                "app loader: {cn} (from {})",
-                if from_at { "ActivityThread" } else { "mainThread CCL" }
-            ));
-            let api = unsafe { &(**env).v1_2 };
+            alog(&format!("app loader: {cn} (from {src})"));
             let g = unsafe { (api.NewGlobalRef)(env, l) };
             if !g.is_null() {
                 app_loader_g = g;
