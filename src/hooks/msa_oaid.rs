@@ -854,20 +854,27 @@ unsafe fn force_shuzilm_ready(env: *mut jni_sys::JNIEnv, loader: jni_sys::jobjec
         let api = &iface.v1_2;
         let mut refs = LocalRefs { env, refs: Vec::with_capacity(4) };
         let cls = refs.keep(load_via_loader_quiet(env, loader, SHUZILM_AICLIENT_CLASS));
-        if cls.is_null() || clear_exception(env) {
+        if cls.is_null() {
+            clear_exception(env);
             return false;
         }
+        // 注：dex 里这两个字段真名是 isf 和 a（jadx 反编译里把 a 显示成了 f3757a）。
         let f_isf = (api.GetStaticFieldID)(env, cls, c"isf".as_ptr(), c"Z".as_ptr());
-        if f_isf.is_null() || clear_exception(env) {
+        if f_isf.is_null() {
+            clear_exception(env);
             return false;
         }
         (api.SetStaticBooleanField)(env, cls, f_isf, true);
-        let f_cnt = (api.GetStaticFieldID)(env, cls, c"f3757a".as_ptr(), c"I".as_ptr());
-        if f_cnt.is_null() || clear_exception(env) {
+        let f_cnt = (api.GetStaticFieldID)(env, cls, c"a".as_ptr(), c"I".as_ptr());
+        if f_cnt.is_null() {
+            clear_exception(env);
             return false;
         }
         (api.SetStaticIntField)(env, cls, f_cnt, 1);
-        !clear_exception(env)
+        if clear_exception(env) {
+            return false;
+        }
+        true
     }
 }
 
