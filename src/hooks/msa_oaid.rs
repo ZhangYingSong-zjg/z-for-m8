@@ -192,7 +192,7 @@ unsafe fn load_via_loader(
         let cls = (api.CallObjectMethodA)(env, loader, load_class, &arg);
         (api.DeleteLocalRef)(env, name_str);
         (api.DeleteLocalRef)(env, cl_cls);
-        if (api.ExceptionCheck)(env) != 0 {
+        if (api.ExceptionCheck)(env) {
             (api.ExceptionClear)(env);
             return ptr::null_mut();
         }
@@ -363,9 +363,9 @@ unsafe extern "system" fn spoof_e_init_sdk(
             jni_sys::jvalue { l: j_oaid },
             jni_sys::jvalue { l: j_vaid },
             jni_sys::jvalue { l: j_aaid },
-            jni_sys::jvalue { z: 1 }, // isSupported
-            jni_sys::jvalue { z: 0 }, // isLimited
-            jni_sys::jvalue { z: 0 }, // isSupportRequestOAIDPermission
+            jni_sys::jvalue { z: true },  // isSupported
+            jni_sys::jvalue { z: false }, // isLimited
+            jni_sys::jvalue { z: false }, // isSupportRequestOAIDPermission
         ];
         let supplier = (api.NewObjectA)(env, impl_cls, ctor, args.as_ptr());
         if supplier.is_null() || clear_exception(env) {
@@ -404,7 +404,7 @@ unsafe extern "system" fn spoof_e_init_sdk(
                 has_mid = !mid.is_null();
                 clear_exception(env);
                 if has_mid {
-                    let a = [jni_sys::jvalue { z: 1 }, jni_sys::jvalue { l: supplier }];
+                    let a = [jni_sys::jvalue { z: true }, jni_sys::jvalue { l: supplier }];
                     (api.CallVoidMethodA)(env, listener, mid, a.as_ptr());
                     called = true;
                     break;
@@ -509,7 +509,7 @@ unsafe fn main_thread_loader(
             return Err("GetMethodID getContextClassLoader".into());
         }
         let loader = refs.keep((api.CallObjectMethodA)(env, main_thread, get_ccl, ptr::null()));
-        if (api.ExceptionCheck)(env) != 0 {
+        if (api.ExceptionCheck)(env) {
             (api.ExceptionClear)(env);
             return Err("getContextClassLoader threw".into());
         }
@@ -719,7 +719,7 @@ fn poll_thread(vm: *mut jni_sys::JavaVM) {
                         }
                     }
                     Some(base) => {
-                        let same = unsafe { (api.IsSameObject)(env, loader, base) } != 0;
+                        let same = unsafe { (api.IsSameObject)(env, loader, base) };
                         if !same {
                             accepted = Some(loader);
                         } else {
