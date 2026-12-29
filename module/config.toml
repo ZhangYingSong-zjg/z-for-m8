@@ -71,6 +71,8 @@ gpu_gl_version = "OpenGL ES 3.2 V@0615.0"
 "ro.build.characteristics" = "nosdcard"
 "ro.build.version.min_supported_target_sdk" = "28"
 "ro.build.host" = "pangu-build-component-system-741944-pg729-2543c-db4gw"
+"ro.boot.hardware.sku" = "mayfly"
+"ro.boot.product.hardware.sku" = "mayfly"
 
 # ============================================================
 # 小米 13 · fuxi · 2211133C
@@ -127,6 +129,8 @@ gpu_gl_version = "OpenGL ES 3.2 V@0672.0"
 "ro.build.characteristics" = "nosdcard"
 "ro.build.version.min_supported_target_sdk" = "28"
 "ro.build.host" = "pangu-build-component-system-842241-0ws90-4v3n6-fh0g4"
+"ro.boot.hardware.sku" = "fuxi"
+"ro.boot.product.hardware.sku" = "fuxi"
 
 # ============================================================
 # 小米 13 Pro · nuwa · 2210132C
@@ -152,8 +156,8 @@ security_patch = "2025-08-01"
 android_version = "15"
 sdk_int = 35
 first_api_level = 33
-build_date = "Tue Sep 16 21:14:38 CST 2025"
-build_date_utc = 1758028478
+build_date = "Wed Sep 17 10:44:22 CST 2025"
+build_date_utc = 1758077062
 dpi = 560
 ram_gb = 12
 gpu_vendor = "Qualcomm"
@@ -163,9 +167,9 @@ gpu_gl_version = "OpenGL ES 3.2 V@0672.0"
 [templates.xiaomi_13_pro_cn_android15.custom_props]
 "ro.build.type" = "user"
 "ro.build.tags" = "release-keys"
-"ro.build.description" = "nuwa-user 15 AQ3A.240912.001 OS2.0.215.0.VMBCNXM release-keys"
-"ro.product.cpu.abilist" = "arm64-v8a"
-"ro.product.cpu.abilist32" = "__EMPTY__"
+"ro.build.description" = "missi-user 15 AQ3A.240912.001 OS2.0.215.0.VMBCNXM release-keys"
+"ro.product.cpu.abilist" = "arm64-v8a,armeabi-v7a,armeabi"
+"ro.product.cpu.abilist32" = "armeabi-v7a,armeabi"
 "ro.product.cpu.abilist64" = "arm64-v8a"
 "ro.product.mod_device" = "nuwa"
 "ro.soc.manufacturer" = "QTI"
@@ -178,6 +182,13 @@ gpu_gl_version = "OpenGL ES 3.2 V@0672.0"
 "ro.mi.os.version.publish" = "true"
 "ro.mi.os.flavor" = "phone"
 "ro.miui.build.region" = "cn"
+"ro.build.user" = "builder"
+"ro.build.flavor" = "missi-user"
+"ro.build.characteristics" = "nosdcard"
+"ro.build.version.min_supported_target_sdk" = "28"
+"ro.build.host" = "pangu-build-component-system-362260-msz9j-vc3m1-3ffj8"
+"ro.boot.hardware.sku" = "nuwa"
+"ro.boot.product.hardware.sku" = "nuwa"
 
 # ============================================================
 # 小米 14 · houji · 23127PN0CC
@@ -234,6 +245,8 @@ gpu_gl_version = "OpenGL ES 3.2 V@0715.0"
 "ro.build.characteristics" = "nosdcard"
 "ro.build.version.min_supported_target_sdk" = "28"
 "ro.build.host" = "pangu-build-component-system-219398-f6k82-rxhxh2-fbsc9"
+"ro.boot.hardware.sku" = "houji"
+"ro.boot.product.hardware.sku" = "houji"
 
 # ============================================================
 # 小米 15 · dada · 24129PN74C
@@ -290,3 +303,5 @@ gpu_gl_version = "OpenGL ES 3.2 V@0812.0"
 "ro.build.characteristics" = "nosdcard"
 "ro.build.version.min_supported_target_sdk" = "28"
 "ro.build.host" = "pangu-build-component-system-731525-qvndp-96mr5-dfsn3"
+"ro.boot.hardware.sku" = "dada"
+"ro.boot.product.hardware.sku" = "dada"
