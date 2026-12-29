@@ -81,6 +81,13 @@ impl<'a> Maps<'a> {
 
 // ── 裸内存读写 ───────────────────────────────────────────────────────────────
 
+/// 指针宽度：64 位 8 字节、32 位 4 字节。
+///
+/// bionic 属性后端结构里到处都是本进程指针（`ContextNode::context_/pa_/filename_`、
+/// `ContextsSerialized` 的数组基址与 `num_contexts_` 等）——指针槽的读写宽度、
+/// 字段扫描步进、节点 stride 的候选都不能写死 8。
+const PTR: usize = std::mem::size_of::<usize>();
+
 /// # Safety
 /// `addr` 必须落在可读映射内且长度足够（调用方用 `Maps::readable` 校验）。
 unsafe fn read_u8(addr: usize) -> u8 {
@@ -93,22 +100,36 @@ unsafe fn read_u32(addr: usize) -> u32 {
     unsafe { (addr as *const u32).read_unaligned() }
 }
 
+/// 读一个指针槽（宽度 = `usize`）。
+///
 /// # Safety
-/// 同 [`read_u8`]，另需 8 字节对齐或使用非对齐读。
-unsafe fn read_u64(addr: usize) -> u64 {
-    unsafe { (addr as *const u64).read_unaligned() }
+/// 同 [`read_u8`]，另需指针宽度对齐或使用非对齐读。
+unsafe fn read_usize(addr: usize) -> usize {
+    unsafe { (addr as *const usize).read_unaligned() }
 }
 
+/// 写一个指针槽（宽度 = `usize`）。
+///
 /// # Safety
 /// `addr` 必须落在**可写**映射内。
-unsafe fn write_u64(addr: usize, value: u64) {
-    unsafe { (addr as *mut u64).write_unaligned(value) }
+unsafe fn write_usize(addr: usize, value: usize) {
+    unsafe { (addr as *mut usize).write_unaligned(value) }
+}
+
+/// 读 16 位半字（Thumb 指令按半字对齐）。仅 32 位 ARM 指令解码用。
+///
+/// # Safety
+/// 同 [`read_u8`]。
+#[cfg(target_arch = "arm")]
+unsafe fn read_u16(addr: usize) -> u16 {
+    unsafe { (addr as *const u16).read_unaligned() }
 }
 
 // ── AArch64 指令解码（只覆盖本方案需要的 4 种）──────────────────────────────
 
 /// `ADR Xd, label`：`0b0xx10000 immlo(2) immhi(19) Rd(5)`，
 /// 目标 = PC + 符号扩展的 21 位立即数。
+#[cfg(target_arch = "aarch64")]
 fn decode_adr(insn: u32, pc: usize) -> Option<usize> {
     if insn & 0x9f00_0000 != 0x1000_0000 {
         return None;
@@ -120,6 +141,7 @@ fn decode_adr(insn: u32, pc: usize) -> Option<usize> {
 }
 
 /// `B label`：`0b000101 imm26`，目标 = PC + 符号扩展的 imm26 × 4。
+#[cfg(target_arch = "aarch64")]
 fn decode_b(insn: u32, pc: usize) -> Option<usize> {
     if insn & 0xfc00_0000 != 0x1400_0000 {
         return None;
@@ -130,6 +152,7 @@ fn decode_b(insn: u32, pc: usize) -> Option<usize> {
 
 /// LDR/STR（unsigned offset 寻址）：返回 `(size, opc, imm12, rn, rt)`。
 /// `size=0/opc=1` = LDRB，`size=3/opc=1` = LDR(64)。
+#[cfg(target_arch = "aarch64")]
 fn decode_ldst_imm(insn: u32) -> Option<(u32, u32, u32, u32, u32)> {
     if insn & 0x3f00_0000 != 0x3900_0000 {
         return None;
@@ -141,6 +164,121 @@ fn decode_ldst_imm(insn: u32) -> Option<(u32, u32, u32, u32, u32)> {
         (insn >> 5) & 0x1f,
         insn & 0x1f,
     ))
+}
+
+// ── ARM32（Thumb-2）指令解码（只覆盖本方案需要的 4 类）──────────────────────
+//
+// 32 位 bionic libc 的 `__system_property_find` 是 Thumb 函数（符号 bit0=1），
+// 指令按 2 字节半字混排（16/32 位指令）。反汇编样例（Android 15，libc.so 32 位）：
+//
+//   __system_property_find:
+//     0146          mov  r1, r0
+//     0248          ldr  r0, [pc, #8]      ; 字面量
+//     7844          add  r0, pc            ; 位置无关取址
+//     ecf7ddbf      b.w  SystemProperties::Find
+//
+//   SystemProperties::Find:
+//     90f84814      ldrb.w r1, [r0, #0x448]  ; inited_
+//     ...
+//     d0f84004      ldr.w  r0, [r0, #0x440]  ; backend_ 指针
+//
+// 32 位 `ContextNode` 实测布局（AOSP context_node.h + bionic_lock.h：Lock 8 字节）：
+//   lock_(+0x00,8) / context_(+0x08) / pa_(+0x0c) / no_access_(+0x10) / filename_(+0x14)
+//   → stride 0x18（已在 `STRIDE_CANDIDATES` 里），`pa_off` = 0x0c，`context_ = pa_off - 4`。
+
+/// Thumb 指令长度：首半字高 5 位为 11101/11110/11111 的是 32 位指令，其余 16 位。
+#[cfg(target_arch = "arm")]
+fn thumb_insn_len(first: u16) -> usize {
+    if matches!(first & 0xf800, 0xe800 | 0xf000 | 0xf800) {
+        4
+    } else {
+        2
+    }
+}
+
+/// `ldr Rt, [pc, #imm8*4]`（T1 字面量加载）：返回 `(Rt, 字面量地址)`。
+/// 基址 = Align(PC, 4)（Thumb 的 PC 读值 = 指令地址 + 4）。
+#[cfg(target_arch = "arm")]
+fn decode_arm_ldr_literal(first: u16, pc: usize) -> Option<(u32, usize)> {
+    if first & 0xf800 != 0x4800 {
+        return None;
+    }
+    let rt = u32::from((first >> 8) & 0x7);
+    let lit = ((pc + 4) & !3) + usize::from(first & 0xff) * 4;
+    Some((rt, lit))
+}
+
+/// 高寄存器 `add Rdn, Rm`（T2）：`0100 0100 D Rm Rdn`。仅当 `Rm == pc` 且
+/// `Rdn == rt` 时返回 PC 的读值（该指令地址 + 4）——`add rX, pc` 的位置无关取址基准。
+#[cfg(target_arch = "arm")]
+fn decode_arm_add_pc(first: u16, pc: usize, rt: u32) -> Option<usize> {
+    if first & 0xff00 != 0x4400 {
+        return None;
+    }
+    let d = u32::from((first >> 7) & 1);
+    let rm = (first >> 3) & 0xf;
+    let rdn = (d << 3) | u32::from(first & 0x7);
+    (rm == 15 && rdn == rt).then_some(pc + 4)
+}
+
+/// 16 位无条件分支 `b`（T2：`11100 imm11`）；返回目标地址。
+#[cfg(target_arch = "arm")]
+fn decode_arm_b_t2(first: u16, pc: usize) -> Option<usize> {
+    if first & 0xf800 != 0xe000 {
+        return None;
+    }
+    // imm11 << 1 组成 12 位偏移；<<20 >>20 把 12 位符号扩展到 32 位
+    let off = (i32::from(first & 0x7ff) << 1) << 20 >> 20;
+    Some((pc + 4).wrapping_add(off as usize))
+}
+
+/// 32 位无条件分支 `b.w`（T4：`11110 S imm10 | 10 J1 1 J2 imm11`）；返回目标地址。
+/// `bl`（低位半字 `11...`）与条件分支返回 `None`。
+#[cfg(target_arch = "arm")]
+fn decode_arm_bw_t4(first: u16, second: u16, pc: usize) -> Option<usize> {
+    if first & 0xf800 != 0xf000 || second & 0xd000 != 0x9000 {
+        return None;
+    }
+    let s = u32::from((first >> 10) & 1);
+    let j1 = u32::from((second >> 13) & 1);
+    let j2 = u32::from((second >> 11) & 1);
+    let i1 = 1 - (j1 ^ s);
+    let i2 = 1 - (j2 ^ s);
+    let imm = (s << 24)
+        | (i1 << 23)
+        | (i2 << 22)
+        | (u32::from(first & 0x03ff) << 12)
+        | (u32::from(second & 0x07ff) << 1);
+    let off = ((imm as i32) << 7) >> 7;
+    Some((pc + 4).wrapping_add(off as usize))
+}
+
+/// 立即数加载（Thumb-2 T3/T4，12 位偏移）：返回 `(size, Rn, imm12)`。
+/// `size == 0` 是 `ldrb.w`（`1111 1000 1001 Rn | Rt imm12`），
+/// `size == 3` 是 `ldr.w`（`1111 1000 1101 Rn | Rt imm12`，字）。
+/// 与 64 位不同，32 位 Thumb 的 `ldr.w` 立即数就是**字节偏移**（没有 8 倍缩放）。
+#[cfg(target_arch = "arm")]
+fn decode_arm_ldr_imm12(first: u16, second: u16) -> Option<(u16, u16, usize)> {
+    let size = match first & 0xfff0 {
+        0xf890 => 0u16,
+        0xf8d0 => 3u16,
+        _ => return None,
+    };
+    Some((size, first & 0xf, usize::from(second & 0x0fff)))
+}
+
+/// 16 位立即数加载（小偏移）：`ldr Rt, [r0, #imm5*4]`（`0110 1`）/
+/// `ldrb Rt, [r0, #imm5]`（`0111 1`）。返回 `(size, 字节偏移)`，size 同上。
+#[cfg(target_arch = "arm")]
+fn decode_arm_ldr_imm5(first: u16) -> Option<(u16, usize)> {
+    if (first >> 3) & 0x7 != 0 {
+        return None; // 基址寄存器 Rn 不是 r0（入口 this）
+    }
+    match first & 0xf800 {
+        0x6800 => Some((3, usize::from((first >> 6) & 0x1f) * 4)),
+        0x7800 => Some((0, usize::from((first >> 6) & 0x1f))),
+        _ => None,
+    }
 }
 
 // ── 结构定位 ─────────────────────────────────────────────────────────────────
@@ -175,15 +313,16 @@ impl PropBackend {
         Ok(BACKEND.get_or_init(|| b))
     }
 
-    /// 运行期解析 bionic 属性后端（仅 64 位 ARM：指令解码按 AArch64 编写）。
-    /// 32 位 ARM 直接返回 Err，由调用方安全降级到原地 COW。
-    #[cfg(not(target_arch = "aarch64"))]
+    /// 运行期解析 bionic 属性后端（AArch64 / ARM32 各一套指令解码；其它架构安全降级）。
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
     pub fn resolve() -> anyhow::Result<Self> {
-        bail!("prop backend private-copy is only implemented for aarch64; using in-place COW");
+        bail!(
+            "prop backend private-copy is only implemented for aarch64 and arm; using in-place COW"
+        );
     }
 
     /// 运行期解析 bionic 属性后端。失败时返回 `Err`，调用方应降级。
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
     pub fn resolve() -> anyhow::Result<Self> {
         // maps 文本留在栈上，`maps` 里的所有字段都借用它。
         let maps_text = std::fs::read_to_string(procmaps::SELF_MAPS).unwrap_or_default();
@@ -193,7 +332,9 @@ impl PropBackend {
 
         let find_fn =
             system_property_find().with_context(|| "dlsym(__system_property_find) failed")?;
-        let wrapper = find_fn as usize;
+        // 32 位 ARM 的 Thumb 函数指针 bit0 是模式位：读指令前掩掉；调用探针仍用原指针。
+        let raw_wrapper = find_fn as usize;
+        let wrapper = raw_wrapper & !1;
 
         let singleton = find_singleton(wrapper, &maps)?;
         let (backend, backend_src) = find_backend(wrapper, singleton, &maps);
@@ -206,7 +347,7 @@ impl PropBackend {
                 area_starts.len()
             );
         }
-        let probe = probe_area_start(wrapper, &maps);
+        let probe = probe_area_start(raw_wrapper, &maps);
         info!(
             "prop backend: {} prop areas, probe route = {:#x?}",
             area_starts.len(),
@@ -235,18 +376,19 @@ impl PropBackend {
     pub fn references_area(&self, addr: usize) -> bool {
         (0..self.count).any(|i| {
             let slot = self.contexts + i * self.stride + self.pa_off;
-            (unsafe { read_u64(slot) }) as usize == addr
+            unsafe { read_usize(slot) } == addr
         })
     }
 
     /// `ContextNode::context_` 字段地址。
     ///
     /// bionic 布局（`system_properties/include/system_properties/context_node.h`）：
-    /// `Lock lock_`(+0x00) / `const char* context_`(+0x08) / `prop_area* pa_`(+0x10) /
-    /// `bool no_access_`(+0x18) / `const char* filename_`(+0x20)，stride 0x28。
-    /// 故 `context_ = pa_off - 8`。
+    /// `Lock lock_` / `const char* context_` / `prop_area* pa_` / `bool no_access_` /
+    /// `const char* filename_`，`context_` 紧挨在 `pa_` 前面一个指针宽度。
+    /// 64 位：lock 8 + 4 指针 + bool/pad = 0x28，`pa_off`=0x10；
+    /// 32 位：lock 8 + 4 + 4 + 1+pad3 + 4 = 0x18，`pa_off`=0x0c。故 `context_ = pa_off - PTR`。
     fn context_slot(&self, idx: usize) -> usize {
-        self.contexts + idx * self.stride + self.pa_off.saturating_sub(8)
+        self.contexts + idx * self.stride + self.pa_off.saturating_sub(PTR)
     }
 
     /// 改装第 `idx` 个节点保存的 context 名指针。
@@ -263,7 +405,7 @@ impl PropBackend {
         if idx >= self.count {
             return;
         }
-        unsafe { write_u64(self.context_slot(idx), ptr as u64) };
+        unsafe { write_usize(self.context_slot(idx), ptr) };
     }
 
     /// 把所有 `prop_area_ == from` 的节点改指向 `to`，并把它们的 `context_`
@@ -273,8 +415,8 @@ impl PropBackend {
         let mut n = 0;
         for i in 0..self.count {
             let slot = self.contexts + i * self.stride + self.pa_off;
-            if (unsafe { read_u64(slot) }) as usize == from {
-                unsafe { write_u64(slot, to as u64) };
+            if unsafe { read_usize(slot) } == from {
+                unsafe { write_usize(slot, to) };
                 self.set_node_context(i, label);
                 n += 1;
             }
@@ -294,7 +436,7 @@ impl PropBackend {
             return 0;
         }
         let slot = self.contexts + idx * self.stride + self.pa_off;
-        (unsafe { read_u64(slot) }) as usize
+        unsafe { read_usize(slot) }
     }
 
     /// 把第 `idx` 个 context 节点的 `prop_area_` 改成 `addr`（0 = 清空）。
@@ -307,7 +449,7 @@ impl PropBackend {
             return;
         }
         let slot = self.contexts + idx * self.stride + self.pa_off;
-        unsafe { write_u64(slot, addr as u64) };
+        unsafe { write_usize(slot, addr) };
     }
 }
 
@@ -316,11 +458,12 @@ impl PropBackend {
 /// 校验两条（缺一不可，避免解码到无关地址）：
 /// 1. 目标落在**可写**段 —— 单例是可变静态对象，必然在 `.bss`/`.data`
 ///    （字符串字面量在 `.rodata`，只读，可直接排除）；
-/// 2. 目标首 8 字节（vptr）指向**与包装同一个 so**的数据段（虚表在 `.data.rel.ro`）。
+/// 2. 目标首指针（vptr）指向**与包装同一个 so**的数据段（虚表在 `.data.rel.ro`）。
 ///
 /// ⚠️ 注意不能拿 `maps` 里的**路径**做比较：单例所在的 `.bss` 在运行时是
 /// 独立的匿名映射（`[anon:.bss]`），路径与 libc 的 `.text` 不同，
 /// 但 vptr 所在的 `.data.rel.ro` 与 `.text` 同属 libc.so 文件 —— 故用 `dev:inode` 比对。
+#[cfg(target_arch = "aarch64")]
 fn find_singleton(wrapper: usize, maps: &Maps<'_>) -> anyhow::Result<usize> {
     let code = maps
         .region_of(wrapper)
@@ -341,11 +484,11 @@ fn find_singleton(wrapper: usize, maps: &Maps<'_>) -> anyhow::Result<usize> {
         if !region.writable() || !maps.readable(target, 16) {
             continue;
         }
-        let vptr = unsafe { read_u64(target) } as usize;
+        let vptr = unsafe { read_usize(target) };
         let Some(vptr_region) = maps.region_of(vptr) else {
             continue;
         };
-        if !maps.readable(vptr, 8) || !vptr_region.same_file(code) {
+        if !maps.readable(vptr, PTR) || !vptr_region.same_file(code) {
             continue;
         }
         return Ok(target);
@@ -364,7 +507,7 @@ fn find_backend(wrapper: usize, singleton: usize, maps: &Maps<'_>) -> (usize, &'
         let inited = maps.readable(singleton + inited_off, 1)
             && unsafe { read_u8(singleton + inited_off) } == 1;
         if inited {
-            let backend = unsafe { read_u64(singleton + backend_off) } as usize;
+            let backend = unsafe { read_usize(singleton + backend_off) };
             if maps.readable(backend, 16) {
                 return (backend, "decoded from SystemProperties::Find");
             }
@@ -376,6 +519,7 @@ fn find_backend(wrapper: usize, singleton: usize, maps: &Maps<'_>) -> (usize, &'
 }
 
 /// 在导出包装里找尾部无条件跳转（`b SystemProperties::Find`）。
+#[cfg(target_arch = "aarch64")]
 fn find_tail_call(wrapper: usize, maps: &Maps<'_>) -> Option<usize> {
     let code = maps.region_of(wrapper)?;
     for i in 0..8 {
@@ -401,6 +545,7 @@ fn find_tail_call(wrapper: usize, maps: &Maps<'_>) -> Option<usize> {
 ///
 /// 两者都是「以 `this`（入口参数 x0）为基址的 load」，且 `inited_` 是
 /// 紧随其后的那个字节字段（`backend_off < inited_off`）。
+#[cfg(target_arch = "aarch64")]
 fn decode_find_layout(find_fn: usize, maps: &Maps<'_>) -> Option<(usize, usize)> {
     let mut inited_off = None;
     let mut backend_off = None;
@@ -426,6 +571,136 @@ fn decode_find_layout(find_fn: usize, maps: &Maps<'_>) -> Option<(usize, usize)>
             }
             _ => {}
         }
+    }
+    let (inited_off, backend_off) = (inited_off?, backend_off?);
+    if backend_off >= inited_off || inited_off == 0 {
+        return None;
+    }
+    Some((inited_off, backend_off))
+}
+
+// ── ARM32：单例 / 尾调用 / Find 序言定位 ────────────────────────────────────
+
+/// 32 位 ARM：从 `__system_property_find` 的 Thumb 入口解码单例地址。
+///
+/// 固定搭配是 `ldr rX, [pc, #imm]` + `add rX, pc`（位置无关取址）：
+/// 字面量 + PC 读值 = 单例地址。校验与 64 位相同：目标可写、首字（vptr）
+/// 指向与包装同一个 so 的数据段。
+#[cfg(target_arch = "arm")]
+fn find_singleton(wrapper: usize, maps: &Maps<'_>) -> anyhow::Result<usize> {
+    let code = maps
+        .region_of(wrapper)
+        .ok_or_else(|| anyhow::anyhow!("__system_property_find not in any mapping"))?;
+
+    let mut pc = wrapper;
+    for _ in 0..32 {
+        if !maps.readable(pc, 2) {
+            break;
+        }
+        let first = unsafe { read_u16(pc) };
+        let len = thumb_insn_len(first);
+        if len == 2
+            && let Some((rt, lit)) = decode_arm_ldr_literal(first, pc)
+            && maps.readable(pc + 2, 2)
+            && maps.readable(lit, 4)
+        {
+            let next = unsafe { read_u16(pc + 2) };
+            if let Some(pc_value) = decode_arm_add_pc(next, pc + 2, rt) {
+                let literal = unsafe { read_u32(lit) };
+                let target = (literal as usize).wrapping_add(pc_value);
+                if let Some(region) = maps.region_of(target)
+                    && region.writable()
+                    && maps.readable(target, 16)
+                {
+                    let vptr = unsafe { read_usize(target) };
+                    if let Some(vptr_region) = maps.region_of(vptr)
+                        && maps.readable(vptr, PTR)
+                        && vptr_region.same_file(code)
+                    {
+                        return Ok(target);
+                    }
+                }
+            }
+        }
+        pc = pc.wrapping_add(len);
+    }
+    bail!("no usable PC-relative literal in __system_property_find (arm32)")
+}
+
+/// 32 位 ARM：在导出包装里找尾部无条件分支（`b` / `b.w`）。
+#[cfg(target_arch = "arm")]
+fn find_tail_call(wrapper: usize, maps: &Maps<'_>) -> Option<usize> {
+    let code = maps.region_of(wrapper)?;
+    let mut pc = wrapper;
+    for _ in 0..8 {
+        if !maps.readable(pc, 2) {
+            break;
+        }
+        let first = unsafe { read_u16(pc) };
+        let len = thumb_insn_len(first);
+        let target = if len == 2 {
+            decode_arm_b_t2(first, pc)
+        } else if maps.readable(pc + 2, 2) {
+            decode_arm_bw_t4(first, unsafe { read_u16(pc + 2) }, pc)
+        } else {
+            None
+        };
+        if let Some(target) = target
+            && let Some(region) = maps.region_of(target)
+            && region.exec()
+            && region.same_file(code)
+        {
+            return Some(target);
+        }
+        pc = pc.wrapping_add(len);
+    }
+    None
+}
+
+/// 32 位 ARM：解码 `SystemProperties::Find` 序言，取 `(inited_off, backend_off)`。
+///
+/// 实测（Android 15 bionic libc.so 32 位）：`ldrb.w r1, [r0, #0x448]`（inited_）
+/// 与 `ldr.w r0, [r0, #0x440]`（backend_ 指针），二者都以入口 `this`(r0) 为基址。
+#[cfg(target_arch = "arm")]
+fn decode_find_layout(find_fn: usize, maps: &Maps<'_>) -> Option<(usize, usize)> {
+    let mut inited_off = None;
+    let mut backend_off = None;
+    let mut pc = find_fn;
+    for _ in 0..16 {
+        if !maps.readable(pc, 2) {
+            break;
+        }
+        let first = unsafe { read_u16(pc) };
+        let len = thumb_insn_len(first);
+        // 32 位立即数加载：只认基址寄存器 == r0（入口 this）的 ldrb.w / ldr.w。
+        if len == 4 {
+            if maps.readable(pc + 2, 2)
+                && let Some((size, rn, imm)) =
+                    decode_arm_ldr_imm12(first, unsafe { read_u16(pc + 2) })
+                && rn == 0
+            {
+                match size {
+                    0 => {
+                        inited_off.get_or_insert(imm);
+                    }
+                    3 => {
+                        backend_off.get_or_insert(imm);
+                    }
+                    _ => {}
+                }
+            }
+        } else if let Some((size, imm)) = decode_arm_ldr_imm5(first) {
+            match size {
+                0 => {
+                    inited_off.get_or_insert(imm);
+                }
+                3 => {
+                    backend_off.get_or_insert(imm);
+                }
+                _ => {}
+            }
+        }
+        pc = pc.wrapping_add(len);
     }
     let (inited_off, backend_off) = (inited_off?, backend_off?);
     if backend_off >= inited_off || inited_off == 0 {
@@ -481,21 +756,21 @@ fn find_context_array(
     let mut found: Option<ContextArray> = None;
     let mut tried = 0usize;
 
-    for field_off in (0..SCAN_WINDOW).step_by(8) {
-        if !maps.readable(backend + field_off, 16) {
+    for field_off in (0..SCAN_WINDOW).step_by(PTR) {
+        if !maps.readable(backend + field_off, 2 * PTR) {
             break;
         }
-        let base = unsafe { read_u64(backend + field_off) } as usize;
-        let count = unsafe { read_u64(backend + field_off + 8) } as usize;
-        if !(8..=4096).contains(&count) || !maps.readable(base, 8) {
+        let base = unsafe { read_usize(backend + field_off) };
+        let count = unsafe { read_usize(backend + field_off + PTR) };
+        if !(8..=4096).contains(&count) || !maps.readable(base, PTR) {
             continue;
         }
         for &stride in STRIDE_CANDIDATES {
-            let span = (count - 1) * stride + 8;
+            let span = (count - 1) * stride + PTR;
             if !maps.readable(base, span) {
                 continue;
             }
-            for pa_off in (0..stride).step_by(8) {
+            for pa_off in (0..stride).step_by(PTR) {
                 tried += 1;
                 if validate_context_array(base, count, stride, pa_off, area_starts, probe) {
                     // 取字段偏移最小者：同一个对象里更靠前的就是活跃的那个
@@ -533,7 +808,7 @@ fn validate_context_array(
     let mut distinct = HashSet::default();
     let mut has_probe = probe.is_none();
     for i in 0..count {
-        let v = unsafe { read_u64(base + i * stride + pa_off) } as usize;
+        let v = unsafe { read_usize(base + i * stride + pa_off) };
         if v == 0 {
             continue;
         }
@@ -555,6 +830,7 @@ mod tests {
 
     // ── AArch64 指令解码（对照 docs/features/cow-props-area-exposure.md 里的真实反汇编）──
 
+    #[cfg(target_arch = "aarch64")]
     #[test]
     fn decode_adr_matches_bionic_wrapper() {
         // `__system_property_find` @0x8ef90 里的 `adr x0, 0x114a20 <system_properties>`
@@ -569,6 +845,7 @@ mod tests {
         assert_eq!(decode_adr(0xd503_201f, 0x1000), None);
     }
 
+    #[cfg(target_arch = "aarch64")]
     #[test]
     fn decode_b_uses_word_offset() {
         // `b .+8`：imm26 = 2 → pc + 2 × 4
@@ -580,6 +857,7 @@ mod tests {
         assert_eq!(decode_b(0x5400_0002, 0x1000), None);
     }
 
+    #[cfg(target_arch = "aarch64")]
     #[test]
     fn decode_ldst_imm_extracts_size_offset_and_registers() {
         // `SystemProperties::Find` 序言：`ldrb w8, [x0, #0x490]`（inited_）、`ldr x0, [x0, #0x480]`（backend）
@@ -588,6 +866,53 @@ mod tests {
         // STR（opc = 0）同样能解出字段，由调用方按 opc 过滤
         assert_eq!(decode_ldst_imm(0x3900_0000), Some((0, 0, 0, 0, 0)));
         assert_eq!(decode_ldst_imm(0x1400_0000), None);
+    }
+
+    // ── ARM32（Thumb-2）指令解码（对照真机 /apex/.../lib/bionic/libc.so 32 位反汇编）──
+
+    /// `__system_property_find` 入口（0x4be28）：
+    /// `mov r1,r0; ldr r0,[pc,#8]; add r0,pc; b.w SystemProperties::Find`
+    #[cfg(target_arch = "arm")]
+    #[test]
+    fn arm32_decodes_pc_relative_literal() {
+        assert_eq!(thumb_insn_len(0x4802), 2);
+        assert_eq!(thumb_insn_len(0xf890), 4);
+        // `ldr r0, [pc, #8]` @0x4be2a → 字面量在 0x4be34
+        assert_eq!(decode_arm_ldr_literal(0x4802, 0x4be2a), Some((0, 0x4be34)));
+        // `add r0, pc` @0x4be2c → PC 读值（指令地址 + 4）= 0x4be30
+        assert_eq!(decode_arm_add_pc(0x4478, 0x4be2c, 0), Some(0x4be30));
+        // 寄存器对不上不认
+        assert_eq!(decode_arm_add_pc(0x4478, 0x4be2c, 1), None);
+        // 真机字面量 0x6b70c + 0x4be30 = 0xb753c（SystemProperties 单例）
+        assert_eq!(0x6b70c + 0x4be30, 0xb753c);
+    }
+
+    #[cfg(target_arch = "arm")]
+    #[test]
+    fn arm32_decodes_unconditional_branches() {
+        // `b.w #0x38dec` @0x4be2e：半字 0xf7ec / 0xbfdd
+        assert_eq!(decode_arm_bw_t4(0xf7ec, 0xbfdd, 0x4be2e), Some(0x38dec));
+        // `b .+8`（T2）：imm11 = 2 → pc + 4 + 4
+        assert_eq!(decode_arm_b_t2(0xe002, 0x1000), Some(0x1008));
+        // `b .-4`：imm11 = 0x7fc → pc + 4 - 8
+        assert_eq!(decode_arm_b_t2(0xe7fc, 0x1000), Some(0x0ffc));
+        // BL（低位半字 11...）不是无条件尾跳
+        assert_eq!(decode_arm_bw_t4(0xf7ec, 0xdfdd, 0x4be2e), None);
+    }
+
+    #[cfg(target_arch = "arm")]
+    #[test]
+    fn arm32_decodes_find_prologue_loads() {
+        // `ldrb.w r1, [r0, #0x448]` @0x38df0：半字 0xf890 / 0x1448
+        assert_eq!(decode_arm_ldr_imm12(0xf890, 0x1448), Some((0, 0, 0x448)));
+        // `ldr.w r0, [r0, #0x440]` @0x38df8：半字 0xf8d0 / 0x0440（立即数是字节偏移）
+        assert_eq!(decode_arm_ldr_imm12(0xf8d0, 0x0440), Some((3, 0, 0x440)));
+        // 基址不是 r0 时由调用方按 rn 过滤
+        assert_eq!(decode_arm_ldr_imm12(0xf891, 0x0440), Some((3, 1, 0x440)));
+        // 不是 load 指令
+        assert_eq!(decode_arm_ldr_imm12(0xbf00, 0x1448), None);
+        // 16 位立即数形态：`ldr r1, [r0, #4]`（0x6841）→ (LDR, 4)
+        assert_eq!(decode_arm_ldr_imm5(0x6841), Some((3, 4)));
     }
 
     // ── maps 查找 ──────────────────────────────────────────────────────────────
