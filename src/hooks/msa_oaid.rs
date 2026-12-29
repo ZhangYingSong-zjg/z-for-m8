@@ -193,7 +193,8 @@ unsafe fn load_via_loader(
         (api.DeleteLocalRef)(env, name_str);
         (api.DeleteLocalRef)(env, cl_cls);
         if (api.ExceptionCheck)(env) {
-            (api.ExceptionClear)(env);
+            let desc = take_exception_text(env);
+            alog(&format!("loadClass({name}) failed: {desc}"));
             return ptr::null_mut();
         }
         cls
@@ -517,6 +518,163 @@ unsafe fn main_thread_loader(
     }
 }
 
+/// 取当前挂起的 Java 异常文本（会清掉异常）。
+unsafe fn take_exception_text(env: *mut jni_sys::JNIEnv) -> String {
+    unsafe {
+        let iface = &**env;
+        let api = &iface.v1_2;
+        let ex = (api.ExceptionOccurred)(env);
+        if ex.is_null() {
+            return String::new();
+        }
+        (api.ExceptionClear)(env);
+        let mut out = String::new();
+        let th_cls = (api.FindClass)(env, c"java/lang/Throwable".as_ptr());
+        if !th_cls.is_null() && !clear_exception(env) {
+            let to_str = (api.GetMethodID)(env, th_cls, c"toString".as_ptr(), c"()Ljava/lang/String;".as_ptr());
+            if !to_str.is_null() && !clear_exception(env) {
+                let js = (api.CallObjectMethodA)(env, ex, to_str, ptr::null());
+                if !js.is_null() && !clear_exception(env) {
+                    let utf = (api.GetStringUTFChars)(env, js, ptr::null_mut());
+                    if !utf.is_null() {
+                        if let Ok(s) = std::ffi::CStr::from_ptr(utf).to_str() {
+                            out = s.to_string();
+                        }
+                        (api.ReleaseStringUTFChars)(env, js, utf);
+                    }
+                    (api.DeleteLocalRef)(env, js);
+                }
+            }
+            (api.DeleteLocalRef)(env, th_cls);
+        }
+        (api.DeleteLocalRef)(env, ex);
+        out
+    }
+}
+
+/// 调 obj.getClass().getName()（拿类加载器的类型用）。
+unsafe fn class_name_of(env: *mut jni_sys::JNIEnv, obj: jni_sys::jobject) -> String {
+    unsafe {
+        let iface = &**env;
+        let api = &iface.v1_2;
+        if obj.is_null() {
+            return String::new();
+        }
+        let mut out = String::new();
+        let obj_cls = (api.FindClass)(env, c"java/lang/Object".as_ptr());
+        if obj_cls.is_null() || clear_exception(env) {
+            return out;
+        }
+        let get_class = (api.GetMethodID)(env, obj_cls, c"getClass".as_ptr(), c"()Ljava/lang/Class;".as_ptr());
+        if !get_class.is_null() && !clear_exception(env) {
+            let cls_obj = (api.CallObjectMethodA)(env, obj, get_class, ptr::null());
+            if !cls_obj.is_null() && !clear_exception(env) {
+                let cl_cls = (api.FindClass)(env, c"java/lang/Class".as_ptr());
+                if !cl_cls.is_null() && !clear_exception(env) {
+                    let get_name = (api.GetMethodID)(env, cl_cls, c"getName".as_ptr(), c"()Ljava/lang/String;".as_ptr());
+                    if !get_name.is_null() && !clear_exception(env) {
+                        let js = (api.CallObjectMethodA)(env, cls_obj, get_name, ptr::null());
+                        if !js.is_null() && !clear_exception(env) {
+                            let utf = (api.GetStringUTFChars)(env, js, ptr::null_mut());
+                            if !utf.is_null() {
+                                if let Ok(s) = std::ffi::CStr::from_ptr(utf).to_str() {
+                                    out = s.to_string();
+                                }
+                                (api.ReleaseStringUTFChars)(env, js, utf);
+                            }
+                            (api.DeleteLocalRef)(env, js);
+                        }
+                    }
+                    (api.DeleteLocalRef)(env, cl_cls);
+                }
+                (api.DeleteLocalRef)(env, cls_obj);
+            }
+        }
+        (api.DeleteLocalRef)(env, obj_cls);
+        out
+    }
+}
+
+/// 拿 App 真正的类加载器（LoadedApk.mClassLoader）：
+///   ActivityThread.currentActivityThread().mBoundApplication.info.getClassLoader()
+/// 有些包（声明了 sharedUserId／进程名和包名不同）的主线程 context classloader 会被系统
+/// 包成 LoadedApk$WarningContextClassLoader，它只把 loadClass 转给 system loader，
+/// 载不到 App 自己的类，所以不能拿它当 App 加载器。
+unsafe fn activity_thread_loader(
+    env: *mut jni_sys::JNIEnv,
+    refs: &mut LocalRefs,
+) -> Option<jni_sys::jobject> {
+    unsafe {
+        let iface = &**env;
+        let api = &iface.v1_2;
+        let at_cls = refs.keep((api.FindClass)(env, c"android/app/ActivityThread".as_ptr()));
+        if at_cls.is_null() || clear_exception(env) {
+            return None;
+        }
+        let cur_mid = (api.GetStaticMethodID)(
+            env,
+            at_cls,
+            c"currentActivityThread".as_ptr(),
+            c"()Landroid/app/ActivityThread;".as_ptr(),
+        );
+        if cur_mid.is_null() || clear_exception(env) {
+            return None;
+        }
+        let at = refs.keep((api.CallStaticObjectMethodA)(env, at_cls, cur_mid, ptr::null()));
+        if at.is_null() || clear_exception(env) {
+            return None;
+        }
+        let bind_fid = (api.GetFieldID)(
+            env,
+            at_cls,
+            c"mBoundApplication".as_ptr(),
+            c"Landroid/app/ActivityThread$AppBindData;".as_ptr(),
+        );
+        if bind_fid.is_null() || clear_exception(env) {
+            return None;
+        }
+        let data = refs.keep((api.GetObjectField)(env, at, bind_fid));
+        if data.is_null() || clear_exception(env) {
+            return None;
+        }
+        let data_cls = refs.keep((api.FindClass)(env, c"android/app/ActivityThread$AppBindData".as_ptr()));
+        if data_cls.is_null() || clear_exception(env) {
+            return None;
+        }
+        let info_fid = (api.GetFieldID)(
+            env,
+            data_cls,
+            c"info".as_ptr(),
+            c"Landroid/app/LoadedApk;".as_ptr(),
+        );
+        if info_fid.is_null() || clear_exception(env) {
+            return None;
+        }
+        let info = refs.keep((api.GetObjectField)(env, data, info_fid));
+        if info.is_null() || clear_exception(env) {
+            return None;
+        }
+        let lp_cls = refs.keep((api.FindClass)(env, c"android/app/LoadedApk".as_ptr()));
+        if lp_cls.is_null() || clear_exception(env) {
+            return None;
+        }
+        let get_cl = (api.GetMethodID)(
+            env,
+            lp_cls,
+            c"getClassLoader".as_ptr(),
+            c"()Ljava/lang/ClassLoader;".as_ptr(),
+        );
+        if get_cl.is_null() || clear_exception(env) {
+            return None;
+        }
+        let loader = refs.keep((api.CallObjectMethodA)(env, info, get_cl, ptr::null()));
+        if loader.is_null() || clear_exception(env) {
+            return None;
+        }
+        Some(loader)
+    }
+}
+
 /// 目标 1：IdentifierManager（小米通道）
 unsafe fn try_identifier_manager(env: *mut jni_sys::JNIEnv, loader: jni_sys::jobject) -> Outcome {
     unsafe {
@@ -692,56 +850,39 @@ fn poll_thread(vm: *mut jni_sys::JavaVM) {
 
     let deadline = Instant::now() + Duration::from_secs(40);
 
-    // 阶段一：等主线程 ContextClassLoader 换成 App 自己的 PathClassLoader
-    let mut baseline: Option<jni_sys::jobject> = None;
-    let mut saw_null = false;
+    // 阶段一：拿到 App 真正的 PathClassLoader
+    //  - 首选 ActivityThread.mBoundApplication.info.getClassLoader()（LoadedApk.mClassLoader）
+    //  - 备选主线程 contextCL，但跳过 LoadedApk$WarningContextClassLoader（它只转到 system loader）
     let mut app_loader_g: jni_sys::jobject = ptr::null_mut();
     loop {
-        let mut refs = LocalRefs { env, refs: Vec::with_capacity(16) };
-        let res = unsafe { main_thread_loader(env, &mut refs) };
-        let mut accepted: Option<jni_sys::jobject> = None;
-        match res {
-            Err(e) => {
-                alog(&format!("waiting loader: {e}"));
-            }
-            Ok(loader) if loader.is_null() => {
-                saw_null = true;
-            }
-            Ok(loader) => {
-                let api = unsafe { &(**env).v1_2 };
-                match baseline {
-                    None if saw_null => accepted = Some(loader),
-                    None => {
-                        let g = unsafe { (api.NewGlobalRef)(env, loader) };
-                        if !g.is_null() {
-                            baseline = Some(g);
-                        }
-                    }
-                    Some(base) => {
-                        let same = unsafe { (api.IsSameObject)(env, loader, base) };
-                        if !same {
-                            accepted = Some(loader);
+        let mut refs = LocalRefs { env, refs: Vec::with_capacity(24) };
+        let (loader_opt, from_at) = match unsafe { activity_thread_loader(env, &mut refs) } {
+            Some(l) => (Some(l), true),
+            None => {
+                let ccl = unsafe { main_thread_loader(env, &mut refs) };
+                match ccl {
+                    Ok(l) if !l.is_null() => {
+                        let cn = unsafe { class_name_of(env, l) };
+                        if cn.ends_with("WarningContextClassLoader") {
+                            (None, false)
                         } else {
-                            // 也可能是我们 attach 得晚、基线抓到的已经是 App 加载器：
-                            // 用能不能载到目标类来确认（载类不会触发类初始化）。
-                            for probe in [IDM_CLASS, BUN_E_CLASS, SHUZILM_DUHELPER_CLASS] {
-                                let c = unsafe { load_via_loader(env, loader, probe) };
-                                if !c.is_null() {
-                                    unsafe { (api.DeleteLocalRef)(env, c) };
-                                    accepted = Some(loader);
-                                    break;
-                                }
-                                unsafe { clear_exception(env) };
-                            }
+                            (Some(l), false)
                         }
                     }
+                    _ => (None, false),
                 }
-                if let Some(l) = accepted {
-                    let g = unsafe { (api.NewGlobalRef)(env, l) };
-                    if !g.is_null() {
-                        app_loader_g = g;
-                    }
-                }
+            }
+        };
+        if let Some(l) = loader_opt {
+            let cn = unsafe { class_name_of(env, l) };
+            alog(&format!(
+                "app loader: {cn} (from {})",
+                if from_at { "ActivityThread" } else { "mainThread CCL" }
+            ));
+            let api = unsafe { &(**env).v1_2 };
+            let g = unsafe { (api.NewGlobalRef)(env, l) };
+            if !g.is_null() {
+                app_loader_g = g;
             }
         }
         drop(refs);
@@ -757,12 +898,6 @@ fn poll_thread(vm: *mut jni_sys::JavaVM) {
             return;
         }
         std::thread::sleep(Duration::from_millis(15));
-    }
-    if let Some(base) = baseline {
-        unsafe {
-            let iface = &**env;
-            (iface.v1_2.DeleteGlobalRef)(env, base);
-        }
     }
     APP_LOADER.store(app_loader_g as usize, Ordering::Release);
     alog("app classloader captured");
