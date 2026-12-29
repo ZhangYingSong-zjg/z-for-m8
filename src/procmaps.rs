@@ -31,6 +31,15 @@ pub(crate) struct Region<'a> {
 }
 
 impl Region<'_> {
+    /// 是否可读（权限位 `r`）。
+    ///
+    /// maps 里的 PROT_NONE 保留区（`---p`，例如 WebView 的
+    /// `[anon:libwebview reservation]`，130MB）也在表内但**不可读**：
+    /// 判断一个地址能否解引用必须看这个，不能只看落在区间内。
+    pub(crate) fn readable(&self) -> bool {
+        self.perms[0] == b'r'
+    }
+
     pub(crate) fn writable(&self) -> bool {
         self.perms[1] == b'w'
     }

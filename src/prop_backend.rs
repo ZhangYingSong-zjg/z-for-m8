@@ -50,7 +50,12 @@ impl<'a> Maps<'a> {
         Some(Self { regions })
     }
 
-    /// `[addr, addr+len)` 是否完整落在某个映射内。
+    /// `[addr, addr+len)` 是否完整落在某个**可读**映射内。
+    ///
+    /// 权限位必须一起看：`---p` 的 PROT_NONE 保留区（如 WebView 的
+    /// `[anon:libwebview reservation]`）也在 maps 里，只查边界会把落进去的
+    /// 垃圾候选指针当成可读。32 位 `find_context_array` 曾因此读禁区，
+    /// 32 位 App 在 specialize 早期 SEGV_ACCERR 秒崩。
     fn readable(&self, addr: usize, len: usize) -> bool {
         if addr == 0 {
             return false;
@@ -58,7 +63,8 @@ impl<'a> Maps<'a> {
         let Some(end) = addr.checked_add(len) else {
             return false;
         };
-        self.region_of(addr).is_some_and(|r| end <= r.end)
+        self.region_of(addr)
+            .is_some_and(|r| r.readable() && end <= r.end)
     }
 
     /// 包含 `addr` 的映射（区间之间有空洞时为 `None`）。
@@ -958,6 +964,24 @@ mod tests {
         assert_eq!(maps.prop_area_starts(), HashSet::default());
     }
 
+    /// PROT_NONE 保留区（`---p`）也在 maps 里：边界内 ≠ 可读。
+    ///
+    /// 32 位 `find_context_array` 曾把垃圾候选指针（base=0xc3213a08, count=1024）
+    /// 放进 `[anon:libwebview reservation]` 被 `readable` 放行，一读就
+    /// SEGV_ACCERR，红果/作业帮等 32 位 App specialize 早期秒崩。
+    #[test]
+    fn readable_requires_read_permission() {
+        let text = "be5ce000-c67ce000 ---p 00000000 00:00 0 [anon:libwebview reservation]\n\
+                    c67ce000-c67d0000 r--p 00000000 fd:01 7 /system/lib/libc.so\n";
+        let maps = Maps::parse(text).unwrap();
+        assert_eq!(maps.region_of(0xc3213a08).unwrap().start, 0xbe5ce000);
+        assert!(!maps.region_of(0xc3213a08).unwrap().readable());
+        assert!(!maps.readable(0xc3213a08, 4));
+        assert!(!maps.readable(0xc3213a08, 40924));
+        assert!(!maps.readable(0xbe5ce000, 1));
+        assert!(maps.readable(0xc67ce000, 1));
+    }
+
     #[test]
     fn prop_area_starts_need_file_offset_zero() {
         let text = "7000-9000 r--s 00000000 00:18 3 /dev/__properties__/build_prop\n\
@@ -981,7 +1005,7 @@ mod tests {
         assert!(Maps::parse("1000-2000 r--p 0 00:00 0\n1001-3000 r--p 0 00:00 0\n").is_none());
     }
 
-    /// 旧的线性扫描定义，作为二分查找的对照。
+    /// 旧的线性扫描定义，作为二分查找的对照（与 `Maps::readable` 同口径：含权限位）。
     fn readable_linear(maps: &Maps<'_>, addr: usize, len: usize) -> bool {
         if addr == 0 {
             return false;
@@ -989,7 +1013,9 @@ mod tests {
         let Some(end) = addr.checked_add(len) else {
             return false;
         };
-        maps.regions.iter().any(|r| addr >= r.start && end <= r.end)
+        maps.regions
+            .iter()
+            .any(|r| r.readable() && addr >= r.start && end <= r.end)
     }
 
     /// 在本进程的真实 maps 上，把二分查找与原来的线性扫描逐点对照

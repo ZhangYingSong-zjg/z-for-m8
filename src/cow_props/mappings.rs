@@ -20,7 +20,9 @@ pub(super) fn collect_prop_area_mappings() -> Vec<PropAreaMapping> {
         return vec![];
     };
     procmaps::regions(&text)
-        .filter(|r| r.path.starts_with(PROP_AREA_PREFIX))
+        // 只收集真正可读的映射：后续会直接解引用 mapping.start 拷数据，
+        // 不能只看路径（同 prop_backend 的教训：maps 里还有 `---p` 的保留区）。
+        .filter(|r| r.path.starts_with(PROP_AREA_PREFIX) && r.readable())
         .map(|r| PropAreaMapping {
             start: r.start,
             end: r.end,
