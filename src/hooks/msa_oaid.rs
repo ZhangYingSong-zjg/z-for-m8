@@ -1,23 +1,28 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// 自研：MSA SDK 小米通道 OAID 兜底（只在目标 App 进程内生效，不改系统分区/系统 provider）
+// 自研：OAID 兜底（只在目标 App 进程内生效，不改系统分区/系统 provider）
 //
-// 背景：作业帮等接入 MSA SDK（com.bun.miitmdid）的 App，在小米机型模板下会走
-// `com.bun.miitmdid.provider.xiaomi.IdentifierManager` 这条小米通道，它依赖 MIUI 私有类
-// `com.android.id.impl.IdProviderImpl`（LineageOS 没有）→ ClassNotFoundException →
-// isSupported()==false → OAID 拿不到（空值/全 0 固定值）。
+// 覆盖的 OAID 获取路径（按 App 进程内能截到的入口分）：
+// 1. MSA SDK（数盟/移动安全联盟 v2）小米通道：
+//    `com.bun.miitmdid.provider.xiaomi.IdentifierManager` 的 native 方法
+//    isSupported/getOAID/getVAID/getAAID/getUDID（作业帮等走这条）。
+// 2. MSA SDK v2 数盟 native 版：`com.bun.miitmdid.e` 的 native 方法。
+//    `MdidSdkHelper.<clinit>` 会调 `e.b()`；这台 LineageOS 上 libmsaoaidsec.so
+//    没给这些方法注册实现（UnsatisfiedLinkError）→ 整个 SDK 起不来（河马剧场）。
+//    这里把 e 的 native 全接管：版本号/证书校验返回正常值，InitSdk 直接同步回调
+//    listener.onSupport(IdSupplierImpl) 并返回 1008610。
+// 3. 数盟（shuzilm）SDK：`cn.shuzilm.core.DUHelper.zZVTFJRA(Context, String)`
+//    返回 OAID，`Main.getOpenAnmsID` / `getQueryID` 都走它（河马剧场 OaidHelper 主路径）。
+// 4. 旧的 binder 通道（com.uodis.opendevice / com.bun.lib.MsaIdInterface）由 binder.rs 拦。
 //
-// 做法：pre_app_specialize 里只记下配置值；等 post_app_specialize（进程已完成
-// specialization，ART 才允许新线程 AttachCurrentThread —— 之前在 zygote 状态下
-// Attach 会被 ART 拒绝并打 "Attempt to attach a thread in the zygote"）再起一个短命
-// 轮询线程，等主线程的 ContextClassLoader 换成 App 自己的 PathClassLoader 后，用这个
-// loader 载入 IdentifierManager，再用 JNI RegisterNatives 把 isSupported / getOAID /
-// getVAID / getAAID / getUDID 这几个 native 方法替换成返回配置值的实现。所有改动只存在
-// 于当前 App 进程的内存里，其他 App 不受影响。
+// 时序：pre_app_specialize 里只记配置值；post_app_specialize（ART 已允许新线程
+// Attach）起一个短命轮询线程，等主线程 ContextClassLoader 换成 App 自己的
+// PathClassLoader 后，用这个 loader 载入上面几个类，再用 JNI RegisterNatives
+// 把它们的 native 方法换成返回配置值的实现。改动只存在于当前 App 进程内存里。
 
 use std::ffi::{c_char, c_void, CString};
 use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::RwLock;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use jni::EnvUnowned;
@@ -52,8 +57,14 @@ static OAID_VALUES: RwLock<Option<OaidSet>> = RwLock::new(None);
 /// pre_app_specialize 里标记「本进程配置了 oaid」，等 post_app_specialize 再真正起线程。
 static OAID_PENDING: AtomicBool = AtomicBool::new(false);
 static OAID_STARTED: AtomicBool = AtomicBool::new(false);
+/// App 的 PathClassLoader 全局引用（jobject 地址，0 = 还没拿到）。
+/// 后面 native 回调里要用它来载 App 里的类（如 IdSupplierImpl）。
+static APP_LOADER: AtomicUsize = AtomicUsize::new(0);
 
-const TARGET_CLASS: &str = "com.bun.miitmdid.provider.xiaomi.IdentifierManager";
+const IDM_CLASS: &str = "com.bun.miitmdid.provider.xiaomi.IdentifierManager";
+const BUN_E_CLASS: &str = "com.bun.miitmdid.e";
+const BUN_IDSUPPLIER_IMPL: &str = "com.bun.miitmdid.pojo.IdSupplierImpl";
+const SHUZILM_DUHELPER_CLASS: &str = "cn.shuzilm.core.DUHelper";
 
 fn fnv1a64(bytes: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -109,6 +120,19 @@ unsafe fn new_jstring(env: *mut jni_sys::JNIEnv, value: &str) -> jni_sys::jstrin
     }
 }
 
+fn oaid_value(pick: fn(&OaidSet) -> &String) -> Option<String> {
+    let guard = OAID_VALUES.read().ok()?;
+    guard.as_ref().map(|v| pick(v).clone())
+}
+
+/// 拿一份快照 (oaid, vaid, aaid)
+fn oaid_triple() -> Option<(String, String, String)> {
+    let guard = OAID_VALUES.read().ok()?;
+    guard
+        .as_ref()
+        .map(|v| (v.oaid.clone(), v.vaid.clone(), v.aaid.clone()))
+}
+
 /// 本次轮询里新建的局部引用统一记录，结束时一次性删除
 /// （AttachCurrentThread 挂上来的原生线程没有 Java 栈帧，局部引用不主动删会一直累积）。
 struct LocalRefs {
@@ -137,8 +161,53 @@ impl Drop for LocalRefs {
     }
 }
 
+/// 用 App 的 PathClassLoader 载入一个类（返回局部引用 jclass，可能为 null）。
+unsafe fn load_via_loader(
+    env: *mut jni_sys::JNIEnv,
+    loader: jni_sys::jobject,
+    name: &str,
+) -> jni_sys::jclass {
+    if env.is_null() || loader.is_null() {
+        return ptr::null_mut();
+    }
+    unsafe {
+        let iface = &**env;
+        let api = &iface.v1_2;
+        let cl_cls = (api.FindClass)(env, c"java/lang/ClassLoader".as_ptr());
+        if cl_cls.is_null() || clear_exception(env) {
+            return ptr::null_mut();
+        }
+        let load_class = (api.GetMethodID)(
+            env,
+            cl_cls,
+            c"loadClass".as_ptr(),
+            c"(Ljava/lang/String;)Ljava/lang/Class;".as_ptr(),
+        );
+        if load_class.is_null() || clear_exception(env) {
+            (api.DeleteLocalRef)(env, cl_cls);
+            return ptr::null_mut();
+        }
+        let name_str = new_jstring(env, name);
+        let arg = jni_sys::jvalue { l: name_str };
+        let cls = (api.CallObjectMethodA)(env, loader, load_class, &arg);
+        (api.DeleteLocalRef)(env, name_str);
+        (api.DeleteLocalRef)(env, cl_cls);
+        if (api.ExceptionCheck)(env) != 0 {
+            (api.ExceptionClear)(env);
+            return ptr::null_mut();
+        }
+        cls
+    }
+}
+
+/// 用 App 的 classloader 载入类，返回局部引用 jclass（可能为 null）。
+unsafe fn app_load_class(env: *mut jni_sys::JNIEnv, name: &str) -> jni_sys::jclass {
+    let loader = APP_LOADER.load(Ordering::Acquire) as jni_sys::jobject;
+    unsafe { load_via_loader(env, loader, name) }
+}
+
 // ---------------------------------------------------------------------------
-// 替换后的 native 方法（RegisterNatives 目标）
+// 1) MSA 小米通道：IdentifierManager native 方法
 // ---------------------------------------------------------------------------
 
 unsafe extern "system" fn spoof_is_supported(
@@ -189,9 +258,190 @@ unsafe extern "system" fn spoof_get_udid(
     unsafe { new_jstring(env, &value) }
 }
 
-fn oaid_value(pick: fn(&OaidSet) -> &String) -> Option<String> {
-    let guard = OAID_VALUES.read().ok()?;
-    guard.as_ref().map(|v| pick(v).clone())
+// ---------------------------------------------------------------------------
+// 2) MSA SDK v2 数盟 native 版：com.bun.miitmdid.e 的 native 方法
+//    （MdidSdkHelper.<clinit> 调 e.b()/e.a()；InitSdk 调 new e().a(ctx, listener)）
+// ---------------------------------------------------------------------------
+
+/// 和 App 端的 HELPER_VERSION_CODE 对齐（20230919），避免 "SDK version not match"。
+const BUN_SDK_VERSION_CODE: jni_sys::jint = 20230919;
+/// InitSdk 同步成功（App 侧 switch-case 1008610 打 "result ok (sync)"）。
+const INIT_SYNC_OK: jni_sys::jint = 1008610;
+/// InitSdk 调用出错（ErrorCode.INIT_HELPER_CALL_ERROR）。
+const INIT_CALL_ERROR: jni_sys::jint = 1008615;
+
+unsafe extern "system" fn spoof_e_version_code(
+    _env: *mut jni_sys::JNIEnv,
+    _cls: jni_sys::jclass,
+) -> jni_sys::jint {
+    BUN_SDK_VERSION_CODE
+}
+
+unsafe extern "system" fn spoof_e_version_name(
+    env: *mut jni_sys::JNIEnv,
+    _cls: jni_sys::jclass,
+) -> jni_sys::jstring {
+    unsafe { new_jstring(env, "1.0.25") }
+}
+
+unsafe extern "system" fn spoof_e_init_cert(
+    _env: *mut jni_sys::JNIEnv,
+    _cls: jni_sys::jclass,
+    _ctx: jni_sys::jobject,
+    _cert: jni_sys::jstring,
+) -> jni_sys::jboolean {
+    alog("e.a(ctx, cert) InitCert -> true");
+    true
+}
+
+unsafe extern "system" fn spoof_e_request_perm(
+    _env: *mut jni_sys::JNIEnv,
+    _cls: jni_sys::jclass,
+    _ctx: jni_sys::jobject,
+    _cb: jni_sys::jobject,
+) {
+    alog("e.a(ctx, IPermissionCallbackListener) -> no-op");
+}
+
+unsafe extern "system" fn spoof_e_set_cfg(
+    _env: *mut jni_sys::JNIEnv,
+    _thiz: jni_sys::jobject,
+    _a: jni_sys::jboolean,
+    _b: jni_sys::jboolean,
+    _c: jni_sys::jboolean,
+) {
+}
+
+unsafe extern "system" fn spoof_e_supplier_flag(
+    _env: *mut jni_sys::JNIEnv,
+    _thiz: jni_sys::jobject,
+    _code: jni_sys::jint,
+    _supplier: jni_sys::jobject,
+) -> jni_sys::jint {
+    0
+}
+
+/// InitSdk 真正干活的地方（native `e.a(Context, IIdentifierListener)`）：
+/// 造一个 IdSupplierImpl(oaid, vaid, aaid, true, false, false)，回调 listener，
+/// 返回 1008610（同步成功）。
+unsafe extern "system" fn spoof_e_init_sdk(
+    env: *mut jni_sys::JNIEnv,
+    _thiz: jni_sys::jobject,
+    _ctx: jni_sys::jobject,
+    listener: jni_sys::jobject,
+) -> jni_sys::jint {
+    if env.is_null() || listener.is_null() {
+        return INIT_CALL_ERROR;
+    }
+    let Some((oaid, vaid, aaid)) = oaid_triple() else {
+        return INIT_CALL_ERROR;
+    };
+    unsafe {
+        let iface = &**env;
+        let api = &iface.v1_2;
+
+        let impl_cls = app_load_class(env, BUN_IDSUPPLIER_IMPL);
+        if impl_cls.is_null() {
+            alog("e.InitSdk: IdSupplierImpl class not found");
+            return INIT_CALL_ERROR;
+        }
+        let ctor = (api.GetMethodID)(
+            env,
+            impl_cls,
+            c"<init>".as_ptr(),
+            c"(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZZZ)V".as_ptr(),
+        );
+        if ctor.is_null() || clear_exception(env) {
+            alog("e.InitSdk: IdSupplierImpl(String,String,String,ZZZ) ctor missing");
+            (api.DeleteLocalRef)(env, impl_cls);
+            return INIT_CALL_ERROR;
+        }
+        let j_oaid = new_jstring(env, &oaid);
+        let j_vaid = new_jstring(env, &vaid);
+        let j_aaid = new_jstring(env, &aaid);
+        let args = [
+            jni_sys::jvalue { l: j_oaid },
+            jni_sys::jvalue { l: j_vaid },
+            jni_sys::jvalue { l: j_aaid },
+            jni_sys::jvalue { z: 1 }, // isSupported
+            jni_sys::jvalue { z: 0 }, // isLimited
+            jni_sys::jvalue { z: 0 }, // isSupportRequestOAIDPermission
+        ];
+        let supplier = (api.NewObjectA)(env, impl_cls, ctor, args.as_ptr());
+        if supplier.is_null() || clear_exception(env) {
+            alog("e.InitSdk: NewObjectA(IdSupplierImpl) failed");
+            (api.DeleteLocalRef)(env, j_oaid);
+            (api.DeleteLocalRef)(env, j_vaid);
+            (api.DeleteLocalRef)(env, j_aaid);
+            (api.DeleteLocalRef)(env, impl_cls);
+            return INIT_CALL_ERROR;
+        }
+
+        // 调 listener 的回调：新版是 onSupport(IdSupplier)，老一点的是 OnSupport(boolean, IdSupplier)。
+        let lcls = (api.GetObjectClass)(env, listener);
+        let mut called = false;
+        let mut mid = (api.GetMethodID)(
+            env,
+            lcls,
+            c"onSupport".as_ptr(),
+            c"(Lcom/bun/miitmdid/interfaces/IdSupplier;)V".as_ptr(),
+        );
+        let mut has_mid = !mid.is_null();
+        clear_exception(env); // GetMethodID 没找到会挂异常，这里统一清掉
+        if has_mid {
+            let a = [jni_sys::jvalue { l: supplier }];
+            (api.CallVoidMethodA)(env, listener, mid, a.as_ptr());
+            called = true;
+        }
+        if !called {
+            for name in [c"OnSupport", c"onSupport"] {
+                mid = (api.GetMethodID)(
+                    env,
+                    lcls,
+                    name.as_ptr(),
+                    c"(ZLcom/bun/miitmdid/interfaces/IdSupplier;)V".as_ptr(),
+                );
+                has_mid = !mid.is_null();
+                clear_exception(env);
+                if has_mid {
+                    let a = [jni_sys::jvalue { z: 1 }, jni_sys::jvalue { l: supplier }];
+                    (api.CallVoidMethodA)(env, listener, mid, a.as_ptr());
+                    called = true;
+                    break;
+                }
+            }
+        }
+        let ex = clear_exception(env);
+        if !called || ex {
+            alog(&format!("e.InitSdk: callback failed called={called} ex={ex}"));
+        } else {
+            alog(&format!("e.InitSdk -> fake supplier oaid={oaid}"));
+        }
+
+        (api.DeleteLocalRef)(env, lcls);
+        (api.DeleteLocalRef)(env, supplier);
+        (api.DeleteLocalRef)(env, j_oaid);
+        (api.DeleteLocalRef)(env, j_vaid);
+        (api.DeleteLocalRef)(env, j_aaid);
+        (api.DeleteLocalRef)(env, impl_cls);
+        // 回调成功与否都返回同步成功码，让 App 正常走 onSupport 里的 oaid。
+        INIT_SYNC_OK
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3) 数盟（shuzilm）SDK：DUHelper.zZVTFJRA(Context, String) -> OAID
+// ---------------------------------------------------------------------------
+
+unsafe extern "system" fn spoof_shuzilm_oaid(
+    env: *mut jni_sys::JNIEnv,
+    _cls: jni_sys::jclass,
+    _ctx: jni_sys::jobject,
+    _manufacturer: jni_sys::jstring,
+) -> jni_sys::jstring {
+    let value = oaid_value(|v| &v.oaid).unwrap_or_default();
+    alog(&format!("shuzilm DUHelper.zZVTFJRA() -> {value}"));
+    unsafe { new_jstring(env, &value) }
 }
 
 // ---------------------------------------------------------------------------
@@ -205,17 +455,18 @@ enum Outcome {
     Failed(String),
 }
 
-/// 轮询一次。成功挂钩返回 `Outcome::Installed`。
-unsafe fn try_hook(env: *mut jni_sys::JNIEnv, baseline: &mut Option<jni_sys::jobject>, saw_null: &mut bool) -> Outcome {
+/// 取主线程的 ContextClassLoader（局部引用，由 refs 负责释放）。
+unsafe fn main_thread_loader(
+    env: *mut jni_sys::JNIEnv,
+    refs: &mut LocalRefs,
+) -> Result<jni_sys::jobject, String> {
     unsafe {
         let iface = &**env;
         let api = &iface.v1_2;
-        let mut refs = LocalRefs { env, refs: Vec::with_capacity(16) };
-
         // Looper.getMainLooper().getThread()
         let looper_cls = refs.keep((api.FindClass)(env, c"android/os/Looper".as_ptr()));
         if looper_cls.is_null() || clear_exception(env) {
-            return Outcome::Failed("FindClass Looper".into());
+            return Err("FindClass Looper".into());
         }
         let get_main = (api.GetStaticMethodID)(
             env,
@@ -224,11 +475,11 @@ unsafe fn try_hook(env: *mut jni_sys::JNIEnv, baseline: &mut Option<jni_sys::job
             c"()Landroid/os/Looper;".as_ptr(),
         );
         if get_main.is_null() || clear_exception(env) {
-            return Outcome::Failed("GetStaticMethodID getMainLooper".into());
+            return Err("GetStaticMethodID getMainLooper".into());
         }
         let looper = refs.keep((api.CallStaticObjectMethodA)(env, looper_cls, get_main, ptr::null()));
         if looper.is_null() || clear_exception(env) {
-            return Outcome::Failed("getMainLooper returned null".into());
+            return Err("getMainLooper returned null".into());
         }
         let get_thread = (api.GetMethodID)(
             env,
@@ -237,17 +488,16 @@ unsafe fn try_hook(env: *mut jni_sys::JNIEnv, baseline: &mut Option<jni_sys::job
             c"()Ljava/lang/Thread;".as_ptr(),
         );
         if get_thread.is_null() || clear_exception(env) {
-            return Outcome::Failed("GetMethodID Looper.getThread".into());
+            return Err("GetMethodID Looper.getThread".into());
         }
         let main_thread = refs.keep((api.CallObjectMethodA)(env, looper, get_thread, ptr::null()));
         if main_thread.is_null() || clear_exception(env) {
-            return Outcome::Failed("Looper.getThread returned null".into());
+            return Err("Looper.getThread returned null".into());
         }
-
         // mainThread.getContextClassLoader()
         let thread_cls = refs.keep((api.FindClass)(env, c"java/lang/Thread".as_ptr()));
         if thread_cls.is_null() || clear_exception(env) {
-            return Outcome::Failed("FindClass Thread".into());
+            return Err("FindClass Thread".into());
         }
         let get_ccl = (api.GetMethodID)(
             env,
@@ -256,57 +506,27 @@ unsafe fn try_hook(env: *mut jni_sys::JNIEnv, baseline: &mut Option<jni_sys::job
             c"()Ljava/lang/ClassLoader;".as_ptr(),
         );
         if get_ccl.is_null() || clear_exception(env) {
-            return Outcome::Failed("GetMethodID getContextClassLoader".into());
+            return Err("GetMethodID getContextClassLoader".into());
         }
         let loader = refs.keep((api.CallObjectMethodA)(env, main_thread, get_ccl, ptr::null()));
-        if loader.is_null() || clear_exception(env) {
-            *saw_null = true;
-            return Outcome::Wait("main thread context loader is null".into());
+        if (api.ExceptionCheck)(env) != 0 {
+            (api.ExceptionClear)(env);
+            return Err("getContextClassLoader threw".into());
         }
+        Ok(loader)
+    }
+}
 
-        // 判断这个 loader 是不是 App 自己的（主线程刚起来时可能还是 zygote 继承的 loader）。
-        match *baseline {
-            None if *saw_null => {
-                // 见过 null，说明主线程原先没有 loader；现在这个非空的就是 App 的。
-            }
-            None => {
-                let g = (api.NewGlobalRef)(env, loader);
-                *baseline = if g.is_null() { None } else { Some(g) };
-                return Outcome::Wait("captured baseline loader".into());
-            }
-            Some(base) => {
-                if (api.IsSameObject)(env, loader, base) {
-                    return Outcome::Wait("loader unchanged since baseline".into());
-                }
-            }
-        }
-
-        // loader.loadClass(TARGET_CLASS)
-        let cl_cls = refs.keep((api.FindClass)(env, c"java/lang/ClassLoader".as_ptr()));
-        if cl_cls.is_null() || clear_exception(env) {
-            return Outcome::Failed("FindClass ClassLoader".into());
-        }
-        let load_class = (api.GetMethodID)(
-            env,
-            cl_cls,
-            c"loadClass".as_ptr(),
-            c"(Ljava/lang/String;)Ljava/lang/Class;".as_ptr(),
-        );
-        if load_class.is_null() || clear_exception(env) {
-            return Outcome::Failed("GetMethodID loadClass".into());
-        }
-        let name_utf16: Vec<u16> = TARGET_CLASS.encode_utf16().collect();
-        let name_str = refs.keep((api.NewString)(env, name_utf16.as_ptr(), name_utf16.len() as jni_sys::jsize));
-        if name_str.is_null() || clear_exception(env) {
-            return Outcome::Failed("NewString class name".into());
-        }
-        let arg = jni_sys::jvalue { l: name_str };
-        let target_cls = refs.keep((api.CallObjectMethodA)(env, loader, load_class, &arg));
+/// 目标 1：IdentifierManager（小米通道）
+unsafe fn try_identifier_manager(env: *mut jni_sys::JNIEnv, loader: jni_sys::jobject) -> Outcome {
+    unsafe {
+        let iface = &**env;
+        let api = &iface.v1_2;
+        let mut refs = LocalRefs { env, refs: Vec::with_capacity(8) };
+        let target_cls = refs.keep(load_via_loader(env, loader, IDM_CLASS));
         if target_cls.is_null() || clear_exception(env) {
             return Outcome::ClassMissing;
         }
-
-        // RegisterNatives
         let mut methods = [
             jni_sys::JNINativeMethod {
                 name: c"isSupported".as_ptr() as *mut c_char,
@@ -336,21 +556,111 @@ unsafe fn try_hook(env: *mut jni_sys::JNIEnv, baseline: &mut Option<jni_sys::job
         ];
         let rc = (api.RegisterNatives)(env, target_cls, methods.as_mut_ptr(), methods.len() as jni_sys::jint);
         if rc != 0 || clear_exception(env) {
-            return Outcome::Failed(format!("RegisterNatives rc={rc}"));
+            return Outcome::Failed(format!("IdentifierManager RegisterNatives rc={rc}"));
         }
-
-        // 自检：直接调一次 isSupported()，应返回 true（同时触发类初始化，和 App 后续看到的是同一个类）
+        // 自检：isSupported() 应返回 true（同时触发类初始化）
         let is_supported = (api.GetStaticMethodID)(env, target_cls, c"isSupported".as_ptr(), c"()Z".as_ptr());
         if is_supported.is_null() || clear_exception(env) {
-            return Outcome::Failed("self-test: no isSupported".into());
+            return Outcome::Failed("IdentifierManager self-test: no isSupported".into());
         }
-        let dummy = [jni_sys::jvalue { j: 0 }];
-        let ok = (api.CallStaticBooleanMethodA)(env, target_cls, is_supported, dummy.as_ptr());
+        let ok = (api.CallStaticBooleanMethodA)(env, target_cls, is_supported, ptr::null());
         let ex = clear_exception(env);
-        alog(&format!("RegisterNatives ok; self-test isSupported={ok} exception={ex}"));
+        alog(&format!("IdentifierManager hooked; self-test isSupported={ok} exception={ex}"));
         if !ok || ex {
-            return Outcome::Failed("self-test isSupported != true".into());
+            return Outcome::Failed("IdentifierManager self-test isSupported != true".into());
         }
+        Outcome::Installed
+    }
+}
+
+/// 目标 2：com.bun.miitmdid.e（MSA SDK v2 数盟 native 版）
+unsafe fn try_bun_e(env: *mut jni_sys::JNIEnv, loader: jni_sys::jobject) -> Outcome {
+    unsafe {
+        let iface = &**env;
+        let api = &iface.v1_2;
+        let mut refs = LocalRefs { env, refs: Vec::with_capacity(8) };
+        let cls = refs.keep(load_via_loader(env, loader, BUN_E_CLASS));
+        if cls.is_null() || clear_exception(env) {
+            return Outcome::ClassMissing;
+        }
+        let mut methods = [
+            jni_sys::JNINativeMethod {
+                name: c"b".as_ptr() as *mut c_char,
+                signature: c"()I".as_ptr() as *mut c_char,
+                fnPtr: spoof_e_version_code as *mut c_void,
+            },
+            jni_sys::JNINativeMethod {
+                name: c"a".as_ptr() as *mut c_char,
+                signature: c"()Ljava/lang/String;".as_ptr() as *mut c_char,
+                fnPtr: spoof_e_version_name as *mut c_void,
+            },
+            jni_sys::JNINativeMethod {
+                name: c"a".as_ptr() as *mut c_char,
+                signature: c"(Landroid/content/Context;Ljava/lang/String;)Z".as_ptr() as *mut c_char,
+                fnPtr: spoof_e_init_cert as *mut c_void,
+            },
+            jni_sys::JNINativeMethod {
+                name: c"a".as_ptr() as *mut c_char,
+                signature: c"(Landroid/content/Context;Lcom/bun/miitmdid/interfaces/IPermissionCallbackListener;)V".as_ptr()
+                    as *mut c_char,
+                fnPtr: spoof_e_request_perm as *mut c_void,
+            },
+            jni_sys::JNINativeMethod {
+                name: c"a".as_ptr() as *mut c_char,
+                signature: c"(Landroid/content/Context;Lcom/bun/miitmdid/interfaces/IIdentifierListener;)I".as_ptr()
+                    as *mut c_char,
+                fnPtr: spoof_e_init_sdk as *mut c_void,
+            },
+            jni_sys::JNINativeMethod {
+                name: c"a".as_ptr() as *mut c_char,
+                signature: c"(ILcom/bun/miitmdid/interfaces/IdSupplier;)I".as_ptr() as *mut c_char,
+                fnPtr: spoof_e_supplier_flag as *mut c_void,
+            },
+            jni_sys::JNINativeMethod {
+                name: c"a".as_ptr() as *mut c_char,
+                signature: c"(ZZZ)V".as_ptr() as *mut c_char,
+                fnPtr: spoof_e_set_cfg as *mut c_void,
+            },
+        ];
+        let rc = (api.RegisterNatives)(env, cls, methods.as_mut_ptr(), methods.len() as jni_sys::jint);
+        if rc != 0 || clear_exception(env) {
+            return Outcome::Failed(format!("bun.e RegisterNatives rc={rc}"));
+        }
+        // 自检：调 e.b() 应是我们的版本号（同时触发 e 的 <clinit>，里面只有 AtomicLong）
+        let mid = (api.GetStaticMethodID)(env, cls, c"b".as_ptr(), c"()I".as_ptr());
+        if mid.is_null() || clear_exception(env) {
+            return Outcome::Failed("bun.e self-test: no b()".into());
+        }
+        let v = (api.CallStaticIntMethodA)(env, cls, mid, ptr::null());
+        let ex = clear_exception(env);
+        alog(&format!("bun.e hooked; self-test b()={v} ex={ex}"));
+        if v != BUN_SDK_VERSION_CODE || ex {
+            return Outcome::Failed("bun.e self-test failed".into());
+        }
+        Outcome::Installed
+    }
+}
+
+/// 目标 3：cn.shuzilm.core.DUHelper.zZVTFJRA（数盟 SDK）
+unsafe fn try_shuzilm(env: *mut jni_sys::JNIEnv, loader: jni_sys::jobject) -> Outcome {
+    unsafe {
+        let iface = &**env;
+        let api = &iface.v1_2;
+        let mut refs = LocalRefs { env, refs: Vec::with_capacity(8) };
+        let cls = refs.keep(load_via_loader(env, loader, SHUZILM_DUHELPER_CLASS));
+        if cls.is_null() || clear_exception(env) {
+            return Outcome::ClassMissing;
+        }
+        let mut methods = [jni_sys::JNINativeMethod {
+            name: c"zZVTFJRA".as_ptr() as *mut c_char,
+            signature: c"(Landroid/content/Context;Ljava/lang/String;)Ljava/lang/String;".as_ptr() as *mut c_char,
+            fnPtr: spoof_shuzilm_oaid as *mut c_void,
+        }];
+        let rc = (api.RegisterNatives)(env, cls, methods.as_mut_ptr(), methods.len() as jni_sys::jint);
+        if rc != 0 || clear_exception(env) {
+            return Outcome::Failed(format!("DUHelper RegisterNatives rc={rc}"));
+        }
+        alog("DUHelper.zZVTFJRA hooked");
         Outcome::Installed
     }
 }
@@ -381,45 +691,127 @@ fn poll_thread(vm: *mut jni_sys::JavaVM) {
     alog("poll thread attached");
 
     let deadline = Instant::now() + Duration::from_secs(40);
+
+    // 阶段一：等主线程 ContextClassLoader 换成 App 自己的 PathClassLoader
     let mut baseline: Option<jni_sys::jobject> = None;
     let mut saw_null = false;
-    let mut tries: u32 = 0;
-    let mut last_wait = String::new();
-
+    let mut app_loader_g: jni_sys::jobject = ptr::null_mut();
     loop {
-        tries += 1;
-        match unsafe { try_hook(env, &mut baseline, &mut saw_null) } {
-            Outcome::Installed => {
-                alog(&format!("MSA IdentifierManager hooked after {tries} tries"));
-                break;
+        let mut refs = LocalRefs { env, refs: Vec::with_capacity(16) };
+        let res = unsafe { main_thread_loader(env, &mut refs) };
+        let mut accepted: Option<jni_sys::jobject> = None;
+        match res {
+            Err(e) => {
+                alog(&format!("waiting loader: {e}"));
             }
-            Outcome::Wait(reason) => {
-                if reason != last_wait && tries % 10 == 0 {
-                    alog(&format!("waiting: {reason} (try {tries})"));
-                    last_wait = reason;
+            Ok(loader) if loader.is_null() => {
+                saw_null = true;
+            }
+            Ok(loader) => {
+                let iface = unsafe { &**env };
+                let api = &iface.v1_2;
+                match baseline {
+                    None if saw_null => accepted = Some(loader),
+                    None => {
+                        let g = unsafe { (api.NewGlobalRef)(env, loader) };
+                        if !g.is_null() {
+                            baseline = Some(g);
+                        }
+                    }
+                    Some(base) => {
+                        let same = unsafe { (api.IsSameObject)(env, loader, base) } != 0;
+                        if !same {
+                            accepted = Some(loader);
+                        } else {
+                            // 也可能是我们 attach 得晚、基线抓到的已经是 App 加载器：
+                            // 用能不能载到目标类来确认（载类不会触发类初始化）。
+                            for probe in [IDM_CLASS, BUN_E_CLASS, SHUZILM_DUHELPER_CLASS] {
+                                let c = unsafe { load_via_loader(env, loader, probe) };
+                                if !c.is_null() {
+                                    unsafe { (api.DeleteLocalRef)(env, c) };
+                                    accepted = Some(loader);
+                                    break;
+                                }
+                                unsafe { clear_exception(env) };
+                            }
+                        }
+                    }
+                }
+                if let Some(l) = accepted {
+                    let g = unsafe { (api.NewGlobalRef)(env, l) };
+                    if !g.is_null() {
+                        app_loader_g = g;
+                    }
                 }
             }
-            Outcome::ClassMissing => {
-                alog(&format!("loader ready but {TARGET_CLASS} not found (try {tries}); give up"));
-                break;
-            }
-            Outcome::Failed(e) => {
-                alog(&format!("try {tries} failed: {e}"));
-            }
+        }
+        drop(refs);
+        if !app_loader_g.is_null() {
+            break;
         }
         if Instant::now() >= deadline {
-            alog(&format!("timeout after {tries} tries"));
-            break;
+            alog("timeout waiting for app classloader");
+            unsafe {
+                let inv = &**vm;
+                (inv.v1_2.DetachCurrentThread)(vm);
+            }
+            return;
         }
         std::thread::sleep(Duration::from_millis(15));
     }
-
     if let Some(base) = baseline {
         unsafe {
             let iface = &**env;
             (iface.v1_2.DeleteGlobalRef)(env, base);
         }
     }
+    APP_LOADER.store(app_loader_g as usize, Ordering::Release);
+    alog("app classloader captured");
+
+    // 阶段二：逐个安装钩子（类不存在就跳过，不耽误其它钩子）
+    let names = ["IdentifierManager", "bun.e(native)", "shuzilm DUHelper"];
+    let mut pending = [true, true, true];
+    let mut fail_logged = [false; 3];
+    loop {
+        for i in 0..3usize {
+            if !pending[i] {
+                continue;
+            }
+            let outcome = unsafe {
+                match i {
+                    0 => try_identifier_manager(env, app_loader_g),
+                    1 => try_bun_e(env, app_loader_g),
+                    _ => try_shuzilm(env, app_loader_g),
+                }
+            };
+            match outcome {
+                Outcome::Installed => {
+                    alog(&format!("hooked: {}", names[i]));
+                    pending[i] = false;
+                }
+                Outcome::ClassMissing => {
+                    alog(&format!("class missing, skip: {}", names[i]));
+                    pending[i] = false;
+                }
+                Outcome::Wait(_) => {}
+                Outcome::Failed(e) => {
+                    if !fail_logged[i] {
+                        fail_logged[i] = true;
+                        alog(&format!("hook not ready: {} ({e})", names[i]));
+                    }
+                }
+            }
+        }
+        if !pending.iter().any(|p| *p) {
+            break;
+        }
+        if Instant::now() >= deadline {
+            alog("some hooks timed out");
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    alog("all oaid hooks settled");
     unsafe {
         let inv = &**vm;
         (inv.v1_2.DetachCurrentThread)(vm);
