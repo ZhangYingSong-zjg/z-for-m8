@@ -55,7 +55,7 @@ PID_FILE=$STATE_DIR/keymint-daemon.pid
 
 pid_matches_daemon() {
   [ -r "/proc/$1/cmdline" ] || return 1
-  tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null | grep -F "$0" >/dev/null 2>&1
+  timeout 2 tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null | grep -F "$0" >/dev/null 2>&1
 }
 
 cleanup_daemon_lock() {

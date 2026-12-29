@@ -3,11 +3,21 @@ STATE_DIR=/data/adb/omk
 
 mkdir -p "$STATE_DIR"
 
+# PIDs do not survive a reboot: a pid file left over from a previous boot points
+# at a recycled (or already gone) pid, and probing such a pid's cmdline can
+# block forever, which used to stall this script before it started the daemons.
+BOOT_ID=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
+if [ -n "$BOOT_ID" ] && [ "$(cat "$STATE_DIR/boot_id" 2>/dev/null)" != "$BOOT_ID" ]; then
+  rm -f "$STATE_DIR/keymint-daemon.pid" "$STATE_DIR/injector-daemon.pid"
+  rm -rf "$STATE_DIR/keymint-daemon.lock" "$STATE_DIR/injector-daemon.lock"
+  echo "$BOOT_ID" > "$STATE_DIR/boot_id"
+fi
+
 pid_matches_script() {
   pid=$1
   script=$2
   [ -r "/proc/$pid/cmdline" ] || return 1
-  cmdline=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null)
+  cmdline=$(timeout 2 tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null)
   echo "$cmdline" | grep -F "$script" >/dev/null 2>&1
 }
 
