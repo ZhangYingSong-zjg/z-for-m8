@@ -65,6 +65,7 @@ const IDM_CLASS: &str = "com.bun.miitmdid.provider.xiaomi.IdentifierManager";
 const BUN_E_CLASS: &str = "com.bun.miitmdid.e";
 const BUN_IDSUPPLIER_IMPL: &str = "com.bun.miitmdid.pojo.IdSupplierImpl";
 const SHUZILM_DUHELPER_CLASS: &str = "cn.shuzilm.core.DUHelper";
+const SHUZILM_AICLIENT_CLASS: &str = "cn.shuzilm.core.AIClient";
 
 fn fnv1a64(bytes: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -843,6 +844,134 @@ unsafe fn try_shuzilm(env: *mut jni_sys::JNIEnv, loader: jni_sys::jobject) -> Ou
     }
 }
 
+/// 3b) 数盟 SDK 的「门闸」：`Main.getOpenAnmsID` → `DUHelper.ZVTFJRA(Java)` → `h.run()`。
+/// h.run 里只有当 `AIClient.isf == true` 才会去调 native `zZVTFJRA`；否则直接回调 "NA"。
+/// 而 `AIClient.asynAI()` 开头有 `if (f3757a > 0) { isf = true; return; }` ——
+/// 把这两个静态字段钉住，SDK 就一直走「正常取 OAID」分支，落到我们的 zZVTFJRA 钩子上。
+unsafe fn force_shuzilm_ready(env: *mut jni_sys::JNIEnv, loader: jni_sys::jobject) -> bool {
+    unsafe {
+        let iface = &**env;
+        let api = &iface.v1_2;
+        let mut refs = LocalRefs { env, refs: Vec::with_capacity(4) };
+        let cls = refs.keep(load_via_loader_quiet(env, loader, SHUZILM_AICLIENT_CLASS));
+        if cls.is_null() || clear_exception(env) {
+            return false;
+        }
+        let f_isf = (api.GetStaticFieldID)(env, cls, c"isf".as_ptr(), c"Z".as_ptr());
+        if f_isf.is_null() || clear_exception(env) {
+            return false;
+        }
+        (api.SetStaticBooleanField)(env, cls, f_isf, true);
+        let f_cnt = (api.GetStaticFieldID)(env, cls, c"f3757a".as_ptr(), c"I".as_ptr());
+        if f_cnt.is_null() || clear_exception(env) {
+            return false;
+        }
+        (api.SetStaticIntField)(env, cls, f_cnt, 1);
+        !clear_exception(env)
+    }
+}
+
+/// 3c) 静默重挂三套 OAID 钩子（只 RegisterNatives，不自检不打日志）。
+/// 第三方 SDK 的 .so 往往是稍后才 System.loadLibrary 的——JNI_OnLoad 里再 RegisterNatives
+/// 会把我们先前挂的绑定覆盖回原版（数盟 libdu.so 就是在 System.loadLibrary("du") 时注册的），
+/// 所以轮询里要反复重挂，把绑定抢回来。
+unsafe fn reapply_hooks_quiet(env: *mut jni_sys::JNIEnv, loader: jni_sys::jobject) {
+    unsafe {
+        let iface = &**env;
+        let api = &iface.v1_2;
+        let mut refs = LocalRefs { env, refs: Vec::with_capacity(12) };
+
+        let idm = refs.keep(load_via_loader_quiet(env, loader, IDM_CLASS));
+        if !idm.is_null() && !clear_exception(env) {
+            let mut methods = [
+                jni_sys::JNINativeMethod {
+                    name: c"isSupported".as_ptr() as *mut c_char,
+                    signature: c"()Z".as_ptr() as *mut c_char,
+                    fnPtr: spoof_is_supported as *mut c_void,
+                },
+                jni_sys::JNINativeMethod {
+                    name: c"getOAID".as_ptr() as *mut c_char,
+                    signature: c"(Landroid/content/Context;)Ljava/lang/String;".as_ptr() as *mut c_char,
+                    fnPtr: spoof_get_oaid as *mut c_void,
+                },
+                jni_sys::JNINativeMethod {
+                    name: c"getVAID".as_ptr() as *mut c_char,
+                    signature: c"(Landroid/content/Context;)Ljava/lang/String;".as_ptr() as *mut c_char,
+                    fnPtr: spoof_get_vaid as *mut c_void,
+                },
+                jni_sys::JNINativeMethod {
+                    name: c"getAAID".as_ptr() as *mut c_char,
+                    signature: c"(Landroid/content/Context;)Ljava/lang/String;".as_ptr() as *mut c_char,
+                    fnPtr: spoof_get_aaid as *mut c_void,
+                },
+                jni_sys::JNINativeMethod {
+                    name: c"getUDID".as_ptr() as *mut c_char,
+                    signature: c"(Landroid/content/Context;)Ljava/lang/String;".as_ptr() as *mut c_char,
+                    fnPtr: spoof_get_udid as *mut c_void,
+                },
+            ];
+            (api.RegisterNatives)(env, idm, methods.as_mut_ptr(), methods.len() as jni_sys::jint);
+            clear_exception(env);
+        }
+
+        let bun = refs.keep(load_via_loader_quiet(env, loader, BUN_E_CLASS));
+        if !bun.is_null() && !clear_exception(env) {
+            let mut methods = [
+                jni_sys::JNINativeMethod {
+                    name: c"b".as_ptr() as *mut c_char,
+                    signature: c"()I".as_ptr() as *mut c_char,
+                    fnPtr: spoof_e_version_code as *mut c_void,
+                },
+                jni_sys::JNINativeMethod {
+                    name: c"a".as_ptr() as *mut c_char,
+                    signature: c"()Ljava/lang/String;".as_ptr() as *mut c_char,
+                    fnPtr: spoof_e_version_name as *mut c_void,
+                },
+                jni_sys::JNINativeMethod {
+                    name: c"a".as_ptr() as *mut c_char,
+                    signature: c"(Landroid/content/Context;Ljava/lang/String;)Z".as_ptr() as *mut c_char,
+                    fnPtr: spoof_e_init_cert as *mut c_void,
+                },
+                jni_sys::JNINativeMethod {
+                    name: c"a".as_ptr() as *mut c_char,
+                    signature: c"(Landroid/content/Context;Lcom/bun/miitmdid/interfaces/IPermissionCallbackListener;)V".as_ptr()
+                        as *mut c_char,
+                    fnPtr: spoof_e_request_perm as *mut c_void,
+                },
+                jni_sys::JNINativeMethod {
+                    name: c"a".as_ptr() as *mut c_char,
+                    signature: c"(Landroid/content/Context;Lcom/bun/miitmdid/interfaces/IIdentifierListener;)I".as_ptr()
+                        as *mut c_char,
+                    fnPtr: spoof_e_init_sdk as *mut c_void,
+                },
+                jni_sys::JNINativeMethod {
+                    name: c"a".as_ptr() as *mut c_char,
+                    signature: c"(ILcom/bun/miitmdid/interfaces/IdSupplier;)I".as_ptr() as *mut c_char,
+                    fnPtr: spoof_e_supplier_flag as *mut c_void,
+                },
+                jni_sys::JNINativeMethod {
+                    name: c"a".as_ptr() as *mut c_char,
+                    signature: c"(ZZZ)V".as_ptr() as *mut c_char,
+                    fnPtr: spoof_e_set_cfg as *mut c_void,
+                },
+            ];
+            (api.RegisterNatives)(env, bun, methods.as_mut_ptr(), methods.len() as jni_sys::jint);
+            clear_exception(env);
+        }
+
+        let du = refs.keep(load_via_loader_quiet(env, loader, SHUZILM_DUHELPER_CLASS));
+        if !du.is_null() && !clear_exception(env) {
+            let mut methods = [jni_sys::JNINativeMethod {
+                name: c"zZVTFJRA".as_ptr() as *mut c_char,
+                signature: c"(Landroid/content/Context;Ljava/lang/String;)Ljava/lang/String;".as_ptr() as *mut c_char,
+                fnPtr: spoof_shuzilm_oaid as *mut c_void,
+            }];
+            (api.RegisterNatives)(env, du, methods.as_mut_ptr(), methods.len() as jni_sys::jint);
+            clear_exception(env);
+        }
+    }
+}
+
 fn poll_thread(vm: *mut jni_sys::JavaVM) {
     let mut penv: *mut c_void = ptr::null_mut();
     let mut rc: jni_sys::jint = 0;
@@ -981,9 +1110,26 @@ fn poll_thread(vm: *mut jni_sys::JavaVM) {
         std::thread::sleep(Duration::from_millis(15));
     }
     alog("all oaid hooks settled");
-    unsafe {
-        let inv = &**vm;
-        (inv.v1_2.DetachCurrentThread)(vm);
+
+    // 阶段三（常驻盯防）：第三方 .so 晚加载时 JNI_OnLoad 会把绑定重注册回原版，
+    // 所以周期性地静默重挂 + 钉住数盟 AIClient 的门闸字段（isf / f3757a）。
+    // 前 30 秒 120ms 一轮，之后 1s 一轮，线程常驻。
+    let watch_start = Instant::now();
+    let mut logged_ready = false;
+    loop {
+        unsafe {
+            reapply_hooks_quiet(env, app_loader_g);
+            if force_shuzilm_ready(env, app_loader_g) && !logged_ready {
+                logged_ready = true;
+                alog("shuzilm AIClient.isf/f3757a pinned");
+            }
+        }
+        let nap = if watch_start.elapsed() < Duration::from_secs(30) {
+            120
+        } else {
+            1000
+        };
+        std::thread::sleep(Duration::from_millis(nap));
     }
 }
 
