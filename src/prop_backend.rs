@@ -376,7 +376,7 @@ impl PropBackend {
     pub fn references_area(&self, addr: usize) -> bool {
         (0..self.count).any(|i| {
             let slot = self.contexts + i * self.stride + self.pa_off;
-            unsafe { read_usize(slot) } == addr
+            (unsafe { read_usize(slot) }) == addr
         })
     }
 
@@ -415,7 +415,7 @@ impl PropBackend {
         let mut n = 0;
         for i in 0..self.count {
             let slot = self.contexts + i * self.stride + self.pa_off;
-            if unsafe { read_usize(slot) } == from {
+            if (unsafe { read_usize(slot) }) == from {
                 unsafe { write_usize(slot, to) };
                 self.set_node_context(i, label);
                 n += 1;
