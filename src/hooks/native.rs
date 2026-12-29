@@ -2030,6 +2030,22 @@ unsafe extern "C" fn bytehook_caller_allow(
     true
 }
 
+/// uname 符号专用的 caller 过滤：在通用过滤基础上跳过 DProtect 加固壳 libdpsdk.so。
+/// 作业帮的 libdpsdk.so 导入了 uname（.rel.plt 跳转槽 + .rel.dyn 数据指针），被 ByteHook
+/// 改掉后 DpSdk.init 里一段混淆的间接调用会跳到算错的地址（落在 Java 堆、不可执行）直接
+/// SIGSEGV，作业帮一启就崩；其它符号的 hook 该库不受影响，所以只对 uname 单向豁免。
+unsafe extern "C" fn bytehook_caller_allow_uname(
+    caller_path_name: *const c_char,
+    arg: *mut c_void,
+) -> bool {
+    if !unsafe { bytehook_caller_allow(caller_path_name, arg) } {
+        return false;
+    }
+    let path = unsafe { CStr::from_ptr(caller_path_name) }.to_bytes();
+    let base = path.rsplit(|c| *c == b'/').next().unwrap_or(path);
+    base != b"libdpsdk.so"
+}
+
 /// ByteHook 在改写 GOT 前（ORIG_ADDR）及改写后（OK）都会回调；把原函数地址保存到
 /// 对应 ORIG_* 原子量，代理函数即可直接调用真 libc。手动模式下 ByteHook 不做
 /// trampoline，这里也不做任何日志/内存分配，避免在 dlopen 持锁路径里重入。
@@ -2073,9 +2089,15 @@ fn register_bytehook_hooks(cfg: &NativeConfig) -> usize {
     let mut registered = 0usize;
     for (sym, hook_fn, orig_atomic) in entries {
         let arg = (orig_atomic as *const AtomicPtr<c_void>).cast_mut().cast::<c_void>();
+        // uname 用豁免 libdpsdk.so 的过滤器，其余符号照旧用通用过滤器。
+        let filter: BytehookCallerAllowFilter = if sym == c"uname" {
+            bytehook_caller_allow_uname
+        } else {
+            bytehook_caller_allow
+        };
         let stub = unsafe {
             bytehook_hook_partial(
-                bytehook_caller_allow,
+                filter,
                 core::ptr::null_mut(),
                 core::ptr::null(),
                 sym.as_ptr(),
@@ -2163,6 +2185,9 @@ fn register_plt_hooks_for_unseen(api: &mut ZygiskApi<V4>) -> usize {
         let ino_t_val = region.inode as _;
 
         for (sym, hook_fn, atomic) in active_plt_hook_entries(cfg) {
+            if sym == c"uname" && file_name == "libdpsdk.so" {
+                continue; // 同 ByteHook 路径：不给 DProtect 加固壳挂 uname hook
+            }
             let mut slot = Box::new(core::ptr::null::<()>());
             unsafe {
                 api.plt_hook_register(dev_t_val, ino_t_val, sym, hook_fn, slot.as_mut());
