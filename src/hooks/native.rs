@@ -13,8 +13,9 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use jni::errors::ThrowRuntimeExAndDefault;
+use jni::objects::JValue;
 use jni::sys::{JNIEnv, JNINativeMethod, jint, jobject, jstring};
-use jni::{EnvUnowned, jni_str};
+use jni::{EnvUnowned, jni_sig, jni_str};
 use log::{debug, info, warn};
 use zygisk_api::api::{V4, ZygiskApi};
 
@@ -134,6 +135,11 @@ struct NativeConfig {
     getprop_dump: Vec<u8>,
     ram_gb: Option<u32>,
     gpu: Option<GpuConfig>,
+    /// 内核版本伪装：写入 uname().release（字节串，≤64 字节，不含 NUL）
+    uname_release: Option<Vec<u8>>,
+    /// 内核编译版本伪装：写入 uname().version
+    uname_version: Option<Vec<u8>>,
+    need_uname: bool,
     need_vfs: bool,
     need_exec_hook: bool,
     need_sysinfo: bool,
@@ -174,6 +180,7 @@ static ORIG_READLINK_CHK: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut
 static ORIG_READLINKAT: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static ORIG_GETIFADDRS: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static ORIG_SYSINFO: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+static ORIG_UNAME: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static ORIG_GL_GET_STRING: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static ORIG_GLES20_GLGETSTRING: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static ORIG_SYSPROP_GET_STRING: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
@@ -762,11 +769,199 @@ unsafe fn intercept_getprop(
     unsafe { libc::_exit(0) };
 }
 
+// ── uname 子进程拦截 ───────────────────────────────────────────────────────
+//
+// App 用 Runtime.exec / ProcessBuilder 跑 `uname`（Duck 的 `uname -r`、`uname -a`
+// 就是这种）时，子进程 exec 真 toybox uname 去读真内核，进程内 uname() PLT hook
+// 管不到它。这里在 fork 出来的子进程 exec* 前拦截：目标是 uname（含
+// `toybox uname`、`sh -c "uname ..."`）就把合成输出写到 stdout 后 _exit，
+// 格式对齐本机 toybox uname 的真实行为。
+
+/// 收集 argv（最多 `max` 项，遇到 NULL 为止）。
+unsafe fn collect_argv(argv: *const *const c_char, max: usize) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    if argv.is_null() {
+        return out;
+    }
+    for i in 0..max {
+        let p = unsafe { *argv.add(i) };
+        if p.is_null() {
+            break;
+        }
+        out.push(unsafe { CStr::from_ptr(p) }.to_bytes().to_vec());
+    }
+    out
+}
+
+/// 判断一次 exec 是不是 uname 调用；是则返回它的参数（不含程序名）。
+/// 支持：`uname ...`、`toybox uname ...`、`sh -c "uname ..."`（整条命令只有 uname）。
+unsafe fn uname_exec_args(path: *const c_char, argv: *const *const c_char) -> Option<Vec<Vec<u8>>> {
+    let args = unsafe { collect_argv(argv, 32) };
+    let prog_from_path: Vec<u8> = if path.is_null() {
+        Vec::new()
+    } else {
+        unsafe { CStr::from_ptr(path) }.to_bytes().to_vec()
+    };
+    let prog: Vec<u8> = if !prog_from_path.is_empty() {
+        prog_from_path
+    } else {
+        args.first()?.clone()
+    };
+    let base: &[u8] = prog.rsplit(|c| *c == b'/').next().unwrap_or(&prog);
+
+    if base == b"uname" {
+        return Some(args.get(1..).map(|s| s.to_vec()).unwrap_or_default());
+    }
+    if (base == b"toybox" || base == b"busybox")
+        && args.len() >= 2
+        && args[1].as_slice() == b"uname"
+    {
+        return Some(args[2..].to_vec());
+    }
+    if base == b"sh" || base == b"bash" || base == b"mksh" {
+        if args.len() >= 3 && args[1].as_slice() == b"-c" {
+            let cmd = String::from_utf8_lossy(&args[2]);
+            let toks: Vec<&str> = cmd.split_whitespace().collect();
+            if toks.is_empty() {
+                return None;
+            }
+            let first = toks[0].rsplit('/').next().unwrap_or(toks[0]);
+            if first == "uname" {
+                return Some(toks[1..].iter().map(|s| s.as_bytes().to_vec()).collect());
+            }
+            if (first == "toybox" || first == "busybox") && toks.len() >= 2 && toks[1] == "uname" {
+                return Some(toks[2..].iter().map(|s| s.as_bytes().to_vec()).collect());
+            }
+        }
+        return None;
+    }
+    None
+}
+
+/// 真机 sysname/nodename/release/version/machine：假串只替换 release/version，
+/// 其余字段跟真机一致（Android 上都是 Linux / localhost / aarch64）。
+fn real_uname_identity() -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
+    let mut uts: libc::utsname = unsafe { core::mem::zeroed() };
+    let ok = unsafe { libc::uname(&mut uts) } == 0;
+    let field = |arr: &[c_char; 65], fallback: &str| -> Vec<u8> {
+        if !ok {
+            return fallback.as_bytes().to_vec();
+        }
+        let bytes = unsafe { CStr::from_ptr(arr.as_ptr()) }.to_bytes();
+        if bytes.is_empty() {
+            fallback.as_bytes().to_vec()
+        } else {
+            bytes.to_vec()
+        }
+    };
+    (
+        field(&uts.sysname, "Linux"),
+        field(&uts.nodename, "localhost"),
+        field(&uts.release, ""),
+        field(&uts.version, ""),
+        field(&uts.machine, "aarch64"),
+    )
+}
+
+/// 命中 uname 子进程时合成 toybox 兼容输出并 `_exit`，永远不返回；未命中返回 None。
+unsafe fn intercept_uname(path: *const c_char, argv: *const *const c_char) -> Option<c_int> {
+    let cfg = NATIVE_CFG.get()?;
+    if !cfg.need_uname {
+        return None;
+    }
+    let args = unsafe { uname_exec_args(path, argv) }?;
+
+    // 解析选项：只支持 toybox uname 的 a/s/n/r/v/m/p/o；带别的选项
+    // （如 -i / --help）就放行给真程序，避免行为对不上。
+    let mut all = false;
+    let (mut want_s, mut want_n, mut want_r, mut want_v, mut want_m, mut want_p, mut want_o) =
+        (false, false, false, false, false, false, false);
+    for arg in &args {
+        if arg.is_empty() {
+            continue;
+        }
+        if arg[0] != b'-' {
+            return None;
+        }
+        if arg.len() == 1 {
+            // 单独的 "-" 非 toybox 用法，放行
+            return None;
+        }
+        for ch in &arg[1..] {
+            match *ch {
+                b'a' => all = true,
+                b's' => want_s = true,
+                b'n' => want_n = true,
+                b'r' => want_r = true,
+                b'v' => want_v = true,
+                b'm' => want_m = true,
+                b'p' => want_p = true,
+                b'o' => want_o = true,
+                _ => return None,
+            }
+        }
+    }
+
+    let (sysname, nodename, real_release, real_version, machine) = real_uname_identity();
+    let release = cfg.uname_release.clone().unwrap_or(real_release);
+    let version = cfg.uname_version.clone().unwrap_or(real_version);
+
+    let mut parts: Vec<&[u8]> = Vec::new();
+    if all {
+        parts.push(&sysname);
+        parts.push(&nodename);
+        parts.push(&release);
+        parts.push(&version);
+        parts.push(&machine);
+        parts.push(b"Toybox");
+    } else {
+        if want_s {
+            parts.push(&sysname);
+        }
+        if want_n {
+            parts.push(&nodename);
+        }
+        if want_r {
+            parts.push(&release);
+        }
+        if want_v {
+            parts.push(&version);
+        }
+        if want_m {
+            parts.push(&machine);
+        }
+        if want_p {
+            parts.push(b"unknown");
+        }
+        if want_o {
+            parts.push(b"Toybox");
+        }
+        if parts.is_empty() {
+            // 无参数 = 只打 sysname（toybox uname 默认行为）
+            parts.push(&sysname);
+        }
+    }
+
+    let mut out: Vec<u8> = Vec::with_capacity(128);
+    for (i, part) in parts.iter().enumerate() {
+        if i > 0 {
+            out.push(b' ');
+        }
+        out.extend_from_slice(part);
+    }
+    out.push(b'\n');
+    unsafe { write_all_fd(1, &out) };
+    unsafe { libc::_exit(0) };
+}
+
 unsafe extern "C" fn hooked_execv(
     path: *const c_char,
     argv: *const *const c_char,
 ) -> c_int {
     if let Some(code) = unsafe { intercept_getprop(path, argv) } {
+        return code;
+    }
+    if let Some(code) = unsafe { intercept_uname(path, argv) } {
         return code;
     }
     let orig_ptr = ORIG_EXECV.load(Ordering::Acquire);
@@ -784,6 +979,9 @@ unsafe extern "C" fn hooked_execve(
     envp: *const *const c_char,
 ) -> c_int {
     if let Some(code) = unsafe { intercept_getprop(path, argv) } {
+        return code;
+    }
+    if let Some(code) = unsafe { intercept_uname(path, argv) } {
         return code;
     }
     let orig_ptr = ORIG_EXECVE.load(Ordering::Acquire);
@@ -805,6 +1003,9 @@ unsafe extern "C" fn hooked_execvp(
     if let Some(code) = unsafe { intercept_getprop(file, argv) } {
         return code;
     }
+    if let Some(code) = unsafe { intercept_uname(file, argv) } {
+        return code;
+    }
     let orig_ptr = ORIG_EXECVP.load(Ordering::Acquire);
     if !orig_ptr.is_null() {
         let orig: unsafe extern "C" fn(*const c_char, *const *const c_char) -> c_int =
@@ -820,6 +1021,9 @@ unsafe extern "C" fn hooked_execvpe(
     envp: *const *const c_char,
 ) -> c_int {
     if let Some(code) = unsafe { intercept_getprop(file, argv) } {
+        return code;
+    }
+    if let Some(code) = unsafe { intercept_uname(file, argv) } {
         return code;
     }
     let orig_ptr = ORIG_EXECVPE.load(Ordering::Acquire);
@@ -1515,6 +1719,43 @@ unsafe extern "C" fn hooked_sysinfo(info: *mut libc::sysinfo) -> c_int {
     ret
 }
 
+/// 把假串写进 utsname 的定长字段（65 字节，含结尾 NUL）：先清零再拷 ≤64 字节。
+unsafe fn write_uts_field(field: &mut [c_char; 65], value: &[u8]) {
+    let dst = field.as_mut_ptr().cast::<u8>();
+    unsafe {
+        core::ptr::write_bytes(dst, 0, 65);
+        let n = value.len().min(64);
+        core::ptr::copy_nonoverlapping(value.as_ptr(), dst, n);
+    }
+}
+
+/// libc `uname()` 代理：先调真 uname，再把 release / version 两个字段换成模板内核串。
+/// 覆盖直接调 libc uname 的 App / SDK（含 android.system.Os.uname() 这类 JNI 封装）。
+unsafe extern "C" fn hooked_uname(buf: *mut libc::utsname) -> c_int {
+    let orig_ptr = ORIG_UNAME.load(Ordering::Acquire);
+    let ret = if !orig_ptr.is_null() {
+        let orig: unsafe extern "C" fn(*mut libc::utsname) -> c_int =
+            unsafe { core::mem::transmute(orig_ptr) };
+        unsafe { orig(buf) }
+    } else {
+        unsafe { libc::uname(buf) }
+    };
+    if ret == 0
+        && !buf.is_null()
+        && let Some(cfg) = NATIVE_CFG.get()
+        && cfg.need_uname
+    {
+        let uts = unsafe { &mut *buf };
+        if let Some(ref release) = cfg.uname_release {
+            unsafe { write_uts_field(&mut uts.release, release) };
+        }
+        if let Some(ref version) = cfg.uname_version {
+            unsafe { write_uts_field(&mut uts.version, version) };
+        }
+    }
+    ret
+}
+
 unsafe extern "C" fn hooked_gl_get_string(name: u32) -> *const u8 {
     if let Some(cfg) = NATIVE_CFG.get()
         && let Some(ref gpu) = cfg.gpu
@@ -1690,6 +1931,9 @@ fn active_plt_hook_entries(cfg: &NativeConfig) -> Vec<PltHookEntry> {
     }
     if cfg.need_sysinfo {
         entries.push((c"sysinfo", hooked_sysinfo as *const (), &ORIG_SYSINFO));
+    }
+    if cfg.need_uname {
+        entries.push((c"uname", hooked_uname as *const (), &ORIG_UNAME));
     }
     if cfg.need_platform_gl {
         entries.push((
@@ -1956,6 +2200,35 @@ fn register_plt_hooks_for_unseen(api: &mut ZygiskApi<V4>) -> usize {
     plt_hooked
 }
 
+/// 把 Java 层缓存的 `System.getProperty("os.version")` 改成模板内核 release。
+/// ART 在 zygote 启动时把真 uname 的 release 写进 System.props，fork 出来的 App 进程
+/// 继承的是那份旧值；libc uname / exec 拦截都碰不到它，只能从 Java 侧覆盖。
+fn apply_os_version_property(env: &mut EnvUnowned, release: &str) {
+    let mut unowned = unsafe { EnvUnowned::from_raw(env.as_raw()) };
+    unowned
+        .with_env(|jenv| -> Result<(), jni::errors::Error> {
+            let sys_cls = match jenv.find_class(jni_str!("java/lang/System")) {
+                Ok(cls) => cls,
+                Err(_) => {
+                    jenv.exception_clear();
+                    return Ok(());
+                }
+            };
+            if let (Ok(k), Ok(v)) = (jenv.new_string("os.version"), jenv.new_string(release)) {
+                let _ = jenv.call_static_method(
+                    &sys_cls,
+                    jni_str!("setProperty"),
+                    jni_sig!("(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;"),
+                    &[JValue::Object(&k), JValue::Object(&v)],
+                );
+            }
+            jenv.exception_clear();
+            Ok(())
+        })
+        .resolve::<ThrowRuntimeExAndDefault>();
+    debug!("Applied os.version system property: {release}");
+}
+
 /// 进程启动阶段安装原生 hook；返回是否至少安装了一项。
 pub(super) fn install(
     api: &mut ZygiskApi<V4>,
@@ -2019,9 +2292,12 @@ pub(super) fn install(
         ));
     }
     let (getprop_values, getprop_dump) = build_getprop_state(&hook_cfg.prop_values);
-    let need_exec_hook = !getprop_values.is_empty();
+    let uname_release = hook_cfg.uname_release.as_deref().map(|s| s.as_bytes().to_vec());
+    let uname_version = hook_cfg.uname_version.as_deref().map(|s| s.as_bytes().to_vec());
+    let need_uname = uname_release.is_some() || uname_version.is_some();
+    let need_exec_hook = !getprop_values.is_empty() || need_uname;
     debug!(
-        "native install: fake files={} (buildprops={}, prop_areas={}, meminfo={}, wifi_mac={}, power={}) getprop_values={} exec_hook={}",
+        "native install: fake files={} (buildprops={}, prop_areas={}, meminfo={}, wifi_mac={}, power={}) getprop_values={} exec_hook={} uname={}",
         fake_files.len(),
         hook_cfg.fake_buildprops.len(),
         hook_cfg.fake_prop_areas.len(),
@@ -2029,7 +2305,8 @@ pub(super) fn install(
         wifi_mac_bytes.is_some(),
         power_files.len(),
         getprop_values.len(),
-        need_exec_hook
+        need_exec_hook,
+        need_uname
     );
 
     let gpu = if hook_cfg.gpu_renderer.is_some()
@@ -2077,6 +2354,12 @@ pub(super) fn install(
         return false;
     }
 
+    // Java 层 os.version 是 zygote 启动时从真内核 uname 缓存的 Java 字符串，
+    // 进程内 uname() hook 和 exec 拦截都改不到它，这里直接 setProperty 改掉。
+    if let Some(ref release) = hook_cfg.uname_release {
+        apply_os_version_property(env, release);
+    }
+
     let _ = NATIVE_CFG.set(NativeConfig {
         wifi_mac_bytes,
         fake_files,
@@ -2084,6 +2367,9 @@ pub(super) fn install(
         getprop_dump,
         ram_gb: hook_cfg.ram_gb,
         gpu,
+        uname_release,
+        uname_version,
+        need_uname,
         need_vfs,
         need_exec_hook,
         need_sysinfo,
@@ -2162,13 +2448,14 @@ pub(super) fn install(
     let any = gles_hooked || sysprop_hooked || plt_hooked > 0;
     if any {
         info!(
-            "Installed Zygisk native hooks: vfs={} getifaddrs={} sysinfo={} gles={} gpu={} sysprop={} net={} carrier={} plt={} backend={}",
+            "Installed Zygisk native hooks: vfs={} getifaddrs={} sysinfo={} gles={} gpu={} sysprop={} uname={} net={} carrier={} plt={} backend={}",
             need_vfs,
             need_getifaddrs,
             need_sysinfo,
             gles_hooked,
             need_platform_gl,
             sysprop_hooked,
+            need_uname,
             hook_cfg.mobile_network.short_name(),
             hook_cfg.carrier.key(),
             plt_hooked,

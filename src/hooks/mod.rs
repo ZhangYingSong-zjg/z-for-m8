@@ -132,6 +132,10 @@ pub(super) struct HookConfig {
     pub gpu_vendor: Option<String>,
     pub gpu_renderer: Option<String>,
     pub gpu_gl_version: Option<String>,
+    /// 内核版本伪装：uname().release + System.getProperty("os.version") + `uname -r` 子进程
+    pub uname_release: Option<String>,
+    /// 内核编译版本伪装：uname().version + `uname -v` 子进程
+    pub uname_version: Option<String>,
     pub power: power::PowerSpoof,
     /// 按模板生成的假 build.prop 文件（虚拟路径 → 内容），只在当前 App 进程内重定向。
     pub fake_buildprops: Vec<(String, Vec<u8>)>,
@@ -169,6 +173,21 @@ fn clean_hex(value: &Option<String>, len: usize) -> Option<String> {
     } else {
         None
     }
+}
+
+/// uname 字段校验：utsname 每个字段是 65 字节（含结尾 NUL），只接受可打印 ASCII。
+/// 内核 release 不允许空白；version 允许空格（`#1 SMP PREEMPT ...`）。
+fn clean_uname(value: &Option<String>, allow_space: bool) -> Option<String> {
+    let v = clean(value)?;
+    if v.len() > 64 || !v.is_ascii() {
+        return None;
+    }
+    let ok = if allow_space {
+        v.bytes().all(|b| (0x20..=0x7e).contains(&b))
+    } else {
+        v.bytes().all(|b| (0x21..=0x7e).contains(&b))
+    };
+    ok.then_some(v)
 }
 
 /// 用与属性层完全同一份合并属性表生成假 build.prop 内容，覆盖真机存在的三个分区
@@ -250,6 +269,8 @@ impl HookConfig {
             gpu_vendor: clean(&merged.gpu_vendor),
             gpu_renderer: clean(&merged.gpu_renderer),
             gpu_gl_version: clean(&merged.gpu_gl_version),
+            uname_release: clean_uname(&merged.uname_release, false),
+            uname_version: clean_uname(&merged.uname_version, true),
             power: power::PowerSpoof::from_fields(
                 &merged.battery_level,
                 &merged.battery_temp_c,
@@ -300,6 +321,8 @@ impl HookConfig {
             || self.gpu_vendor.is_some()
             || self.gpu_renderer.is_some()
             || self.gpu_gl_version.is_some()
+            || self.uname_release.is_some()
+            || self.uname_version.is_some()
             || self.power.any()
     }
 }
@@ -334,7 +357,7 @@ pub(crate) fn install(
 
     if active {
         info!(
-            "Hooks active: serial={} aid={} imei={} bt_mac={} wifi_mac={} net={}/{} ip={} tz={} loc={} ram={:?} gpu={} power={}",
+            "Hooks active: serial={} aid={} imei={} bt_mac={} wifi_mac={} net={}/{} ip={} tz={} loc={} ram={:?} gpu={} uname={} power={}",
             cfg.serial.as_deref().unwrap_or("-"),
             cfg.android_id.as_deref().unwrap_or("-"),
             cfg.imei.as_deref().unwrap_or("-"),
@@ -347,6 +370,7 @@ pub(crate) fn install(
             cfg.latitude.is_some(),
             cfg.ram_gb,
             cfg.gpu_renderer.as_deref().unwrap_or("-"),
+            cfg.uname_release.as_deref().unwrap_or("-"),
             cfg.power.any()
         );
     } else {

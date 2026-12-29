@@ -84,6 +84,12 @@ pub struct DeviceTemplate {
     /// 模板 OpenGL ES 版本串
     #[serde(default)]
     pub gpu_gl_version: Option<String>,
+    /// 模板内核版本串：`uname().release` / `System.getProperty("os.version")` / `uname -r`
+    #[serde(default)]
+    pub uname_release: Option<String>,
+    /// 模板内核编译版本串：`uname().version` / `uname -v`
+    #[serde(default)]
+    pub uname_version: Option<String>,
     /// 电源与外设状态（默认跟真实）：电量 real / 固定值 "80" / 范围随机 "60-90"
     #[serde(default)]
     pub battery_level: Option<String>,
@@ -207,6 +213,12 @@ pub struct AppConfig {
     /// 模板 OpenGL ES 版本串
     #[serde(default)]
     pub gpu_gl_version: Option<String>,
+    /// 模板内核版本串：`uname().release` / `System.getProperty("os.version")` / `uname -r`
+    #[serde(default)]
+    pub uname_release: Option<String>,
+    /// 模板内核编译版本串：`uname().version` / `uname -v`
+    #[serde(default)]
+    pub uname_version: Option<String>,
     /// 电源与外设状态（默认跟真实）：电量 real / 固定值 "80" / 范围随机 "60-90"
     #[serde(default)]
     pub battery_level: Option<String>,

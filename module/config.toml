@@ -47,6 +47,8 @@ ram_gb = 12
 gpu_vendor = "Qualcomm"
 gpu_renderer = "Adreno (TM) 730"
 gpu_gl_version = "OpenGL ES 3.2 V@0615.0"
+uname_release = "5.10.226-android12-9-00064-gea4a6f067d3f-ab12969919"
+uname_version = "#1 SMP PREEMPT Fri Jan 24 18:48:47 UTC 2025"
 
 [templates.xiaomi_12s_cn_android15.custom_props]
 "ro.build.type" = "user"
@@ -204,6 +206,8 @@ ram_gb = 12
 gpu_vendor = "Qualcomm"
 gpu_renderer = "Adreno (TM) 740"
 gpu_gl_version = "OpenGL ES 3.2 V@0672.0"
+uname_release = "5.15.167-android13-8-00014-gbf0a81a7f319-ab13297889"
+uname_version = "#1 SMP PREEMPT Tue Apr 1 14:07:47 UTC 2025"
 
 [templates.xiaomi_13_cn_android15.custom_props]
 "ro.build.type" = "user"
@@ -361,6 +365,8 @@ ram_gb = 12
 gpu_vendor = "Qualcomm"
 gpu_renderer = "Adreno (TM) 740"
 gpu_gl_version = "OpenGL ES 3.2 V@0672.0"
+uname_release = "5.15.167-android13-8-00014-gbf0a81a7f319-ab13297889"
+uname_version = "#1 SMP PREEMPT Tue Apr 1 14:07:47 UTC 2025"
 
 [templates.xiaomi_13_pro_cn_android15.custom_props]
 "ro.build.type" = "user"
@@ -518,6 +524,8 @@ ram_gb = 12
 gpu_vendor = "Qualcomm"
 gpu_renderer = "Adreno (TM) 750"
 gpu_gl_version = "OpenGL ES 3.2 V@0715.0"
+uname_release = "6.1.118-android14-11-ga3b9c44908dd-ab13320413"
+uname_version = "#1 SMP PREEMPT Mon Apr 7 08:09:31 UTC 2025"
 
 [templates.xiaomi_14_cn_android15.custom_props]
 "ro.build.type" = "user"
@@ -679,6 +687,8 @@ ram_gb = 12
 gpu_vendor = "Qualcomm"
 gpu_renderer = "Adreno (TM) 830"
 gpu_gl_version = "OpenGL ES 3.2 V@0812.0"
+uname_release = "6.6.30-android15-8-geae86f166c48-abogki367569362-4k"
+uname_version = "#1 SMP PREEMPT Mon Sep 16 14:52:44 UTC 2024"
 
 [templates.xiaomi_15_cn_android15.custom_props]
 "ro.build.type" = "user"
