@@ -115,6 +115,10 @@ pub struct DeviceTemplate {
     pub bluetooth_mac: Option<String>,
     #[serde(default)]
     pub oaid: Option<String>,
+    /// 快手 DFP 设备标识（rdid / new_random_android_id）源串：配了就把
+    /// Watermelon.jniCommand(1114129) 的返回值换成它，rdid 随之每轮可换
+    #[serde(default)]
+    pub ks_rdid: Option<String>,
     /// 按 App 独立的移动网络与地理位置配置（与身份参数配套）
     #[serde(default)]
     pub mobile_network: Option<String>,
@@ -244,6 +248,10 @@ pub struct AppConfig {
     pub bluetooth_mac: Option<String>,
     #[serde(default)]
     pub oaid: Option<String>,
+    /// 快手 DFP 设备标识（rdid / new_random_android_id）源串：配了就把
+    /// Watermelon.jniCommand(1114129) 的返回值换成它，rdid 随之每轮可换
+    #[serde(default)]
+    pub ks_rdid: Option<String>,
     /// 按 App 独立的移动网络与地理位置配置（与身份参数配套）
     #[serde(default)]
     pub mobile_network: Option<String>,
