@@ -35,7 +35,7 @@ unsafe extern "C" {
 }
 
 /// 模块的 file_logger 在 app 运行期不会 flush 缓冲，这里直接写 logcat 方便上机核对。
-fn alog(msg: &str) {
+pub(super) fn alog(msg: &str) {
     #[cfg(target_os = "android")]
     if let Ok(c) = CString::new(msg) {
         unsafe {
@@ -97,7 +97,7 @@ fn derive_uuid(oaid: &str, tag: &str) -> String {
     format!("{}-{}-{}-{}-{}", &s[0..8], &s[8..12], &s[12..16], &s[16..20], &s[20..32])
 }
 
-unsafe fn clear_exception(env: *mut jni_sys::JNIEnv) -> bool {
+pub(super) unsafe fn clear_exception(env: *mut jni_sys::JNIEnv) -> bool {
     unsafe {
         let iface = &**env;
         let api = &iface.v1_2;
@@ -109,7 +109,7 @@ unsafe fn clear_exception(env: *mut jni_sys::JNIEnv) -> bool {
     }
 }
 
-unsafe fn new_jstring(env: *mut jni_sys::JNIEnv, value: &str) -> jni_sys::jstring {
+pub(super) unsafe fn new_jstring(env: *mut jni_sys::JNIEnv, value: &str) -> jni_sys::jstring {
     if env.is_null() {
         return ptr::null_mut();
     }
@@ -136,9 +136,9 @@ fn oaid_triple() -> Option<(String, String, String)> {
 
 /// 本次轮询里新建的局部引用统一记录，结束时一次性删除
 /// （AttachCurrentThread 挂上来的原生线程没有 Java 栈帧，局部引用不主动删会一直累积）。
-struct LocalRefs {
-    env: *mut jni_sys::JNIEnv,
-    refs: Vec<jni_sys::jobject>,
+pub(super) struct LocalRefs {
+    pub(super) env: *mut jni_sys::JNIEnv,
+    pub(super) refs: Vec<jni_sys::jobject>,
 }
 
 impl LocalRefs {
@@ -163,7 +163,7 @@ impl Drop for LocalRefs {
 }
 
 /// 用指定的 classloader 载入一个类（返回局部引用 jclass，可能为 null）。
-unsafe fn load_via_loader(
+pub(super) unsafe fn load_via_loader(
     env: *mut jni_sys::JNIEnv,
     loader: jni_sys::jobject,
     name: &str,
@@ -478,7 +478,7 @@ enum Outcome {
 }
 
 /// 取主线程的 ContextClassLoader（局部引用，由 refs 负责释放）。
-unsafe fn main_thread_loader(
+pub(super) unsafe fn main_thread_loader(
     env: *mut jni_sys::JNIEnv,
     refs: &mut LocalRefs,
 ) -> Result<jni_sys::jobject, String> {
@@ -574,7 +574,7 @@ unsafe fn take_exception_text(env: *mut jni_sys::JNIEnv) -> String {
 }
 
 /// 调 obj.getClass().getName()（拿类加载器的类型用）。
-unsafe fn class_name_of(env: *mut jni_sys::JNIEnv, obj: jni_sys::jobject) -> String {
+pub(super) unsafe fn class_name_of(env: *mut jni_sys::JNIEnv, obj: jni_sys::jobject) -> String {
     unsafe {
         let iface = &**env;
         let api = &iface.v1_2;
@@ -621,7 +621,7 @@ unsafe fn class_name_of(env: *mut jni_sys::JNIEnv, obj: jni_sys::jobject) -> Str
 /// 有些包（声明了 sharedUserId／进程名和包名不同）的主线程 context classloader 会被系统
 /// 包成 LoadedApk$WarningContextClassLoader，它只把 loadClass 转给 system loader，
 /// 载不到 App 自己的类，所以不能拿它当 App 加载器。
-unsafe fn activity_thread_loader(
+pub(super) unsafe fn activity_thread_loader(
     env: *mut jni_sys::JNIEnv,
     refs: &mut LocalRefs,
 ) -> Result<jni_sys::jobject, &'static str> {
