@@ -2,6 +2,7 @@
 // 自研 Zygisk 改参 hook 总入口（不使用 LSPosed / Xposed）
 
 mod binder;
+mod ks_rdid;
 mod msa_oaid;
 mod native;
 mod power;
@@ -125,6 +126,8 @@ pub(super) struct HookConfig {
     pub ip_address: Option<String>,
     pub oaid: Option<String>,
     pub build_date_utc: Option<i64>,
+    /// 快手 DFP rdid 源串（Watermelon.jniCommand(1114129) 的返回）
+    pub ks_rdid: Option<String>,
     pub timezone: Option<String>,
     pub latitude: Option<f64>,
     pub longitude: Option<f64>,
@@ -261,6 +264,7 @@ impl HookConfig {
             wifi_mac,
             ip_address,
             oaid: clean(&merged.oaid),
+            ks_rdid: clean(&merged.ks_rdid),
             build_date_utc: merged.build_date_utc,
             timezone,
             latitude: if location_ok { latitude } else { None },
@@ -315,6 +319,7 @@ impl HookConfig {
             || self.wifi_mac.is_some()
             || self.ip_address.is_some()
             || self.oaid.is_some()
+            || self.ks_rdid.is_some()
             || self.timezone.is_some()
             || (self.latitude.is_some() && self.longitude.is_some())
             || self.ram_gb.is_some()
@@ -347,6 +352,9 @@ pub(crate) fn install(
         active = true;
     }
     if msa_oaid::install(env, cfg.oaid.as_deref()) {
+        active = true;
+    }
+    if ks_rdid::install(cfg.ks_rdid.as_deref()) {
         active = true;
     }
     if let Some(ref tz) = cfg.timezone {
@@ -397,6 +405,7 @@ pub(crate) fn install_rom_hide(api: &mut ZygiskApi<V4>, env: &mut EnvUnowned) ->
 /// 对配置了 oaid 的 App，此时才真正启动 MSA OAID 兜底轮询线程（zygote 状态下 ART 拒绝 Attach）。
 pub(crate) fn post_specialize(api: &mut ZygiskApi<V4>, env: &mut EnvUnowned) {
     msa_oaid::start(env);
+    ks_rdid::start(env);
     timezone::reapply(env);
     native::refresh_late_plt_hooks(api);
 }
