@@ -68,7 +68,10 @@ int bytehook_init(int mode, bool debug) {
       if (__predict_false(0 != bh_linker_init())) GOTO_END(BYTEHOOK_STATUS_CODE_INITERR_SYM);
       if (__predict_false(0 != bytesig_init(SIGSEGV))) GOTO_END(BYTEHOOK_STATUS_CODE_INITERR_SIG);
       if (__predict_false(0 != bytesig_init(SIGBUS))) GOTO_END(BYTEHOOK_STATUS_CODE_INITERR_SIG);
-      if (__predict_false(0 != bh_cfi_disable_slowpath())) GOTO_END(BYTEHOOK_STATUS_CODE_INITERR_CFI);
+      // ZFM: 不再全局改写 libdl.so 的 __cfi_slowpath / __cfi_slowpath_diag（把首条指令
+      // 改成 ret 会让 libdl 的 .text 页 COW 成私有脏页，Duck Detector 的 maps+smaps 会报
+      // "Shared-dirty system code: High"）。CFI 改为依赖 bh_elf_relocator_check_hook_cfi：
+      // 给每个被 hook 的 ELF 单独把 __cfi_slowpath 的 GOT 槽改到空实现，只写数据页。
       if (__predict_false(0 != bh_safe_init())) GOTO_END(BYTEHOOK_STATUS_CODE_INITERR_SAFE);
       if (BYTEHOOK_IS_AUTOMATIC_MODE) {
         if (__predict_false(0 != bh_hub_init())) GOTO_END(BYTEHOOK_STATUS_CODE_INITERR_HUB);
