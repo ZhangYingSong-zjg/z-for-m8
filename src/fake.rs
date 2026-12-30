@@ -38,6 +38,23 @@ pub fn fake_build_fields(
             .and_then(|props| props.get("ro.soc.manufacturer"))
             .cloned();
         let soc_manufacturer = field_str(&soc_manufacturer);
+        // 下面这 4 个 Build 常量的属性来源是模板 custom_props 里显式给出的值
+        // （USER ← ro.build.user、HOST ← ro.build.host、
+        //   SKU ← ro.boot.hardware.sku、ODM_SKU ← ro.boot.product.hardware.sku）：
+        // 属性侧已按模板改写，Java 层常量必须取同一份 custom_props 的值，
+        // 否则检测器会拿 Build 常量与 libc/getprop/属性区比对出不一致。
+        // 模板未配置时跳过，与属性侧（同样不改写）保持一致；换模板自动跟随。
+        let custom_prop = |key: &str| -> Option<String> {
+            merged_config
+                .custom_props
+                .as_ref()
+                .and_then(|props| props.get(key))
+                .cloned()
+        };
+        let build_user = custom_prop("ro.build.user");
+        let build_host = custom_prop("ro.build.host");
+        let hardware_sku = custom_prop("ro.boot.hardware.sku");
+        let odm_sku = custom_prop("ro.boot.product.hardware.sku");
         set_string_fields(
             &jenv,
             build_class,
@@ -59,6 +76,18 @@ pub fn fake_build_fields(
                 (c"DISPLAY", field_str(&merged_config.display_id)),
                 // 兼容旧版字段读取（Android 8+ getSerial() 走 binder 服务，见 hooks/binder.rs）
                 (c"SERIAL", serial.as_deref()),
+            ],
+        )?;
+        // 这 4 个字段按可选字段写入：个别 ROM/API 级别可能不存在（如较老的
+        // Android 没有 ODM_SKU），字段缺失时静默跳过，不留挂起异常。
+        set_optional_string_fields(
+            &jenv,
+            build_class,
+            &[
+                (c"USER", field_str(&build_user)),
+                (c"HOST", field_str(&build_host)),
+                (c"SKU", field_str(&hardware_sku)),
+                (c"ODM_SKU", field_str(&odm_sku)),
             ],
         )?;
 
@@ -88,6 +117,37 @@ fn set_string_fields(
             set_build_field(env, class, name, value)?;
         }
     }
+    Ok(())
+}
+
+/// 写入一组「本 ROM 可能不存在」的可选静态字符串字段：未配置值或字段缺失时跳过。
+///
+/// `get_static_field_id` 在字段缺失时会清掉挂起的 `NoSuchFieldError`，
+/// 因此探测失败不会给后续 JNI 调用留下挂起异常。
+fn set_optional_string_fields(
+    env: &RawEnv,
+    class: jni_sys::jclass,
+    fields: &[(&CStr, Option<&str>)],
+) -> anyhow::Result<()> {
+    for (field_name, value) in fields {
+        let Some(value) = value else {
+            continue;
+        };
+
+        if env
+            .get_static_field_id(class, field_name, c"Ljava/lang/String;")
+            .is_none()
+        {
+            debug!(
+                "Build.{} absent on this ROM, fake skipped",
+                field_name.to_string_lossy()
+            );
+            continue;
+        }
+
+        set_build_field(env, class, field_name, value)?;
+    }
+
     Ok(())
 }
 
