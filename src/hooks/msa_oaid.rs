@@ -142,7 +142,7 @@ pub(super) struct LocalRefs {
 }
 
 impl LocalRefs {
-    fn keep(&mut self, r: jni_sys::jobject) -> jni_sys::jobject {
+    pub(super) fn keep(&mut self, r: jni_sys::jobject) -> jni_sys::jobject {
         self.refs.push(r);
         r
     }
