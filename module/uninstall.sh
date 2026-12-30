@@ -18,6 +18,7 @@ fi
 # 卸载 OAID Provider（普通数据区 App）
 if command -v pm >/dev/null 2>&1; then
     pm uninstall com.uodis.opendevice >/dev/null 2>&1 || true
+    pm uninstall com.mdid.msa >/dev/null 2>&1 || true
 fi
 
 rm -rf /data/adb/z-for-m8

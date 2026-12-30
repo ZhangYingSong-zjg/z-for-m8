@@ -979,6 +979,262 @@ unsafe fn reapply_hooks_quiet(env: *mut jni_sys::JNIEnv, loader: jni_sys::jobjec
     }
 }
 
+// ---------------------------------------------------------------------------
+// 4) 小米 IdProviderImpl 替身注入
+//    快手（com.kuaishou.nebula）识别到厂商是小米后只反射
+//    `com.android.id.impl.IdProviderImpl`（v88.a），LineageOS 没这个类就放弃、
+//    不兜底走 MSA。这里往 App 的 PathClassLoader 里合并一段内存 dex 补出这个类，
+//    并写入本轮配置的 oaid/vaid/aaid/udid。
+// ---------------------------------------------------------------------------
+
+const IDPROVIDER_CLASS: &str = "com.android.id.impl.IdProviderImpl";
+/// 由 src/hooks/idprovider/IdProviderImpl.java 编译出的内存 dex（~1.2KB）。
+const IDPROVIDER_DEX: &[u8] = include_bytes!("idprovider.dex");
+/// 本进程的 app PathClassLoader 是否已合并过这段 dex（只合一次，避免重复追加）。
+static IDPROVIDER_MERGED: AtomicBool = AtomicBool::new(false);
+
+/// 把本轮配置的 oaid/vaid/aaid/udid 写进 IdProviderImpl 的静态字段。
+unsafe fn set_idprovider_fields(env: *mut jni_sys::JNIEnv, cls: jni_sys::jclass) -> bool {
+    unsafe {
+        let api = &(**env).v1_2;
+        let (oaid, vaid, aaid, udid) = {
+            let Ok(g) = OAID_VALUES.read() else { return false };
+            match g.as_ref() {
+                Some(v) => (v.oaid.clone(), v.vaid.clone(), v.aaid.clone(), v.udid.clone()),
+                None => return false,
+            }
+        };
+        let mut ok = true;
+        for (name, val) in [
+            (c"sOaid", &oaid),
+            (c"sVaid", &vaid),
+            (c"sAaid", &aaid),
+            (c"sUdid", &udid),
+        ] {
+            let fid = (api.GetStaticFieldID)(env, cls, name.as_ptr(), c"Ljava/lang/String;".as_ptr());
+            if clear_exception(env) || fid.is_null() {
+                ok = false;
+                continue;
+            }
+            let js = new_jstring(env, val);
+            (api.SetStaticObjectField)(env, cls, fid, js);
+            (api.DeleteLocalRef)(env, js);
+            if clear_exception(env) {
+                ok = false;
+            }
+        }
+        ok
+    }
+}
+
+/// 往 App 的 PathClassLoader 里追加一段内存 dex，补出 com.android.id.impl.IdProviderImpl，
+/// 并写入本轮配置的 OAID 四件套。已经能载到或注入成功返回 true。
+/// 只在 poll_thread 的 native 线程里调用（每进程调一次；失败由 watch 循环再试）。
+unsafe fn install_idprovider(env: *mut jni_sys::JNIEnv, app_loader: jni_sys::jobject) -> bool {
+    unsafe {
+        let iface = &**env;
+        let api = &iface.v1_2;
+
+        // 已经能载到（本进程之前注过，或系统自带）→ 只补写字段
+        let existing = load_via_loader_quiet(env, app_loader, IDPROVIDER_CLASS);
+        if !existing.is_null() {
+            let ok = set_idprovider_fields(env, existing);
+            (api.DeleteLocalRef)(env, existing);
+            alog(&format!("idprovider: already resolvable, fields set={ok}"));
+            return true;
+        }
+        clear_exception(env);
+
+        if !IDPROVIDER_MERGED.load(Ordering::Acquire) {
+            let mut refs = LocalRefs { env, refs: Vec::with_capacity(24) };
+
+            // 1) ByteBuffer.allocateDirect(len) → put(dex) → position(0)
+            let bb_cls = refs.keep((api.FindClass)(env, c"java/nio/ByteBuffer".as_ptr()));
+            if clear_exception(env) || bb_cls.is_null() {
+                alog("idprovider: FindClass ByteBuffer failed");
+                return false;
+            }
+            let alloc = (api.GetStaticMethodID)(
+                env,
+                bb_cls,
+                c"allocateDirect".as_ptr(),
+                c"(I)Ljava/nio/ByteBuffer;".as_ptr(),
+            );
+            if clear_exception(env) || alloc.is_null() {
+                alog("idprovider: GetStaticMethodID allocateDirect failed");
+                return false;
+            }
+            let len = IDPROVIDER_DEX.len() as jni_sys::jint;
+            let a_len = [jni_sys::jvalue { i: len }];
+            let buf = refs.keep((api.CallStaticObjectMethodA)(env, bb_cls, alloc, a_len.as_ptr()));
+            if clear_exception(env) || buf.is_null() {
+                alog("idprovider: ByteBuffer.allocateDirect failed");
+                return false;
+            }
+            let bytes = refs.keep((api.NewByteArray)(env, len));
+            if clear_exception(env) || bytes.is_null() {
+                alog("idprovider: NewByteArray failed");
+                return false;
+            }
+            (api.SetByteArrayRegion)(env, bytes, 0, len, IDPROVIDER_DEX.as_ptr() as *const jni_sys::jbyte);
+            if clear_exception(env) {
+                alog("idprovider: SetByteArrayRegion failed");
+                return false;
+            }
+            let put = (api.GetMethodID)(env, bb_cls, c"put".as_ptr(), c"([B)Ljava/nio/ByteBuffer;".as_ptr());
+            if clear_exception(env) || put.is_null() {
+                alog("idprovider: GetMethodID put failed");
+                return false;
+            }
+            let a_put = [jni_sys::jvalue { l: bytes }];
+            let put_ret = (api.CallObjectMethodA)(env, buf, put, a_put.as_ptr());
+            if !put_ret.is_null() {
+                (api.DeleteLocalRef)(env, put_ret);
+            }
+            if clear_exception(env) {
+                alog("idprovider: ByteBuffer.put failed");
+                return false;
+            }
+            let pos = (api.GetMethodID)(env, bb_cls, c"position".as_ptr(), c"(I)Ljava/nio/ByteBuffer;".as_ptr());
+            if clear_exception(env) || pos.is_null() {
+                alog("idprovider: GetMethodID position failed");
+                return false;
+            }
+            let a_pos = [jni_sys::jvalue { i: 0 }];
+            let pos_ret = (api.CallObjectMethodA)(env, buf, pos, a_pos.as_ptr());
+            if !pos_ret.is_null() {
+                (api.DeleteLocalRef)(env, pos_ret);
+            }
+            if clear_exception(env) {
+                alog("idprovider: ByteBuffer.position failed");
+                return false;
+            }
+
+            // 2) new InMemoryDexClassLoader(buf, app_loader)
+            let idcl_cls = refs.keep((api.FindClass)(env, c"dalvik/system/InMemoryDexClassLoader".as_ptr()));
+            if clear_exception(env) || idcl_cls.is_null() {
+                alog("idprovider: FindClass InMemoryDexClassLoader failed");
+                return false;
+            }
+            let ctor = (api.GetMethodID)(
+                env,
+                idcl_cls,
+                c"<init>".as_ptr(),
+                c"(Ljava/nio/ByteBuffer;Ljava/lang/ClassLoader;)V".as_ptr(),
+            );
+            if clear_exception(env) || ctor.is_null() {
+                alog("idprovider: GetMethodID InMemoryDexClassLoader.<init> failed");
+                return false;
+            }
+            let a_ctor = [jni_sys::jvalue { l: buf }, jni_sys::jvalue { l: app_loader }];
+            let dex_loader = refs.keep((api.NewObjectA)(env, idcl_cls, ctor, a_ctor.as_ptr()));
+            if (api.ExceptionCheck)(env) || dex_loader.is_null() {
+                let desc = take_exception_text(env);
+                alog(&format!("idprovider: InMemoryDexClassLoader failed: {desc}"));
+                return false;
+            }
+
+            // 3) 取 pathList / dexElements（签名已按设备 core-libart 的 dexdump 核对）
+            let bdcl_cls = refs.keep((api.FindClass)(env, c"dalvik/system/BaseDexClassLoader".as_ptr()));
+            if clear_exception(env) || bdcl_cls.is_null() {
+                alog("idprovider: FindClass BaseDexClassLoader failed");
+                return false;
+            }
+            let path_list_fid = (api.GetFieldID)(
+                env,
+                bdcl_cls,
+                c"pathList".as_ptr(),
+                c"Ldalvik/system/DexPathList;".as_ptr(),
+            );
+            if clear_exception(env) || path_list_fid.is_null() {
+                alog("idprovider: GetFieldID pathList failed");
+                return false;
+            }
+            let dpl_cls = refs.keep((api.FindClass)(env, c"dalvik/system/DexPathList".as_ptr()));
+            if clear_exception(env) || dpl_cls.is_null() {
+                alog("idprovider: FindClass DexPathList failed");
+                return false;
+            }
+            let dex_elems_fid = (api.GetFieldID)(
+                env,
+                dpl_cls,
+                c"dexElements".as_ptr(),
+                c"[Ldalvik/system/DexPathList$Element;".as_ptr(),
+            );
+            if clear_exception(env) || dex_elems_fid.is_null() {
+                alog("idprovider: GetFieldID dexElements failed");
+                return false;
+            }
+            let app_pl = refs.keep((api.GetObjectField)(env, app_loader, path_list_fid));
+            let new_pl = refs.keep((api.GetObjectField)(env, dex_loader, path_list_fid));
+            if clear_exception(env) || app_pl.is_null() || new_pl.is_null() {
+                alog("idprovider: pathList null");
+                return false;
+            }
+            let app_elems = refs.keep((api.GetObjectField)(env, app_pl, dex_elems_fid));
+            let new_elems = refs.keep((api.GetObjectField)(env, new_pl, dex_elems_fid));
+            if clear_exception(env) || app_elems.is_null() || new_elems.is_null() {
+                alog("idprovider: dexElements null");
+                return false;
+            }
+
+            // 4) 合并：app 原数组 + 内存 dex 的 Element，写回 app 的 DexPathList.dexElements
+            let app_n = (api.GetArrayLength)(env, app_elems);
+            let new_n = (api.GetArrayLength)(env, new_elems);
+            let obj_cls = refs.keep((api.FindClass)(env, c"java/lang/Object".as_ptr()));
+            if clear_exception(env) || obj_cls.is_null() {
+                alog("idprovider: FindClass Object failed");
+                return false;
+            }
+            let merged = refs.keep((api.NewObjectArray)(env, app_n + new_n, obj_cls, ptr::null_mut()));
+            if clear_exception(env) || merged.is_null() {
+                alog("idprovider: NewObjectArray failed");
+                return false;
+            }
+            for i in 0..app_n {
+                let e = (api.GetObjectArrayElement)(env, app_elems, i);
+                if clear_exception(env) || e.is_null() {
+                    continue;
+                }
+                (api.SetObjectArrayElement)(env, merged, i, e);
+                (api.DeleteLocalRef)(env, e);
+                clear_exception(env);
+            }
+            for j in 0..new_n {
+                let e = (api.GetObjectArrayElement)(env, new_elems, j);
+                if clear_exception(env) || e.is_null() {
+                    continue;
+                }
+                (api.SetObjectArrayElement)(env, merged, app_n + j, e);
+                (api.DeleteLocalRef)(env, e);
+                clear_exception(env);
+            }
+            (api.SetObjectField)(env, app_pl, dex_elems_fid, merged);
+            if clear_exception(env) {
+                alog("idprovider: SetObjectField dexElements failed");
+                return false;
+            }
+            IDPROVIDER_MERGED.store(true, Ordering::Release);
+            alog(&format!("idprovider: dexElements merged ({app_n}+{new_n})"));
+        }
+
+        // 5) 合并后再用 App 的 loader 载入替身类，把本轮的值写进静态字段
+        let cls = load_via_loader(env, app_loader, IDPROVIDER_CLASS);
+        if cls.is_null() {
+            alog("idprovider: loadClass failed after merge");
+            return false;
+        }
+        let ok = set_idprovider_fields(env, cls);
+        (api.DeleteLocalRef)(env, cls);
+        if ok {
+            alog("idprovider: class ready, fields set");
+        } else {
+            alog("idprovider: class loaded but fields set failed");
+        }
+        ok
+    }
+}
+
 fn poll_thread(vm: *mut jni_sys::JavaVM) {
     let mut penv: *mut c_void = ptr::null_mut();
     let mut rc: jni_sys::jint = 0;
@@ -1073,6 +1329,12 @@ fn poll_thread(vm: *mut jni_sys::JavaVM) {
     APP_LOADER.store(app_loader_g as usize, Ordering::Release);
     alog("app classloader captured");
 
+    // 马上注 IdProviderImpl 替身（快手：小米分支只认这个类）——越早越好，赶在 App 首次查 OAID 前
+    let mut idprov_ok = unsafe { install_idprovider(env, app_loader_g) };
+    if !idprov_ok {
+        alog("idprovider: first attempt failed, will retry");
+    }
+
     // 阶段二：逐个安装钩子（类不存在就跳过，不耽误其它钩子）
     let names = ["IdentifierManager", "bun.e(native)", "shuzilm DUHelper"];
     let mut pending = [true, true, true];
@@ -1126,6 +1388,12 @@ fn poll_thread(vm: *mut jni_sys::JavaVM) {
     loop {
         unsafe {
             reapply_hooks_quiet(env, app_loader_g);
+            if !idprov_ok {
+                idprov_ok = install_idprovider(env, app_loader_g);
+                if idprov_ok {
+                    alog("idprovider: retry succeeded");
+                }
+            }
             if force_shuzilm_ready(env, app_loader_g) && !logged_ready {
                 logged_ready = true;
                 alog("shuzilm AIClient.isf/f3757a pinned");

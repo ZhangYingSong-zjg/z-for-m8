@@ -488,6 +488,54 @@ edit_config() {
     echo "backup=$bak"
 }
 
+# ---------- OAID 映射自动同步（oaid_map.lst → 两个 OAID provider） ----------
+# 映射清单：$FARM_DIR/oaid_map.lst，每行 pkg=oaid。apply 改了哪个 App 的 oaid 就更新哪行，
+# 然后整份 base64 后广播给 com.uodis.opendevice / com.mdid.msa 的 OaidMapReceiver。
+OAID_MAP_LST="$FARM_DIR/oaid_map.lst"
+
+oaid_map_set() {
+    _pkg="$1"
+    _oaid="$2"
+    touch "$OAID_MAP_LST" 2>/dev/null || return 0
+    _tmp="${OAID_MAP_LST}.tmp.$$"
+    awk -v pkg="$_pkg" -v oaid="$_oaid" '
+        BEGIN { done = 0 }
+        {
+            if ($0 == "") next
+            eq = index($0, "=")
+            if (eq > 1 && substr($0, 1, eq - 1) == pkg) {
+                if (!done && oaid != "") { print pkg "=" oaid; done = 1 }
+            } else print $0
+        }
+        END { if (!done && oaid != "") print pkg "=" oaid }
+    ' "$OAID_MAP_LST" > "$_tmp" && cat "$_tmp" > "$OAID_MAP_LST"
+    rm -f "$_tmp"
+}
+
+oaid_map_del() {
+    _pkg="$1"
+    [ -f "$OAID_MAP_LST" ] || return 0
+    _tmp="${OAID_MAP_LST}.tmp.$$"
+    awk -v pkg="$_pkg" '
+        {
+            eq = index($0, "=")
+            if (eq > 1 && substr($0, 1, eq - 1) == pkg) next
+            print
+        }
+    ' "$OAID_MAP_LST" > "$_tmp" && cat "$_tmp" > "$OAID_MAP_LST"
+    rm -f "$_tmp"
+}
+
+oaid_map_push() {
+    [ -f "$OAID_MAP_LST" ] || return 0
+    command -v am >/dev/null 2>&1 || return 0
+    _b64="$(cat "$OAID_MAP_LST" | base64 | tr -d '\n')"
+    for _p in com.uodis.opendevice com.mdid.msa; do
+        pm path "$_p" >/dev/null 2>&1 || continue
+        am broadcast -n "$_p/.OaidMapReceiver" -a com.uodis.opendevice.SET_OAID_MAP --es map_b64 "$_b64" >/dev/null 2>&1
+    done
+}
+
 ID_ANDROID_ID=""
 ID_IMEI=""
 ID_BLUETOOTH_MAC=""
@@ -613,6 +661,12 @@ case "$cmd" in
         check_coord latitude "$ID_LATITUDE" -90 90
         check_coord longitude "$ID_LONGITUDE" -180 180
         edit_config apply "$pkg" "$tpl" "$serial"
+        if [ -n "$ID_OAID" ]; then
+            oaid_map_set "$pkg" "$ID_OAID"
+        else
+            oaid_map_del "$pkg"
+        fi
+        oaid_map_push
         am force-stop "$pkg" >/dev/null 2>&1
         echo "applied $pkg -> $tpl seed=${seed:-none} serial=${serial:-none} android_id=${ID_ANDROID_ID:-none} imei=${ID_IMEI:-none} bt_mac=${ID_BLUETOOTH_MAC:-none} oaid=${ID_OAID:-none} wifi_mac=${ID_WIFI_MAC:-none} net=${ID_MOBILE_NETWORK:-none} carrier=${ID_CARRIER:-none} ip=${ID_IP_ADDRESS:-none} tz=${ID_TIMEZONE:-none} scope=app"
         ;;
@@ -621,6 +675,8 @@ case "$cmd" in
         pkg="$2"
         echo "$pkg" | grep -Eq '^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)+$' || die "包名不合法"
         edit_config remove "$pkg" "" ""
+        oaid_map_del "$pkg"
+        oaid_map_push
         am force-stop "$pkg" >/dev/null 2>&1
         echo "removed $pkg"
         exit 0

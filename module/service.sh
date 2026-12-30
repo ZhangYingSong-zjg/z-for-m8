@@ -85,14 +85,25 @@ if [ -f "$FARM_DIR/omk-autoadd.sh" ]; then
 fi
 
 # 5) OAID Provider（可关闭）：启用时补装并把当前 App 的 OAID 映射同步过去
+#    两个自研 provider：com.uodis.opendevice（华为/UODIS 协议）+ com.mdid.msa（MSA 联盟协议）
 if [ "$OAID_PROVIDER" = "1" ]; then
-    if [ -f "$MODDIR/oaid-provider.apk" ] && command -v pm >/dev/null 2>&1; then
-        pm path com.uodis.opendevice >/dev/null 2>&1 || pm install -r "$MODDIR/oaid-provider.apk" >/dev/null 2>&1
+    if command -v pm >/dev/null 2>&1; then
+        if [ -f "$MODDIR/oaid-provider.apk" ]; then
+            pm path com.uodis.opendevice >/dev/null 2>&1 || pm install -r "$MODDIR/oaid-provider.apk" >/dev/null 2>&1
+        fi
+        if [ -f "$MODDIR/msa-provider.apk" ]; then
+            pm path com.mdid.msa >/dev/null 2>&1 || pm install -r "$MODDIR/msa-provider.apk" >/dev/null 2>&1
+        fi
+        pm enable --user 0 com.uodis.opendevice >/dev/null 2>&1
+        pm enable --user 0 com.mdid.msa >/dev/null 2>&1
+        # Android 15 后台 startService 限制：把 provider 加进 deviceidle 白名单，SDK 冷启才能拉起 MsaKlService / 绑定服务
+        cmd deviceidle whitelist +com.mdid.msa >/dev/null 2>&1
+        cmd deviceidle whitelist +com.uodis.opendevice >/dev/null 2>&1
     fi
-    command -v pm >/dev/null 2>&1 && pm enable --user 0 com.uodis.opendevice >/dev/null 2>&1
     [ -x "$FARM_DIR/oaid-sync" ] && "$FARM_DIR/oaid-sync"
 else
     command -v pm >/dev/null 2>&1 && pm disable-user --user 0 com.uodis.opendevice >/dev/null 2>&1
+    command -v pm >/dev/null 2>&1 && pm disable-user --user 0 com.mdid.msa >/dev/null 2>&1
 fi
 
 # 6) 群控代理启动（没有配置或仍是模板占位 Token 时不启动）
