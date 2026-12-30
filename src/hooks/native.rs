@@ -8,17 +8,18 @@
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
-use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
+use std::ffi::{CStr, CString, c_char, c_int, c_long, c_uint, c_void};
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use jni::errors::ThrowRuntimeExAndDefault;
 use jni::objects::JValue;
-use jni::sys::{JNIEnv, JNINativeMethod, jint, jobject, jstring};
+use jni::sys::{JNIEnv, JNINativeMethod, jint, jobject, jstring, jvalue};
 use jni::{EnvUnowned, jni_sig, jni_str};
 use log::{debug, info, warn};
 use zygisk_api::api::{V4, ZygiskApi};
 
+use crate::jni_raw::RawEnv;
 use crate::procmaps;
 use crate::sys;
 
@@ -181,6 +182,7 @@ static ORIG_READLINKAT: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut()
 static ORIG_GETIFADDRS: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static ORIG_SYSINFO: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static ORIG_UNAME: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+static ORIG_SYSCALL: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static ORIG_GL_GET_STRING: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static ORIG_GLES20_GLGETSTRING: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static ORIG_SYSPROP_GET_STRING: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
@@ -1729,6 +1731,16 @@ unsafe fn write_uts_field(field: &mut [c_char; 65], value: &[u8]) {
     }
 }
 
+/// 把模板的 release / version 写进一份 utsname（libc `uname()` 与 `syscall(SYS_uname)` 共用）。
+unsafe fn write_fake_uname_fields(uts: &mut libc::utsname, cfg: &NativeConfig) {
+    if let Some(ref release) = cfg.uname_release {
+        unsafe { write_uts_field(&mut uts.release, release) };
+    }
+    if let Some(ref version) = cfg.uname_version {
+        unsafe { write_uts_field(&mut uts.version, version) };
+    }
+}
+
 /// libc `uname()` 代理：先调真 uname，再把 release / version 两个字段换成模板内核串。
 /// 覆盖直接调 libc uname 的 App / SDK（含 android.system.Os.uname() 这类 JNI 封装）。
 unsafe extern "C" fn hooked_uname(buf: *mut libc::utsname) -> c_int {
@@ -1745,13 +1757,58 @@ unsafe extern "C" fn hooked_uname(buf: *mut libc::utsname) -> c_int {
         && let Some(cfg) = NATIVE_CFG.get()
         && cfg.need_uname
     {
-        let uts = unsafe { &mut *buf };
-        if let Some(ref release) = cfg.uname_release {
-            unsafe { write_uts_field(&mut uts.release, release) };
-        }
-        if let Some(ref version) = cfg.uname_version {
-            unsafe { write_uts_field(&mut uts.version, version) };
-        }
+        unsafe { write_fake_uname_fields(&mut *buf, cfg) };
+    }
+    ret
+}
+
+/// `uname` 的系统调用号：arm64 是 asm-generic 的 160，arm32（EABI）是 122。
+#[cfg(target_arch = "aarch64")]
+const SYS_UNAME: c_long = 160;
+#[cfg(target_arch = "arm")]
+const SYS_UNAME: c_long = 122;
+#[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
+const SYS_UNAME: c_long = libc::SYS_uname as c_long;
+
+// bionic 自 API 1 起导出 `syscall(number, ...)`；代理转发时直接声明。
+unsafe extern "C" {
+    fn syscall(number: c_long, ...) -> c_long;
+}
+
+/// libc `syscall()` 代理。部分检测器（Duck 的内核快照）不走 libc `uname()`，而是直接
+/// `syscall(SYS_uname, &buf)`——GOT 上只挂 `uname` 拦不到它。这里对所有系统调用原样
+/// 转发，只在 SYS_uname 成功返回时把 release / version 两个字段换成模板串。
+unsafe extern "C" fn hooked_syscall(
+    number: c_long,
+    a1: c_long,
+    a2: c_long,
+    a3: c_long,
+    a4: c_long,
+    a5: c_long,
+    a6: c_long,
+) -> c_long {
+    let orig_ptr = ORIG_SYSCALL.load(Ordering::Acquire);
+    let ret = if !orig_ptr.is_null() {
+        let orig: unsafe extern "C" fn(
+            c_long,
+            c_long,
+            c_long,
+            c_long,
+            c_long,
+            c_long,
+            c_long,
+        ) -> c_long = unsafe { core::mem::transmute(orig_ptr) };
+        unsafe { orig(number, a1, a2, a3, a4, a5, a6) }
+    } else {
+        unsafe { syscall(number, a1, a2, a3, a4, a5, a6) }
+    };
+    if ret == 0
+        && number == SYS_UNAME
+        && a1 != 0
+        && let Some(cfg) = NATIVE_CFG.get()
+        && cfg.need_uname
+    {
+        unsafe { write_fake_uname_fields(&mut *(a1 as *mut libc::utsname), cfg) };
     }
     ret
 }
@@ -1934,6 +1991,8 @@ fn active_plt_hook_entries(cfg: &NativeConfig) -> Vec<PltHookEntry> {
     }
     if cfg.need_uname {
         entries.push((c"uname", hooked_uname as *const (), &ORIG_UNAME));
+        // Duck 内核快照绕开 uname()，直接 syscall(SYS_uname, &buf)，见 hooked_syscall。
+        entries.push((c"syscall", hooked_syscall as *const (), &ORIG_SYSCALL));
     }
     if cfg.need_platform_gl {
         entries.push((
@@ -2030,10 +2089,11 @@ unsafe extern "C" fn bytehook_caller_allow(
     true
 }
 
-/// uname 符号专用的 caller 过滤：在通用过滤基础上跳过 DProtect 加固壳 libdpsdk.so。
+/// uname / syscall 符号专用的 caller 过滤：在通用过滤基础上跳过 DProtect 加固壳 libdpsdk.so。
 /// 作业帮的 libdpsdk.so 导入了 uname（.rel.plt 跳转槽 + .rel.dyn 数据指针），被 ByteHook
 /// 改掉后 DpSdk.init 里一段混淆的间接调用会跳到算错的地址（落在 Java 堆、不可执行）直接
-/// SIGSEGV，作业帮一启就崩；其它符号的 hook 该库不受影响，所以只对 uname 单向豁免。
+/// SIGSEGV，作业帮一启就崩；该库的导入表里同样有 syscall（Duck 内核快照的套路），一并豁免。
+/// 其它符号的 hook 该库不受影响，所以只对 uname / syscall 单向豁免。
 unsafe extern "C" fn bytehook_caller_allow_uname(
     caller_path_name: *const c_char,
     arg: *mut c_void,
@@ -2089,8 +2149,8 @@ fn register_bytehook_hooks(cfg: &NativeConfig) -> usize {
     let mut registered = 0usize;
     for (sym, hook_fn, orig_atomic) in entries {
         let arg = (orig_atomic as *const AtomicPtr<c_void>).cast_mut().cast::<c_void>();
-        // uname 用豁免 libdpsdk.so 的过滤器，其余符号照旧用通用过滤器。
-        let filter: BytehookCallerAllowFilter = if sym == c"uname" {
+        // uname / syscall 用豁免 libdpsdk.so 的过滤器，其余符号照旧用通用过滤器。
+        let filter: BytehookCallerAllowFilter = if sym == c"uname" || sym == c"syscall" {
             bytehook_caller_allow_uname
         } else {
             bytehook_caller_allow
@@ -2185,8 +2245,8 @@ fn register_plt_hooks_for_unseen(api: &mut ZygiskApi<V4>) -> usize {
         let ino_t_val = region.inode as _;
 
         for (sym, hook_fn, atomic) in active_plt_hook_entries(cfg) {
-            if sym == c"uname" && file_name == "libdpsdk.so" {
-                continue; // 同 ByteHook 路径：不给 DProtect 加固壳挂 uname hook
+            if (sym == c"uname" || sym == c"syscall") && file_name == "libdpsdk.so" {
+                continue; // 同 ByteHook 路径：不给 DProtect 加固壳挂 uname / syscall hook
             }
             let mut slot = Box::new(core::ptr::null::<()>());
             unsafe {
@@ -2228,7 +2288,19 @@ fn register_plt_hooks_for_unseen(api: &mut ZygiskApi<V4>) -> usize {
 /// 把 Java 层缓存的 `System.getProperty("os.version")` 改成模板内核 release。
 /// ART 在 zygote 启动时把真 uname 的 release 写进 System.props，fork 出来的 App 进程
 /// 继承的是那份旧值；libc uname / exec 拦截都碰不到它，只能从 Java 侧覆盖。
+///
+/// Android 15 的 `System.props` 是 `System$PropertiesWithNonOverrideableDefaults`：它
+/// override 了 `put()`，对内置键（含 os.version）打一条 "Ignoring attempt to set property"
+/// 后拒写——直接 `System.setProperty("os.version", ...)` 是空操作，Duck 读到的 os.version
+/// 一直是真内核串。这里绕过那层壳：取 `System.props` 的 `defaults` 字段（真正的
+/// `java.util.Properties`），直接对它 `setProperty`；拿不到 defaults 时退回老写法
+/// （Android 14 及以下没有那层壳，老写法有效）。
 fn apply_os_version_property(env: &mut EnvUnowned, release: &str) {
+    let raw = RawEnv::new(env);
+    if set_os_version_via_defaults(&raw, release) {
+        debug!("Applied os.version system property (defaults): {release}");
+        return;
+    }
     let mut unowned = unsafe { EnvUnowned::from_raw(env.as_raw()) };
     unowned
         .with_env(|jenv| -> Result<(), jni::errors::Error> {
@@ -2251,7 +2323,69 @@ fn apply_os_version_property(env: &mut EnvUnowned, release: &str) {
             Ok(())
         })
         .resolve::<ThrowRuntimeExAndDefault>();
-    debug!("Applied os.version system property: {release}");
+    debug!("Applied os.version system property (fallback setProperty): {release}");
+}
+
+/// 走 `System.props.defaults.setProperty("os.version", release)`；成功返回 true。
+/// 全程裸 JNI 局部引用，本函数结束时统一删除。
+fn set_os_version_via_defaults(raw: &RawEnv, release: &str) -> bool {
+    let mut refs: Vec<jobject> = Vec::new();
+    let mut ok = false;
+    'run: {
+        let Some(sys_cls) = raw.find_class(c"java/lang/System") else {
+            break 'run;
+        };
+        refs.push(sys_cls);
+        let Some(props_field) =
+            raw.get_static_field_id(sys_cls, c"props", c"Ljava/util/Properties;")
+        else {
+            break 'run;
+        };
+        let Some(props) = raw.get_static_object_field(sys_cls, props_field) else {
+            break 'run;
+        };
+        refs.push(props);
+        let Some(prop_cls) = raw.find_class(c"java/util/Properties") else {
+            break 'run;
+        };
+        let Some(defaults_field) =
+            raw.get_field_id(prop_cls, c"defaults", c"Ljava/util/Properties;")
+        else {
+            break 'run;
+        };
+        let Some(defaults) = raw.get_object_field(props, defaults_field) else {
+            break 'run;
+        };
+        refs.push(defaults);
+        let Some(set_property) = raw.get_method_id(
+            prop_cls,
+            c"setProperty",
+            c"(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/Object;",
+        ) else {
+            break 'run;
+        };
+        let Some(key) = raw.new_string("os.version") else {
+            break 'run;
+        };
+        refs.push(key);
+        let Some(value) = raw.new_string(release) else {
+            break 'run;
+        };
+        refs.push(value);
+        let mut args = [jvalue { l: key }, jvalue { l: value }];
+        let Some(prev) = raw.call_object_method(defaults, set_property, &mut args) else {
+            break 'run;
+        };
+        // setProperty 返回旧值，可能是空引用（键原先不在表里），只有非空才要回收局部引用。
+        if !prev.is_null() {
+            refs.push(prev);
+        }
+        ok = true;
+    }
+    for r in refs {
+        raw.delete_local_ref(r);
+    }
+    ok
 }
 
 /// 进程启动阶段安装原生 hook；返回是否至少安装了一项。

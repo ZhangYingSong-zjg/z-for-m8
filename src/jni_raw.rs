@@ -96,6 +96,121 @@ impl RawEnv {
         }
     }
 
+    /// `GetFieldID`（实例字段）；字段不存在时清掉 `NoSuchFieldError` 并返回 `None`。
+    pub(crate) fn get_field_id(
+        &self,
+        class: jni_sys::jclass,
+        name: &CStr,
+        signature: &CStr,
+    ) -> Option<jni_sys::jfieldID> {
+        let interface = self.interface();
+        // SAFETY: name / signature 都以 NUL 结尾。
+        unsafe {
+            let field = (interface.v1_2.GetFieldID)(
+                self.env,
+                class,
+                name.as_ptr(),
+                signature.as_ptr(),
+            );
+            if field.is_null() {
+                self.clear_exception();
+                return None;
+            }
+            Some(field)
+        }
+    }
+
+    /// `GetStaticObjectField`；返回局部引用，出错时清异常并返回 `None`。
+    pub(crate) fn get_static_object_field(
+        &self,
+        class: jni_sys::jclass,
+        field: jni_sys::jfieldID,
+    ) -> Option<jni_sys::jobject> {
+        let interface = self.interface();
+        // SAFETY: class / field 来自本轮成功调用；返回值是局部引用。
+        unsafe {
+            let value = (interface.v1_2.GetStaticObjectField)(self.env, class, field);
+            self.take_ref_or_clear_exception(value)
+        }
+    }
+
+    /// `GetObjectField`；返回局部引用，出错时清异常并返回 `None`。
+    pub(crate) fn get_object_field(
+        &self,
+        object: jni_sys::jobject,
+        field: jni_sys::jfieldID,
+    ) -> Option<jni_sys::jobject> {
+        let interface = self.interface();
+        // SAFETY: object / field 来自本轮成功调用；返回值是局部引用。
+        unsafe {
+            let value = (interface.v1_2.GetObjectField)(self.env, object, field);
+            self.take_ref_or_clear_exception(value)
+        }
+    }
+
+    /// `GetMethodID`；方法不存在时清掉 `NoSuchMethodError` 并返回 `None`。
+    pub(crate) fn get_method_id(
+        &self,
+        class: jni_sys::jclass,
+        name: &CStr,
+        signature: &CStr,
+    ) -> Option<jni_sys::jmethodID> {
+        let interface = self.interface();
+        // SAFETY: name / signature 都以 NUL 结尾。
+        unsafe {
+            let method = (interface.v1_2.GetMethodID)(
+                self.env,
+                class,
+                name.as_ptr(),
+                signature.as_ptr(),
+            );
+            if method.is_null() {
+                self.clear_exception();
+                return None;
+            }
+            Some(method)
+        }
+    }
+
+    /// `CallObjectMethodA`；有挂起异常时清掉并返回 `None`；否则返回 `Some(返回值)`，
+    /// 返回值本身可以是空引用（`Some(null)` 与 `None` 区分）。
+    pub(crate) fn call_object_method(
+        &self,
+        object: jni_sys::jobject,
+        method: jni_sys::jmethodID,
+        args: &mut [jni_sys::jvalue],
+    ) -> Option<jni_sys::jobject> {
+        let interface = self.interface();
+        // SAFETY: object / method 来自本轮成功调用；args 生命周期覆盖本次调用。
+        unsafe {
+            let value = (interface.v1_2.CallObjectMethodA)(
+                self.env,
+                object,
+                method,
+                args.as_mut_ptr(),
+            );
+            if (interface.v1_2.ExceptionCheck)(self.env) {
+                self.clear_exception();
+                return None;
+            }
+            Some(value)
+        }
+    }
+
+    /// 校验 JNI 调用结果：有挂起异常就清掉并返回 `None`（异常时返回值未定义，不碰它）；
+    /// 无异常但返回空引用也返回 `None`。
+    fn take_ref_or_clear_exception(&self, value: jni_sys::jobject) -> Option<jni_sys::jobject> {
+        let interface = self.interface();
+        // SAFETY: 同一 JNIEnv，在 JNI 调用线程上使用。
+        unsafe {
+            if (interface.v1_2.ExceptionCheck)(self.env) {
+                self.clear_exception();
+                return None;
+            }
+        }
+        if value.is_null() { None } else { Some(value) }
+    }
+
     /// 用 UTF-16 新建 Java `String`（`NewString`）：对任意 Rust 字符串（含非 BMP 字符）
     /// 都正确，不依赖 modified UTF-8 编码细节。
     pub(crate) fn new_string(&self, value: &str) -> Option<jni_sys::jstring> {
