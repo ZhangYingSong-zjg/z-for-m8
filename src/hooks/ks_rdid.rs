@@ -202,7 +202,7 @@ fn ks_poll_thread(vm: *mut jni_sys::JavaVM) {
             refs: Vec::with_capacity(16),
         };
         let iface = unsafe { &**env };
-        let api = &iface.v1_2;
+        let api = unsafe { &iface.v1_2 };
         if let Ok(l) = unsafe { activity_thread_loader(env, &mut refs) } {
             if !l.is_null() {
                 let g = unsafe { (api.NewGlobalRef)(env, l) };
