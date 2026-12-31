@@ -79,8 +79,12 @@ jobs:
           NDK_PATH: ${{ steps.setup-ndk.outputs.ndk-path }}
         run: |
           set -euo pipefail
-          git clone --depth 1 https://github.com/PerformanC/ReZygisk.git /tmp/rezygisk
-          git -C /tmp/rezygisk checkout d85664854a109e74d15e39d61fa71aca870b832c
+          # 按固定 commit 浅拉：上游 main 一往前跑，`clone --depth 1` 就只剩新 tip，
+          # 再去 checkout 老 commit 会报 "unable to read tree"。直接 fetch 那个 commit。
+          git init /tmp/rezygisk
+          git -C /tmp/rezygisk remote add origin https://github.com/PerformanC/ReZygisk.git
+          git -C /tmp/rezygisk fetch --depth 1 origin d85664854a109e74d15e39d61fa71aca870b832c
+          git -C /tmp/rezygisk checkout FETCH_HEAD
           git -C /tmp/rezygisk submodule update --init --recursive --depth 1
           git -C /tmp/rezygisk apply "$GITHUB_WORKSPACE/patches/rezygisk-zfm.patch"
           make -C /tmp/rezygisk/loader BUILD_TYPE=release BUILD_DIR=/tmp/rzbuild \
