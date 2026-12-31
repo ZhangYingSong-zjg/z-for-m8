@@ -19,10 +19,10 @@
 // PathClassLoader 后，用这个 loader 载入上面几个类，再用 JNI RegisterNatives
 // 把它们的 native 方法换成返回配置值的实现。改动只存在于当前 App 进程内存里。
 
-use std::ffi::{c_char, c_void, CString};
+use std::ffi::{c_char, c_void, CStr, CString};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::RwLock;
+use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use jni::EnvUnowned;
@@ -106,6 +106,86 @@ unsafe fn clear_exception(env: *mut jni_sys::JNIEnv) -> bool {
             (api.ExceptionClear)(env);
         }
         pending
+    }
+}
+
+/// 一条候选 native 方法：名字 + JNI 签名 + 我们的替身实现地址。
+#[derive(Clone, Copy)]
+struct NativeSpec {
+    name: &'static CStr,
+    sig: &'static CStr,
+    f: usize,
+}
+
+/// 探一下类里有没有这个方法（静态、实例都试一次）。不管结果如何，挂起的异常一定清掉。
+unsafe fn method_present(env: *mut jni_sys::JNIEnv, cls: jni_sys::jclass, spec: &NativeSpec) -> bool {
+    unsafe {
+        let api = &(**env).v1_2;
+        let m = (api.GetStaticMethodID)(env, cls, spec.name.as_ptr(), spec.sig.as_ptr());
+        clear_exception(env);
+        if !m.is_null() {
+            return true;
+        }
+        let m = (api.GetMethodID)(env, cls, spec.name.as_ptr(), spec.sig.as_ptr());
+        clear_exception(env);
+        !m.is_null()
+    }
+}
+
+/// 先探存在、再 RegisterNatives：只挂类里确实有的方法（不同版本 SDK 的方法签名不一样，
+/// 写死整包在别的 App 上会 rc=-1）。返回真正挂上的方法表；空 = 一个都对不上（不认识这版）。
+unsafe fn register_present(
+    env: *mut jni_sys::JNIEnv,
+    cls: jni_sys::jclass,
+    specs: &[NativeSpec],
+) -> Vec<NativeSpec> {
+    unsafe {
+        let api = &(**env).v1_2;
+        let mut picked: Vec<NativeSpec> = Vec::new();
+        let mut arr: Vec<jni_sys::JNINativeMethod> = Vec::new();
+        for spec in specs {
+            if method_present(env, cls, spec) {
+                picked.push(*spec);
+                arr.push(jni_sys::JNINativeMethod {
+                    name: spec.name.as_ptr() as *mut c_char,
+                    signature: spec.sig.as_ptr() as *mut c_char,
+                    fnPtr: spec.f as *mut c_void,
+                });
+            }
+        }
+        if arr.is_empty() {
+            return Vec::new();
+        }
+        let rc = (api.RegisterNatives)(env, cls, arr.as_mut_ptr(), arr.len() as jni_sys::jint);
+        let ex = clear_exception(env);
+        if rc != 0 || ex {
+            alog(&format!(
+                "RegisterNatives failed rc={rc} ex={ex} ({} methods)",
+                arr.len()
+            ));
+            return Vec::new();
+        }
+        picked
+    }
+}
+
+/// 用已经确认过的方法表直接重挂（常驻盯防用，不再探测）。
+unsafe fn register_confirmed(env: *mut jni_sys::JNIEnv, cls: jni_sys::jclass, specs: &[NativeSpec]) {
+    unsafe {
+        if specs.is_empty() {
+            return;
+        }
+        let api = &(**env).v1_2;
+        let mut arr: Vec<jni_sys::JNINativeMethod> = specs
+            .iter()
+            .map(|spec| jni_sys::JNINativeMethod {
+                name: spec.name.as_ptr() as *mut c_char,
+                signature: spec.sig.as_ptr() as *mut c_char,
+                fnPtr: spec.f as *mut c_void,
+            })
+            .collect();
+        (api.RegisterNatives)(env, cls, arr.as_mut_ptr(), arr.len() as jni_sys::jint);
+        clear_exception(env);
     }
 }
 
@@ -193,7 +273,8 @@ unsafe fn load_via_loader_impl(
         let iface = &**env;
         let api = &iface.v1_2;
         let cl_cls = (api.FindClass)(env, c"java/lang/ClassLoader".as_ptr());
-        if cl_cls.is_null() || clear_exception(env) {
+        let __ex = clear_exception(env);
+        if cl_cls.is_null() || __ex {
             return ptr::null_mut();
         }
         let load_class = (api.GetMethodID)(
@@ -202,7 +283,8 @@ unsafe fn load_via_loader_impl(
             c"loadClass".as_ptr(),
             c"(Ljava/lang/String;)Ljava/lang/Class;".as_ptr(),
         );
-        if load_class.is_null() || clear_exception(env) {
+        let __ex = clear_exception(env);
+        if load_class.is_null() || __ex {
             (api.DeleteLocalRef)(env, cl_cls);
             return ptr::null_mut();
         }
@@ -367,30 +449,47 @@ unsafe extern "system" fn spoof_e_init_sdk(
             alog("e.InitSdk: IdSupplierImpl class not found");
             return INIT_CALL_ERROR;
         }
-        let ctor = (api.GetMethodID)(
+        // 构造器签名随 SDK 版本不同：河马版 6 参 (SSSZZZ)V；百度版 5 参 (SSSZZ)V。
+        // 两个依次试，哪个在就用哪个。
+        let mut six = true;
+        let mut ctor = (api.GetMethodID)(
             env,
             impl_cls,
             c"<init>".as_ptr(),
             c"(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZZZ)V".as_ptr(),
         );
-        if ctor.is_null() || clear_exception(env) {
-            alog("e.InitSdk: IdSupplierImpl(String,String,String,ZZZ) ctor missing");
-            (api.DeleteLocalRef)(env, impl_cls);
-            return INIT_CALL_ERROR;
+        let ex6 = clear_exception(env);
+        if ctor.is_null() || ex6 {
+            six = false;
+            ctor = (api.GetMethodID)(
+                env,
+                impl_cls,
+                c"<init>".as_ptr(),
+                c"(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZZ)V".as_ptr(),
+            );
+            let ex5 = clear_exception(env);
+            if ctor.is_null() || ex5 {
+                alog("e.InitSdk: IdSupplierImpl ctor missing (6-arg and 5-arg)");
+                (api.DeleteLocalRef)(env, impl_cls);
+                return INIT_CALL_ERROR;
+            }
         }
         let j_oaid = new_jstring(env, &oaid);
         let j_vaid = new_jstring(env, &vaid);
         let j_aaid = new_jstring(env, &aaid);
-        let args = [
+        let mut args = vec![
             jni_sys::jvalue { l: j_oaid },
             jni_sys::jvalue { l: j_vaid },
             jni_sys::jvalue { l: j_aaid },
             jni_sys::jvalue { z: true },  // isSupported
             jni_sys::jvalue { z: false }, // isLimited
-            jni_sys::jvalue { z: false }, // isSupportRequestOAIDPermission
         ];
+        if six {
+            args.push(jni_sys::jvalue { z: false }); // isSupportRequestOAIDPermission
+        }
         let supplier = (api.NewObjectA)(env, impl_cls, ctor, args.as_ptr());
-        if supplier.is_null() || clear_exception(env) {
+        let __ex = clear_exception(env);
+        if supplier.is_null() || __ex {
             alog("e.InitSdk: NewObjectA(IdSupplierImpl) failed");
             (api.DeleteLocalRef)(env, j_oaid);
             (api.DeleteLocalRef)(env, j_vaid);
@@ -470,12 +569,99 @@ unsafe extern "system" fn spoof_shuzilm_oaid(
 // 轮询：等 App 主线程拿到自己的类加载器 → 载入目标类 → RegisterNatives
 // ---------------------------------------------------------------------------
 
+/// 三套 OAID 钩子的候选方法表（覆盖见过的各版本 SDK 签名；类里没有的会被探掉）。
+fn idm_specs() -> &'static [NativeSpec] {
+    static S: OnceLock<Vec<NativeSpec>> = OnceLock::new();
+    S.get_or_init(|| {
+        vec![
+            NativeSpec { name: c"isSupported", sig: c"()Z", f: spoof_is_supported as *mut c_void as usize },
+            NativeSpec {
+                name: c"getOAID",
+                sig: c"(Landroid/content/Context;)Ljava/lang/String;",
+                f: spoof_get_oaid as *mut c_void as usize,
+            },
+            NativeSpec {
+                name: c"getVAID",
+                sig: c"(Landroid/content/Context;)Ljava/lang/String;",
+                f: spoof_get_vaid as *mut c_void as usize,
+            },
+            NativeSpec {
+                name: c"getAAID",
+                sig: c"(Landroid/content/Context;)Ljava/lang/String;",
+                f: spoof_get_aaid as *mut c_void as usize,
+            },
+            NativeSpec {
+                name: c"getUDID",
+                sig: c"(Landroid/content/Context;)Ljava/lang/String;",
+                f: spoof_get_udid as *mut c_void as usize,
+            },
+        ]
+    })
+}
+
+fn bun_e_specs() -> &'static [NativeSpec] {
+    static S: OnceLock<Vec<NativeSpec>> = OnceLock::new();
+    S.get_or_init(|| {
+        vec![
+            // 河马版：b()I 返回 SDK 版本号
+            NativeSpec { name: c"b", sig: c"()I", f: spoof_e_version_code as *mut c_void as usize },
+            // 百度版：a()I 返回 SDK 版本号
+            NativeSpec { name: c"a", sig: c"()I", f: spoof_e_version_code as *mut c_void as usize },
+            NativeSpec {
+                name: c"a",
+                sig: c"()Ljava/lang/String;",
+                f: spoof_e_version_name as *mut c_void as usize,
+            },
+            NativeSpec {
+                name: c"a",
+                sig: c"(Landroid/content/Context;Ljava/lang/String;)Z",
+                f: spoof_e_init_cert as *mut c_void as usize,
+            },
+            NativeSpec {
+                name: c"a",
+                sig: c"(Landroid/content/Context;Lcom/bun/miitmdid/interfaces/IPermissionCallbackListener;)V",
+                f: spoof_e_request_perm as *mut c_void as usize,
+            },
+            NativeSpec {
+                name: c"a",
+                sig: c"(Landroid/content/Context;Lcom/bun/miitmdid/interfaces/IIdentifierListener;)I",
+                f: spoof_e_init_sdk as *mut c_void as usize,
+            },
+            NativeSpec {
+                name: c"a",
+                sig: c"(ILcom/bun/miitmdid/interfaces/IdSupplier;)I",
+                f: spoof_e_supplier_flag as *mut c_void as usize,
+            },
+            NativeSpec { name: c"a", sig: c"(ZZZ)V", f: spoof_e_set_cfg as *mut c_void as usize },
+        ]
+    })
+}
+
+fn du_specs() -> &'static [NativeSpec] {
+    static S: OnceLock<Vec<NativeSpec>> = OnceLock::new();
+    S.get_or_init(|| {
+        vec![NativeSpec {
+            name: c"zZVTFJRA",
+            sig: c"(Landroid/content/Context;Ljava/lang/String;)Ljava/lang/String;",
+            f: spoof_shuzilm_oaid as *mut c_void as usize,
+        }]
+    })
+}
+
+/// 每个目标第一次探测确认（真正挂上）的方法表；常驻重挂只用这张表。
+static IDM_APPLIED: Mutex<Vec<NativeSpec>> = Mutex::new(Vec::new());
+static BUN_E_APPLIED: Mutex<Vec<NativeSpec>> = Mutex::new(Vec::new());
+static DU_APPLIED: Mutex<Vec<NativeSpec>> = Mutex::new(Vec::new());
+
 enum Outcome {
     Installed,
     Wait(String),
     ClassMissing,
+    /// 类在，但候选方法签名一个都对不上（不认识这版 SDK）→ 永久跳过，不再重试
+    Unsupported(String),
     Failed(String),
 }
+
 
 /// 取主线程的 ContextClassLoader（局部引用，由 refs 负责释放）。
 unsafe fn main_thread_loader(
@@ -487,7 +673,8 @@ unsafe fn main_thread_loader(
         let api = &iface.v1_2;
         // Looper.getMainLooper().getThread()
         let looper_cls = refs.keep((api.FindClass)(env, c"android/os/Looper".as_ptr()));
-        if looper_cls.is_null() || clear_exception(env) {
+        let __ex = clear_exception(env);
+        if looper_cls.is_null() || __ex {
             return Err("FindClass Looper".into());
         }
         let get_main = (api.GetStaticMethodID)(
@@ -496,11 +683,13 @@ unsafe fn main_thread_loader(
             c"getMainLooper".as_ptr(),
             c"()Landroid/os/Looper;".as_ptr(),
         );
-        if get_main.is_null() || clear_exception(env) {
+        let __ex = clear_exception(env);
+        if get_main.is_null() || __ex {
             return Err("GetStaticMethodID getMainLooper".into());
         }
         let looper = refs.keep((api.CallStaticObjectMethodA)(env, looper_cls, get_main, ptr::null()));
-        if looper.is_null() || clear_exception(env) {
+        let __ex = clear_exception(env);
+        if looper.is_null() || __ex {
             return Err("getMainLooper returned null".into());
         }
         let get_thread = (api.GetMethodID)(
@@ -509,16 +698,19 @@ unsafe fn main_thread_loader(
             c"getThread".as_ptr(),
             c"()Ljava/lang/Thread;".as_ptr(),
         );
-        if get_thread.is_null() || clear_exception(env) {
+        let __ex = clear_exception(env);
+        if get_thread.is_null() || __ex {
             return Err("GetMethodID Looper.getThread".into());
         }
         let main_thread = refs.keep((api.CallObjectMethodA)(env, looper, get_thread, ptr::null()));
-        if main_thread.is_null() || clear_exception(env) {
+        let __ex = clear_exception(env);
+        if main_thread.is_null() || __ex {
             return Err("Looper.getThread returned null".into());
         }
         // mainThread.getContextClassLoader()
         let thread_cls = refs.keep((api.FindClass)(env, c"java/lang/Thread".as_ptr()));
-        if thread_cls.is_null() || clear_exception(env) {
+        let __ex = clear_exception(env);
+        if thread_cls.is_null() || __ex {
             return Err("FindClass Thread".into());
         }
         let get_ccl = (api.GetMethodID)(
@@ -527,7 +719,8 @@ unsafe fn main_thread_loader(
             c"getContextClassLoader".as_ptr(),
             c"()Ljava/lang/ClassLoader;".as_ptr(),
         );
-        if get_ccl.is_null() || clear_exception(env) {
+        let __ex = clear_exception(env);
+        if get_ccl.is_null() || __ex {
             return Err("GetMethodID getContextClassLoader".into());
         }
         let loader = refs.keep((api.CallObjectMethodA)(env, main_thread, get_ccl, ptr::null()));
@@ -551,11 +744,14 @@ unsafe fn take_exception_text(env: *mut jni_sys::JNIEnv) -> String {
         (api.ExceptionClear)(env);
         let mut out = String::new();
         let th_cls = (api.FindClass)(env, c"java/lang/Throwable".as_ptr());
-        if !th_cls.is_null() && !clear_exception(env) {
+        let __ex = clear_exception(env);
+        if !th_cls.is_null() && !__ex {
             let to_str = (api.GetMethodID)(env, th_cls, c"toString".as_ptr(), c"()Ljava/lang/String;".as_ptr());
-            if !to_str.is_null() && !clear_exception(env) {
+            let __ex = clear_exception(env);
+            if !to_str.is_null() && !__ex {
                 let js = (api.CallObjectMethodA)(env, ex, to_str, ptr::null());
-                if !js.is_null() && !clear_exception(env) {
+                let __ex = clear_exception(env);
+                if !js.is_null() && !__ex {
                     let utf = (api.GetStringUTFChars)(env, js, ptr::null_mut());
                     if !utf.is_null() {
                         if let Ok(s) = std::ffi::CStr::from_ptr(utf).to_str() {
@@ -583,19 +779,25 @@ unsafe fn class_name_of(env: *mut jni_sys::JNIEnv, obj: jni_sys::jobject) -> Str
         }
         let mut out = String::new();
         let obj_cls = (api.FindClass)(env, c"java/lang/Object".as_ptr());
-        if obj_cls.is_null() || clear_exception(env) {
+        let __ex = clear_exception(env);
+        if obj_cls.is_null() || __ex {
             return out;
         }
         let get_class = (api.GetMethodID)(env, obj_cls, c"getClass".as_ptr(), c"()Ljava/lang/Class;".as_ptr());
-        if !get_class.is_null() && !clear_exception(env) {
+        let __ex = clear_exception(env);
+        if !get_class.is_null() && !__ex {
             let cls_obj = (api.CallObjectMethodA)(env, obj, get_class, ptr::null());
-            if !cls_obj.is_null() && !clear_exception(env) {
+            let __ex = clear_exception(env);
+            if !cls_obj.is_null() && !__ex {
                 let cl_cls = (api.FindClass)(env, c"java/lang/Class".as_ptr());
-                if !cl_cls.is_null() && !clear_exception(env) {
+                let __ex = clear_exception(env);
+                if !cl_cls.is_null() && !__ex {
                     let get_name = (api.GetMethodID)(env, cl_cls, c"getName".as_ptr(), c"()Ljava/lang/String;".as_ptr());
-                    if !get_name.is_null() && !clear_exception(env) {
+                    let __ex = clear_exception(env);
+                    if !get_name.is_null() && !__ex {
                         let js = (api.CallObjectMethodA)(env, cls_obj, get_name, ptr::null());
-                        if !js.is_null() && !clear_exception(env) {
+                        let __ex = clear_exception(env);
+                        if !js.is_null() && !__ex {
                             let utf = (api.GetStringUTFChars)(env, js, ptr::null_mut());
                             if !utf.is_null() {
                                 if let Ok(s) = std::ffi::CStr::from_ptr(utf).to_str() {
@@ -629,7 +831,8 @@ unsafe fn activity_thread_loader(
         let iface = &**env;
         let api = &iface.v1_2;
         let at_cls = refs.keep((api.FindClass)(env, c"android/app/ActivityThread".as_ptr()));
-        if at_cls.is_null() || clear_exception(env) {
+        let __ex = clear_exception(env);
+        if at_cls.is_null() || __ex {
             return Err("FindClass ActivityThread");
         }
         let cur_mid = (api.GetStaticMethodID)(
@@ -638,11 +841,13 @@ unsafe fn activity_thread_loader(
             c"currentActivityThread".as_ptr(),
             c"()Landroid/app/ActivityThread;".as_ptr(),
         );
-        if cur_mid.is_null() || clear_exception(env) {
+        let __ex = clear_exception(env);
+        if cur_mid.is_null() || __ex {
             return Err("GetStaticMethodID currentActivityThread");
         }
         let at = refs.keep((api.CallStaticObjectMethodA)(env, at_cls, cur_mid, ptr::null()));
-        if at.is_null() || clear_exception(env) {
+        let __ex = clear_exception(env);
+        if at.is_null() || __ex {
             return Err("currentActivityThread() null");
         }
         let bind_fid = (api.GetFieldID)(
@@ -651,15 +856,18 @@ unsafe fn activity_thread_loader(
             c"mBoundApplication".as_ptr(),
             c"Landroid/app/ActivityThread$AppBindData;".as_ptr(),
         );
-        if bind_fid.is_null() || clear_exception(env) {
+        let __ex = clear_exception(env);
+        if bind_fid.is_null() || __ex {
             return Err("GetFieldID mBoundApplication");
         }
         let data = refs.keep((api.GetObjectField)(env, at, bind_fid));
-        if data.is_null() || clear_exception(env) {
+        let __ex = clear_exception(env);
+        if data.is_null() || __ex {
             return Err("mBoundApplication null");
         }
         let data_cls = refs.keep((api.FindClass)(env, c"android/app/ActivityThread$AppBindData".as_ptr()));
-        if data_cls.is_null() || clear_exception(env) {
+        let __ex = clear_exception(env);
+        if data_cls.is_null() || __ex {
             return Err("FindClass AppBindData");
         }
         let info_fid = (api.GetFieldID)(
@@ -668,15 +876,18 @@ unsafe fn activity_thread_loader(
             c"info".as_ptr(),
             c"Landroid/app/LoadedApk;".as_ptr(),
         );
-        if info_fid.is_null() || clear_exception(env) {
+        let __ex = clear_exception(env);
+        if info_fid.is_null() || __ex {
             return Err("GetFieldID AppBindData.info");
         }
         let info = refs.keep((api.GetObjectField)(env, data, info_fid));
-        if info.is_null() || clear_exception(env) {
+        let __ex = clear_exception(env);
+        if info.is_null() || __ex {
             return Err("AppBindData.info null");
         }
         let lp_cls = refs.keep((api.FindClass)(env, c"android/app/LoadedApk".as_ptr()));
-        if lp_cls.is_null() || clear_exception(env) {
+        let __ex = clear_exception(env);
+        if lp_cls.is_null() || __ex {
             return Err("FindClass LoadedApk");
         }
         let get_cl = (api.GetMethodID)(
@@ -685,11 +896,13 @@ unsafe fn activity_thread_loader(
             c"getClassLoader".as_ptr(),
             c"()Ljava/lang/ClassLoader;".as_ptr(),
         );
-        if get_cl.is_null() || clear_exception(env) {
+        let __ex = clear_exception(env);
+        if get_cl.is_null() || __ex {
             return Err("GetMethodID LoadedApk.getClassLoader");
         }
         let loader = refs.keep((api.CallObjectMethodA)(env, info, get_cl, ptr::null()));
-        if loader.is_null() || clear_exception(env) {
+        let __ex = clear_exception(env);
+        if loader.is_null() || __ex {
             return Err("LoadedApk.getClassLoader() null");
         }
         Ok(loader)
@@ -699,55 +912,33 @@ unsafe fn activity_thread_loader(
 /// 目标 1：IdentifierManager（小米通道）
 unsafe fn try_identifier_manager(env: *mut jni_sys::JNIEnv, loader: jni_sys::jobject) -> Outcome {
     unsafe {
-        let iface = &**env;
-        let api = &iface.v1_2;
+        let api = &(**env).v1_2;
         let mut refs = LocalRefs { env, refs: Vec::with_capacity(8) };
         let target_cls = refs.keep(load_via_loader(env, loader, IDM_CLASS));
-        if target_cls.is_null() || clear_exception(env) {
+        let ex = clear_exception(env);
+        if target_cls.is_null() || ex {
             return Outcome::ClassMissing;
         }
-        let mut methods = [
-            jni_sys::JNINativeMethod {
-                name: c"isSupported".as_ptr() as *mut c_char,
-                signature: c"()Z".as_ptr() as *mut c_char,
-                fnPtr: spoof_is_supported as *mut c_void,
-            },
-            jni_sys::JNINativeMethod {
-                name: c"getOAID".as_ptr() as *mut c_char,
-                signature: c"(Landroid/content/Context;)Ljava/lang/String;".as_ptr() as *mut c_char,
-                fnPtr: spoof_get_oaid as *mut c_void,
-            },
-            jni_sys::JNINativeMethod {
-                name: c"getVAID".as_ptr() as *mut c_char,
-                signature: c"(Landroid/content/Context;)Ljava/lang/String;".as_ptr() as *mut c_char,
-                fnPtr: spoof_get_vaid as *mut c_void,
-            },
-            jni_sys::JNINativeMethod {
-                name: c"getAAID".as_ptr() as *mut c_char,
-                signature: c"(Landroid/content/Context;)Ljava/lang/String;".as_ptr() as *mut c_char,
-                fnPtr: spoof_get_aaid as *mut c_void,
-            },
-            jni_sys::JNINativeMethod {
-                name: c"getUDID".as_ptr() as *mut c_char,
-                signature: c"(Landroid/content/Context;)Ljava/lang/String;".as_ptr() as *mut c_char,
-                fnPtr: spoof_get_udid as *mut c_void,
-            },
-        ];
-        let rc = (api.RegisterNatives)(env, target_cls, methods.as_mut_ptr(), methods.len() as jni_sys::jint);
-        if rc != 0 || clear_exception(env) {
-            return Outcome::Failed(format!("IdentifierManager RegisterNatives rc={rc}"));
+        let picked = register_present(env, target_cls, idm_specs());
+        if picked.is_empty() {
+            return Outcome::Unsupported("IdentifierManager: no known native methods".into());
         }
         // 自检：isSupported() 应返回 true（同时触发类初始化）
         let is_supported = (api.GetStaticMethodID)(env, target_cls, c"isSupported".as_ptr(), c"()Z".as_ptr());
-        if is_supported.is_null() || clear_exception(env) {
+        let ex = clear_exception(env);
+        if is_supported.is_null() || ex {
             return Outcome::Failed("IdentifierManager self-test: no isSupported".into());
         }
         let ok = (api.CallStaticBooleanMethodA)(env, target_cls, is_supported, ptr::null());
         let ex = clear_exception(env);
-        alog(&format!("IdentifierManager hooked; self-test isSupported={ok} exception={ex}"));
+        alog(&format!(
+            "IdentifierManager hooked; {} methods, self-test isSupported={ok} exception={ex}",
+            picked.len()
+        ));
         if !ok || ex {
             return Outcome::Failed("IdentifierManager self-test isSupported != true".into());
         }
+        *IDM_APPLIED.lock().unwrap_or_else(|p| p.into_inner()) = picked;
         Outcome::Installed
     }
 }
@@ -755,67 +946,42 @@ unsafe fn try_identifier_manager(env: *mut jni_sys::JNIEnv, loader: jni_sys::job
 /// 目标 2：com.bun.miitmdid.e（MSA SDK v2 数盟 native 版）
 unsafe fn try_bun_e(env: *mut jni_sys::JNIEnv, loader: jni_sys::jobject) -> Outcome {
     unsafe {
-        let iface = &**env;
-        let api = &iface.v1_2;
+        let api = &(**env).v1_2;
         let mut refs = LocalRefs { env, refs: Vec::with_capacity(8) };
         let cls = refs.keep(load_via_loader(env, loader, BUN_E_CLASS));
-        if cls.is_null() || clear_exception(env) {
+        let ex = clear_exception(env);
+        if cls.is_null() || ex {
             return Outcome::ClassMissing;
         }
-        let mut methods = [
-            jni_sys::JNINativeMethod {
-                name: c"b".as_ptr() as *mut c_char,
-                signature: c"()I".as_ptr() as *mut c_char,
-                fnPtr: spoof_e_version_code as *mut c_void,
-            },
-            jni_sys::JNINativeMethod {
-                name: c"a".as_ptr() as *mut c_char,
-                signature: c"()Ljava/lang/String;".as_ptr() as *mut c_char,
-                fnPtr: spoof_e_version_name as *mut c_void,
-            },
-            jni_sys::JNINativeMethod {
-                name: c"a".as_ptr() as *mut c_char,
-                signature: c"(Landroid/content/Context;Ljava/lang/String;)Z".as_ptr() as *mut c_char,
-                fnPtr: spoof_e_init_cert as *mut c_void,
-            },
-            jni_sys::JNINativeMethod {
-                name: c"a".as_ptr() as *mut c_char,
-                signature: c"(Landroid/content/Context;Lcom/bun/miitmdid/interfaces/IPermissionCallbackListener;)V".as_ptr()
-                    as *mut c_char,
-                fnPtr: spoof_e_request_perm as *mut c_void,
-            },
-            jni_sys::JNINativeMethod {
-                name: c"a".as_ptr() as *mut c_char,
-                signature: c"(Landroid/content/Context;Lcom/bun/miitmdid/interfaces/IIdentifierListener;)I".as_ptr()
-                    as *mut c_char,
-                fnPtr: spoof_e_init_sdk as *mut c_void,
-            },
-            jni_sys::JNINativeMethod {
-                name: c"a".as_ptr() as *mut c_char,
-                signature: c"(ILcom/bun/miitmdid/interfaces/IdSupplier;)I".as_ptr() as *mut c_char,
-                fnPtr: spoof_e_supplier_flag as *mut c_void,
-            },
-            jni_sys::JNINativeMethod {
-                name: c"a".as_ptr() as *mut c_char,
-                signature: c"(ZZZ)V".as_ptr() as *mut c_char,
-                fnPtr: spoof_e_set_cfg as *mut c_void,
-            },
-        ];
-        let rc = (api.RegisterNatives)(env, cls, methods.as_mut_ptr(), methods.len() as jni_sys::jint);
-        if rc != 0 || clear_exception(env) {
-            return Outcome::Failed(format!("bun.e RegisterNatives rc={rc}"));
+        let picked = register_present(env, cls, bun_e_specs());
+        if picked.is_empty() {
+            return Outcome::Unsupported("bun.e: no known native methods".into());
         }
-        // 自检：调 e.b() 应是我们的版本号（同时触发 e 的 <clinit>，里面只有 AtomicLong）
-        let mid = (api.GetStaticMethodID)(env, cls, c"b".as_ptr(), c"()I".as_ptr());
-        if mid.is_null() || clear_exception(env) {
-            return Outcome::Failed("bun.e self-test: no b()".into());
+        // 自检：挂上的版本号方法（河马 b()I / 百度 a()I）应是我们的版本号（同时触发 <clinit>）
+        let mut version_mid: Option<(jni_sys::jmethodID, &str)> = None;
+        for spec in &picked {
+            if spec.sig.to_bytes() == &b"()I"[..] {
+                let mid = (api.GetStaticMethodID)(env, cls, spec.name.as_ptr(), spec.sig.as_ptr());
+                clear_exception(env);
+                if !mid.is_null() {
+                    version_mid = Some((mid, spec.name.to_str().unwrap_or("?")));
+                    break;
+                }
+            }
         }
+        let Some((mid, vname)) = version_mid else {
+            return Outcome::Failed(format!("bun.e self-test: no version method among {} hooked", picked.len()));
+        };
         let v = (api.CallStaticIntMethodA)(env, cls, mid, ptr::null());
         let ex = clear_exception(env);
-        alog(&format!("bun.e hooked; self-test b()={v} ex={ex}"));
+        alog(&format!(
+            "bun.e hooked; {} methods, self-test {vname}()={v} ex={ex}",
+            picked.len()
+        ));
         if v != BUN_SDK_VERSION_CODE || ex {
             return Outcome::Failed("bun.e self-test failed".into());
         }
+        *BUN_E_APPLIED.lock().unwrap_or_else(|p| p.into_inner()) = picked;
         Outcome::Installed
     }
 }
@@ -823,23 +989,18 @@ unsafe fn try_bun_e(env: *mut jni_sys::JNIEnv, loader: jni_sys::jobject) -> Outc
 /// 目标 3：cn.shuzilm.core.DUHelper.zZVTFJRA（数盟 SDK）
 unsafe fn try_shuzilm(env: *mut jni_sys::JNIEnv, loader: jni_sys::jobject) -> Outcome {
     unsafe {
-        let iface = &**env;
-        let api = &iface.v1_2;
         let mut refs = LocalRefs { env, refs: Vec::with_capacity(8) };
         let cls = refs.keep(load_via_loader(env, loader, SHUZILM_DUHELPER_CLASS));
-        if cls.is_null() || clear_exception(env) {
+        let ex = clear_exception(env);
+        if cls.is_null() || ex {
             return Outcome::ClassMissing;
         }
-        let mut methods = [jni_sys::JNINativeMethod {
-            name: c"zZVTFJRA".as_ptr() as *mut c_char,
-            signature: c"(Landroid/content/Context;Ljava/lang/String;)Ljava/lang/String;".as_ptr() as *mut c_char,
-            fnPtr: spoof_shuzilm_oaid as *mut c_void,
-        }];
-        let rc = (api.RegisterNatives)(env, cls, methods.as_mut_ptr(), methods.len() as jni_sys::jint);
-        if rc != 0 || clear_exception(env) {
-            return Outcome::Failed(format!("DUHelper RegisterNatives rc={rc}"));
+        let picked = register_present(env, cls, du_specs());
+        if picked.is_empty() {
+            return Outcome::Unsupported("DUHelper: no zZVTFJRA".into());
         }
         alog("DUHelper.zZVTFJRA hooked");
+        *DU_APPLIED.lock().unwrap_or_else(|p| p.into_inner()) = picked;
         Outcome::Installed
     }
 }
@@ -881,100 +1042,30 @@ unsafe fn force_shuzilm_ready(env: *mut jni_sys::JNIEnv, loader: jni_sys::jobjec
 /// 3c) 静默重挂三套 OAID 钩子（只 RegisterNatives，不自检不打日志）。
 /// 第三方 SDK 的 .so 往往是稍后才 System.loadLibrary 的——JNI_OnLoad 里再 RegisterNatives
 /// 会把我们先前挂的绑定覆盖回原版（数盟 libdu.so 就是在 System.loadLibrary("du") 时注册的），
-/// 所以轮询里要反复重挂，把绑定抢回来。
+/// 所以轮询里要反复重挂，把绑定抢回来。只用第一次探测确认过的可用方法表，不再写死整包。
 unsafe fn reapply_hooks_quiet(env: *mut jni_sys::JNIEnv, loader: jni_sys::jobject) {
     unsafe {
-        let iface = &**env;
-        let api = &iface.v1_2;
         let mut refs = LocalRefs { env, refs: Vec::with_capacity(12) };
 
         let idm = refs.keep(load_via_loader_quiet(env, loader, IDM_CLASS));
-        if !idm.is_null() && !clear_exception(env) {
-            let mut methods = [
-                jni_sys::JNINativeMethod {
-                    name: c"isSupported".as_ptr() as *mut c_char,
-                    signature: c"()Z".as_ptr() as *mut c_char,
-                    fnPtr: spoof_is_supported as *mut c_void,
-                },
-                jni_sys::JNINativeMethod {
-                    name: c"getOAID".as_ptr() as *mut c_char,
-                    signature: c"(Landroid/content/Context;)Ljava/lang/String;".as_ptr() as *mut c_char,
-                    fnPtr: spoof_get_oaid as *mut c_void,
-                },
-                jni_sys::JNINativeMethod {
-                    name: c"getVAID".as_ptr() as *mut c_char,
-                    signature: c"(Landroid/content/Context;)Ljava/lang/String;".as_ptr() as *mut c_char,
-                    fnPtr: spoof_get_vaid as *mut c_void,
-                },
-                jni_sys::JNINativeMethod {
-                    name: c"getAAID".as_ptr() as *mut c_char,
-                    signature: c"(Landroid/content/Context;)Ljava/lang/String;".as_ptr() as *mut c_char,
-                    fnPtr: spoof_get_aaid as *mut c_void,
-                },
-                jni_sys::JNINativeMethod {
-                    name: c"getUDID".as_ptr() as *mut c_char,
-                    signature: c"(Landroid/content/Context;)Ljava/lang/String;".as_ptr() as *mut c_char,
-                    fnPtr: spoof_get_udid as *mut c_void,
-                },
-            ];
-            (api.RegisterNatives)(env, idm, methods.as_mut_ptr(), methods.len() as jni_sys::jint);
-            clear_exception(env);
+        let ex = clear_exception(env);
+        if !idm.is_null() && !ex {
+            let specs = IDM_APPLIED.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            register_confirmed(env, idm, &specs);
         }
 
         let bun = refs.keep(load_via_loader_quiet(env, loader, BUN_E_CLASS));
-        if !bun.is_null() && !clear_exception(env) {
-            let mut methods = [
-                jni_sys::JNINativeMethod {
-                    name: c"b".as_ptr() as *mut c_char,
-                    signature: c"()I".as_ptr() as *mut c_char,
-                    fnPtr: spoof_e_version_code as *mut c_void,
-                },
-                jni_sys::JNINativeMethod {
-                    name: c"a".as_ptr() as *mut c_char,
-                    signature: c"()Ljava/lang/String;".as_ptr() as *mut c_char,
-                    fnPtr: spoof_e_version_name as *mut c_void,
-                },
-                jni_sys::JNINativeMethod {
-                    name: c"a".as_ptr() as *mut c_char,
-                    signature: c"(Landroid/content/Context;Ljava/lang/String;)Z".as_ptr() as *mut c_char,
-                    fnPtr: spoof_e_init_cert as *mut c_void,
-                },
-                jni_sys::JNINativeMethod {
-                    name: c"a".as_ptr() as *mut c_char,
-                    signature: c"(Landroid/content/Context;Lcom/bun/miitmdid/interfaces/IPermissionCallbackListener;)V".as_ptr()
-                        as *mut c_char,
-                    fnPtr: spoof_e_request_perm as *mut c_void,
-                },
-                jni_sys::JNINativeMethod {
-                    name: c"a".as_ptr() as *mut c_char,
-                    signature: c"(Landroid/content/Context;Lcom/bun/miitmdid/interfaces/IIdentifierListener;)I".as_ptr()
-                        as *mut c_char,
-                    fnPtr: spoof_e_init_sdk as *mut c_void,
-                },
-                jni_sys::JNINativeMethod {
-                    name: c"a".as_ptr() as *mut c_char,
-                    signature: c"(ILcom/bun/miitmdid/interfaces/IdSupplier;)I".as_ptr() as *mut c_char,
-                    fnPtr: spoof_e_supplier_flag as *mut c_void,
-                },
-                jni_sys::JNINativeMethod {
-                    name: c"a".as_ptr() as *mut c_char,
-                    signature: c"(ZZZ)V".as_ptr() as *mut c_char,
-                    fnPtr: spoof_e_set_cfg as *mut c_void,
-                },
-            ];
-            (api.RegisterNatives)(env, bun, methods.as_mut_ptr(), methods.len() as jni_sys::jint);
-            clear_exception(env);
+        let ex = clear_exception(env);
+        if !bun.is_null() && !ex {
+            let specs = BUN_E_APPLIED.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            register_confirmed(env, bun, &specs);
         }
 
         let du = refs.keep(load_via_loader_quiet(env, loader, SHUZILM_DUHELPER_CLASS));
-        if !du.is_null() && !clear_exception(env) {
-            let mut methods = [jni_sys::JNINativeMethod {
-                name: c"zZVTFJRA".as_ptr() as *mut c_char,
-                signature: c"(Landroid/content/Context;Ljava/lang/String;)Ljava/lang/String;".as_ptr() as *mut c_char,
-                fnPtr: spoof_shuzilm_oaid as *mut c_void,
-            }];
-            (api.RegisterNatives)(env, du, methods.as_mut_ptr(), methods.len() as jni_sys::jint);
-            clear_exception(env);
+        let ex = clear_exception(env);
+        if !du.is_null() && !ex {
+            let specs = DU_APPLIED.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            register_confirmed(env, du, &specs);
         }
     }
 }
@@ -1377,6 +1468,10 @@ fn poll_thread(vm: *mut jni_sys::JavaVM) {
                 }
                 Outcome::ClassMissing => {
                     alog(&format!("class missing, skip: {}", names[i]));
+                    pending[i] = false;
+                }
+                Outcome::Unsupported(e) => {
+                    alog(&format!("unsupported version, skip: {} ({e})", names[i]));
                     pending[i] = false;
                 }
                 Outcome::Wait(_) => {}
