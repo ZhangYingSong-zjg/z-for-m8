@@ -77,8 +77,13 @@ const CAP_NOT_BANDWIDTH_CONSTRAINED: i64 = 1 << 37;
 
 const TELEPHONY_DATA_CONNECTED: i32 = 2;
 const TELEPHONY_SIM_STATE_READY: i32 = 5;
+const TELEPHONY_SIM_STATE_ABSENT: i32 = 1;
 const TELEPHONY_PHONE_TYPE_GSM: i32 = 1;
 const TELEPHONY_NETWORK_COUNTRY_ISO: &str = "cn";
+/// RIL 无线技术：NR=20，LTE=14（注意 TelephonyManager.NETWORK_TYPE_* 是 20/13，两者不同）。
+const RIL_RADIO_TECH_LTE: i32 = 14;
+const RIL_RADIO_TECH_NR: i32 = 20;
+const CELL_CONNECTION_PRIMARY_SERVING: i32 = 1;
 const WIFI_STATE_DISABLED: i32 = 1;
 const ACTIVE_SUB_ID: i32 = 1;
 const PHONE_ID: i32 = 0;
@@ -146,15 +151,26 @@ enum MethodAction {
     TelephonyDataState,
     TelephonyNetworkType,
     TelephonySimState,
+    TelephonySimStateForSlot,
     TelephonyPhoneType,
     TelephonyCountryIso,
     TelephonyDataEnabled,
     TelephonyHasIcc,
+    TelephonyHasIccForSlot,
+    TelephonyCarrierId,
+    TelephonyCarrierName,
+    TelephonyServiceState,
+    TelephonySignalStrength,
+    TelephonyAllCellInfo,
+    TelephonyCellLocation,
     SubDefaultId,
     SubPhoneId,
     SubSlotIndex,
     SubActiveCount,
     SubActiveIdList,
+    SubActiveInfoList,
+    SubActiveInfoSingle,
+    SubActiveInfoSlot,
     DeviceSerial,
     Imei,
     BluetoothAddress,
@@ -258,6 +274,8 @@ unsafe extern "C" fn hooked_transact_native(
     let mut action = MethodAction::None;
     let mut content_call_kind = ContentCallKind::None;
     let mut battery_prop_id: i32 = -1;
+    // 部分 Telephony/ISub 事务的第一个 int 参数（slot 下标）。
+    let mut call_arg_int: i32 = SLOT_INDEX;
 
     if n < 80 {
         diag(&format!("call#{n} code={code} flags={flags}"));
@@ -312,6 +330,25 @@ unsafe extern "C" fn hooked_transact_native(
                 if battery_prop_id < 0 {
                     return Ok(());
                 }
+            } else if matches!(
+                act,
+                MethodAction::TelephonySimStateForSlot | MethodAction::TelephonyHasIccForSlot
+            ) {
+                let data_obj = ManuallyDrop::new(unsafe { JObject::from_raw(jenv, data) });
+                call_arg_int = read_parcel_call_int(
+                    jenv,
+                    &data_obj,
+                    "com.android.internal.telephony.ITelephony",
+                )
+                .unwrap_or(SLOT_INDEX);
+            } else if act == MethodAction::SubActiveInfoSlot {
+                let data_obj = ManuallyDrop::new(unsafe { JObject::from_raw(jenv, data) });
+                call_arg_int = read_parcel_call_int(
+                    jenv,
+                    &data_obj,
+                    "com.android.internal.telephony.ISub",
+                )
+                .unwrap_or(SLOT_INDEX);
             }
             action = act;
             Ok(())
@@ -430,6 +467,16 @@ unsafe extern "C" fn hooked_transact_native(
                         replace_int_reply(jenv, &reply_obj, TELEPHONY_SIM_STATE_READY, true);
                     }
                 }
+                MethodAction::TelephonySimStateForSlot => {
+                    if cfg.force_cellular {
+                        let state = if call_arg_int == SLOT_INDEX {
+                            TELEPHONY_SIM_STATE_READY
+                        } else {
+                            TELEPHONY_SIM_STATE_ABSENT
+                        };
+                        replace_int_reply(jenv, &reply_obj, state, true);
+                    }
+                }
                 MethodAction::TelephonyPhoneType => {
                     if cfg.force_cellular {
                         replace_int_reply(jenv, &reply_obj, TELEPHONY_PHONE_TYPE_GSM, true);
@@ -448,6 +495,42 @@ unsafe extern "C" fn hooked_transact_native(
                 MethodAction::TelephonyDataEnabled | MethodAction::TelephonyHasIcc => {
                     if cfg.force_cellular {
                         replace_int_reply(jenv, &reply_obj, 1, true);
+                    }
+                }
+                MethodAction::TelephonyHasIccForSlot => {
+                    if cfg.force_cellular {
+                        let has_icc = if call_arg_int == SLOT_INDEX { 1 } else { 0 };
+                        replace_int_reply(jenv, &reply_obj, has_icc, true);
+                    }
+                }
+                MethodAction::TelephonyCarrierId => {
+                    if cfg.force_cellular {
+                        replace_int_reply(jenv, &reply_obj, cfg.carrier.carrier_id(), true);
+                    }
+                }
+                MethodAction::TelephonyCarrierName => {
+                    if cfg.force_cellular {
+                        replace_string_reply(jenv, &reply_obj, cfg.carrier.carrier_id_name(), true);
+                    }
+                }
+                MethodAction::TelephonyServiceState => {
+                    if cfg.force_cellular {
+                        patch_service_state_reply(jenv, &reply_obj, &cfg);
+                    }
+                }
+                MethodAction::TelephonySignalStrength => {
+                    if cfg.force_cellular {
+                        patch_signal_strength_reply(jenv, &reply_obj, &cfg);
+                    }
+                }
+                MethodAction::TelephonyAllCellInfo => {
+                    if cfg.force_cellular {
+                        patch_all_cell_info_reply(jenv, &reply_obj, &cfg);
+                    }
+                }
+                MethodAction::TelephonyCellLocation => {
+                    if cfg.force_cellular {
+                        patch_cell_location_reply(jenv, &reply_obj, &cfg);
                     }
                 }
                 MethodAction::SubDefaultId => {
@@ -473,6 +556,25 @@ unsafe extern "C" fn hooked_transact_native(
                 MethodAction::SubActiveIdList => {
                     if cfg.force_cellular {
                         replace_int_array_single_reply(jenv, &reply_obj, ACTIVE_SUB_ID);
+                    }
+                }
+                MethodAction::SubActiveInfoList => {
+                    if cfg.force_cellular {
+                        patch_sub_info_list_reply(jenv, &reply_obj, &cfg);
+                    }
+                }
+                MethodAction::SubActiveInfoSingle => {
+                    if cfg.force_cellular {
+                        patch_sub_info_single_reply(jenv, &reply_obj, &cfg);
+                    }
+                }
+                MethodAction::SubActiveInfoSlot => {
+                    if cfg.force_cellular {
+                        if call_arg_int == SLOT_INDEX {
+                            patch_sub_info_single_reply(jenv, &reply_obj, &cfg);
+                        } else {
+                            write_null_typed_object_reply(jenv, &reply_obj);
+                        }
                     }
                 }
                 MethodAction::DeviceSerial => {
@@ -775,6 +877,32 @@ fn fallback_tx_name(
                 "hasIccCardUsingSlotIndex",
             ),
             (jni_str!("TRANSACTION_hasIccCard"), "hasIccCard"),
+            (
+                jni_str!("TRANSACTION_getSubscriptionCarrierId"),
+                "getSubscriptionCarrierId",
+            ),
+            (
+                jni_str!("TRANSACTION_getSubscriptionCarrierName"),
+                "getSubscriptionCarrierName",
+            ),
+            (
+                jni_str!("TRANSACTION_getSubscriptionSpecificCarrierId"),
+                "getSubscriptionSpecificCarrierId",
+            ),
+            (
+                jni_str!("TRANSACTION_getSubscriptionSpecificCarrierName"),
+                "getSubscriptionSpecificCarrierName",
+            ),
+            (
+                jni_str!("TRANSACTION_getServiceStateForSlot"),
+                "getServiceStateForSlot",
+            ),
+            (
+                jni_str!("TRANSACTION_getSignalStrength"),
+                "getSignalStrength",
+            ),
+            (jni_str!("TRANSACTION_getAllCellInfo"), "getAllCellInfo"),
+            (jni_str!("TRANSACTION_getCellLocation"), "getCellLocation"),
         ],
         ServiceKind::Subscription => &[
             (jni_str!("TRANSACTION_getDefaultSubId"), "getDefaultSubId"),
@@ -817,6 +945,18 @@ fn fallback_tx_name(
             (
                 jni_str!("TRANSACTION_getActiveSubInfoCountMax"),
                 "getActiveSubInfoCountMax",
+            ),
+            (
+                jni_str!("TRANSACTION_getActiveSubscriptionInfoList"),
+                "getActiveSubscriptionInfoList",
+            ),
+            (
+                jni_str!("TRANSACTION_getActiveSubscriptionInfo"),
+                "getActiveSubscriptionInfo",
+            ),
+            (
+                jni_str!("TRANSACTION_getActiveSubscriptionInfoForSimSlotIndex"),
+                "getActiveSubscriptionInfoForSimSlotIndex",
             ),
         ],
         ServiceKind::Bluetooth => &[(jni_str!("TRANSACTION_getAddress"), "getAddress")],
@@ -1056,6 +1196,9 @@ fn resolve_action(
         {
             MethodAction::TelephonyNetworkType
         }
+        (ServiceKind::Telephony, "getSimStateForSlotIndex") if cfg.force_cellular => {
+            MethodAction::TelephonySimStateForSlot
+        }
         (ServiceKind::Telephony, name) if cfg.force_cellular && name.starts_with("getSimState") => {
             MethodAction::TelephonySimState
         }
@@ -1075,8 +1218,31 @@ fn resolve_action(
         {
             MethodAction::TelephonyDataEnabled
         }
+        (ServiceKind::Telephony, "hasIccCardUsingSlotIndex") if cfg.force_cellular => {
+            MethodAction::TelephonyHasIccForSlot
+        }
         (ServiceKind::Telephony, name) if cfg.force_cellular && name.starts_with("hasIccCard") => {
             MethodAction::TelephonyHasIcc
+        }
+        (
+            ServiceKind::Telephony,
+            "getSubscriptionCarrierId" | "getSubscriptionSpecificCarrierId",
+        ) if cfg.force_cellular => MethodAction::TelephonyCarrierId,
+        (
+            ServiceKind::Telephony,
+            "getSubscriptionCarrierName" | "getSubscriptionSpecificCarrierName",
+        ) if cfg.force_cellular => MethodAction::TelephonyCarrierName,
+        (ServiceKind::Telephony, "getServiceStateForSlot") if cfg.force_cellular => {
+            MethodAction::TelephonyServiceState
+        }
+        (ServiceKind::Telephony, "getSignalStrength") if cfg.force_cellular => {
+            MethodAction::TelephonySignalStrength
+        }
+        (ServiceKind::Telephony, "getAllCellInfo") if cfg.force_cellular => {
+            MethodAction::TelephonyAllCellInfo
+        }
+        (ServiceKind::Telephony, "getCellLocation") if cfg.force_cellular => {
+            MethodAction::TelephonyCellLocation
         }
         (
             ServiceKind::Subscription,
@@ -1097,6 +1263,17 @@ fn resolve_action(
             "getActiveSubInfoCount" | "getActiveSubInfoCountMax",
         ) => MethodAction::SubActiveCount,
         (ServiceKind::Subscription, "getActiveSubIdList") => MethodAction::SubActiveIdList,
+        (ServiceKind::Subscription, "getActiveSubscriptionInfoList") if cfg.force_cellular => {
+            MethodAction::SubActiveInfoList
+        }
+        (ServiceKind::Subscription, "getActiveSubscriptionInfo") if cfg.force_cellular => {
+            MethodAction::SubActiveInfoSingle
+        }
+        (ServiceKind::Subscription, "getActiveSubscriptionInfoForSimSlotIndex")
+            if cfg.force_cellular =>
+        {
+            MethodAction::SubActiveInfoSlot
+        }
         (ServiceKind::Bluetooth, "getAddress") => MethodAction::BluetoothAddress,
         _ => MethodAction::None,
     };
@@ -2490,6 +2667,658 @@ fn patch_all_network_info_reply(jenv: &mut Env, reply: &JObject, cfg: &BinderCon
     );
     jenv.exception_clear();
     reset_reply_cursor(jenv, reply);
+}
+
+// ===================== SIM「有卡」全套伪装（ServiceState / 信号 / 基站 / 运营商ID / 订阅信息） =====================
+
+/// 由 force_cellular 的 mobile_network + carrier 推出的整套假 SIM 档案。
+struct SimProfile {
+    is_5g: bool,
+    alpha: &'static str,
+    numeric: &'static str,
+    mcc: &'static str,
+    mnc: &'static str,
+    carrier_id: i32,
+    iccid: &'static str,
+    ril_tech: i32,
+    pci: i32,
+    tac: i32,
+    arfcn: i32,
+    band: i32,
+    bandwidth_khz: i32,
+    nci: i64,
+    ci: i32,
+}
+
+impl SimProfile {
+    fn from_cfg(cfg: &BinderConfig) -> Self {
+        let is_5g = cfg.mobile_network.is_5g();
+        Self {
+            is_5g,
+            alpha: cfg.carrier.name_cn(),
+            numeric: cfg.carrier.numeric(),
+            mcc: cfg.carrier.mcc(),
+            mnc: cfg.carrier.mnc(),
+            carrier_id: cfg.carrier.carrier_id(),
+            iccid: cfg.carrier.iccid(),
+            ril_tech: if is_5g { RIL_RADIO_TECH_NR } else { RIL_RADIO_TECH_LTE },
+            // 5G：n78 / 3409MHz / PCI 397；4G：B3 / 1850MHz / PCI 231；TAC 统一 40128。
+            pci: if is_5g { 397 } else { 231 },
+            tac: 40128,
+            arfcn: if is_5g { 627264 } else { 1650 },
+            band: if is_5g { 78 } else { 3 },
+            bandwidth_khz: if is_5g { 100000 } else { 20000 },
+            nci: 724279611,
+            ci: 86420113,
+        }
+    }
+}
+
+fn sim_set_int(jenv: &mut Env, obj: &JObject, name: &JNIStr, value: i32) {
+    let _ = jenv.set_field(obj, name, jni_sig!("I"), JValue::Int(value));
+    jenv.exception_clear();
+}
+
+fn sim_set_bool(jenv: &mut Env, obj: &JObject, name: &JNIStr, value: bool) {
+    let _ = jenv.set_field(obj, name, jni_sig!("Z"), JValue::Bool(value));
+    jenv.exception_clear();
+}
+
+fn sim_set_obj(jenv: &mut Env, obj: &JObject, name: &JNIStr, sig: &JNIStr, value: &JObject) {
+    let _ = jenv.set_field(obj, name, sig, JValue::Object(value));
+    jenv.exception_clear();
+}
+
+/// 走反射造 int[]（jni 0.22 里没有直接 new_int_array 的封装）。
+fn sim_new_int_array<'local>(jenv: &mut Env<'local>, values: &[i32]) -> Option<JObject<'local>> {
+    let int_cls = match jenv.find_class(jni_str!("java/lang/Integer")) {
+        Ok(c) => c,
+        Err(_) => {
+            jenv.exception_clear();
+            return None;
+        }
+    };
+    let int_type = match jenv
+        .get_static_field(&int_cls, jni_str!("TYPE"), jni_sig!("Ljava/lang/Class;"))
+        .and_then(|v| v.l())
+    {
+        Ok(v) => v,
+        Err(_) => {
+            jenv.exception_clear();
+            return None;
+        }
+    };
+    let arr_cls = match jenv.find_class(jni_str!("java/lang/reflect/Array")) {
+        Ok(c) => c,
+        Err(_) => {
+            jenv.exception_clear();
+            return None;
+        }
+    };
+    let arr = match jenv
+        .call_static_method(
+            &arr_cls,
+            jni_str!("newInstance"),
+            jni_sig!("(Ljava/lang/Class;I)Ljava/lang/Object;"),
+            &[JValue::Object(&int_type), JValue::Int(values.len() as i32)],
+        )
+        .and_then(|v| v.l())
+    {
+        Ok(v) => v,
+        Err(_) => {
+            jenv.exception_clear();
+            return None;
+        }
+    };
+    for (idx, value) in values.iter().enumerate() {
+        let _ = jenv.call_static_method(
+            &arr_cls,
+            jni_str!("setInt"),
+            jni_sig!("(Ljava/lang/Object;II)V"),
+            &[
+                JValue::Object(&arr),
+                JValue::Int(idx as i32),
+                JValue::Int(*value),
+            ],
+        );
+        jenv.exception_clear();
+    }
+    Some(arr)
+}
+
+/// 造 ArrayList<Integer>（NetworkRegistrationInfo 的 availableServices 用）。
+fn sim_new_int_list<'local>(jenv: &mut Env<'local>, values: &[i32]) -> Option<JObject<'local>> {
+    let list = new_array_list(jenv)?;
+    let int_cls = match jenv.find_class(jni_str!("java/lang/Integer")) {
+        Ok(c) => c,
+        Err(_) => {
+            jenv.exception_clear();
+            return None;
+        }
+    };
+    for value in values {
+        let item = match jenv
+            .call_static_method(
+                &int_cls,
+                jni_str!("valueOf"),
+                jni_sig!("(I)Ljava/lang/Integer;"),
+                &[JValue::Int(*value)],
+            )
+            .and_then(|v| v.l())
+        {
+            Ok(v) => v,
+            Err(_) => {
+                jenv.exception_clear();
+                return None;
+            }
+        };
+        array_list_add(jenv, &list, &item);
+    }
+    Some(list)
+}
+
+/// Class.forName(cls) + Array.newInstance(..., 0) 造空数组（UiccAccessRule[] 用）。
+fn sim_new_empty_array<'local>(jenv: &mut Env<'local>, class_name: &str) -> Option<JObject<'local>> {
+    let cls_name = match jenv.new_string(class_name) {
+        Ok(s) => s,
+        Err(_) => {
+            jenv.exception_clear();
+            return None;
+        }
+    };
+    let class_cls = match jenv.find_class(jni_str!("java/lang/Class")) {
+        Ok(c) => c,
+        Err(_) => {
+            jenv.exception_clear();
+            return None;
+        }
+    };
+    let elem = match jenv
+        .call_static_method(
+            &class_cls,
+            jni_str!("forName"),
+            jni_sig!("(Ljava/lang/String;)Ljava/lang/Class;"),
+            &[JValue::Object(&cls_name)],
+        )
+        .and_then(|v| v.l())
+    {
+        Ok(v) => v,
+        Err(_) => {
+            jenv.exception_clear();
+            return None;
+        }
+    };
+    let arr_cls = match jenv.find_class(jni_str!("java/lang/reflect/Array")) {
+        Ok(c) => c,
+        Err(_) => {
+            jenv.exception_clear();
+            return None;
+        }
+    };
+    match jenv
+        .call_static_method(
+            &arr_cls,
+            jni_str!("newInstance"),
+            jni_sig!("(Ljava/lang/Class;I)Ljava/lang/Object;"),
+            &[JValue::Object(&elem), JValue::Int(0)],
+        )
+        .and_then(|v| v.l())
+    {
+        Ok(v) => Some(v),
+        Err(_) => {
+            jenv.exception_clear();
+            None
+        }
+    }
+}
+
+/// 假小区身份：5G 用 CellIdentityNr（n78），4G 用 CellIdentityLte（B3）。
+fn sim_new_cell_identity<'local>(jenv: &mut Env<'local>, cfg: &BinderConfig) -> Option<JObject<'local>> {
+    let profile = SimProfile::from_cfg(cfg);
+    let mcc = jenv.new_string(profile.mcc).ok()?;
+    let mnc = jenv.new_string(profile.mnc).ok()?;
+    let alpha_long = jenv.new_string(profile.alpha).ok()?;
+    let alpha_short = jenv.new_string(profile.alpha).ok()?;
+    let additional_plmns = new_array_list(jenv)?;
+    let bands = sim_new_int_array(jenv, &[profile.band])?;
+    if profile.is_5g {
+        let cls = jenv.find_class(jni_str!("android/telephony/CellIdentityNr")).ok()?;
+        jenv.new_object(
+            &cls,
+            jni_sig!("(III[ILjava/lang/String;Ljava/lang/String;JLjava/lang/String;Ljava/lang/String;Ljava/util/Collection;)V"),
+            &[
+                JValue::Int(profile.pci),
+                JValue::Int(profile.tac),
+                JValue::Int(profile.arfcn),
+                JValue::Object(&bands),
+                JValue::Object(&mcc),
+                JValue::Object(&mnc),
+                JValue::Long(profile.nci),
+                JValue::Object(&alpha_long),
+                JValue::Object(&alpha_short),
+                JValue::Object(&additional_plmns),
+            ],
+        )
+        .ok()
+    } else {
+        let cls = jenv.find_class(jni_str!("android/telephony/CellIdentityLte")).ok()?;
+        let null_obj = JObject::null();
+        jenv.new_object(
+            &cls,
+            jni_sig!("(IIII[IILjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/util/Collection;Landroid/telephony/ClosedSubscriberGroupInfo;)V"),
+            &[
+                JValue::Int(profile.ci),
+                JValue::Int(profile.pci),
+                JValue::Int(profile.tac),
+                JValue::Int(profile.arfcn),
+                JValue::Object(&bands),
+                JValue::Int(profile.bandwidth_khz),
+                JValue::Object(&mcc),
+                JValue::Object(&mnc),
+                JValue::Object(&alpha_long),
+                JValue::Object(&alpha_short),
+                JValue::Object(&additional_plmns),
+                JValue::Object(&null_obj),
+            ],
+        )
+        .ok()
+    }
+}
+
+fn sim_new_signal_strength_nr<'local>(jenv: &mut Env<'local>) -> Option<JObject<'local>> {
+    let cls = jenv.find_class(jni_str!("android/telephony/CellSignalStrengthNr")).ok()?;
+    jenv.new_object(
+        &cls,
+        jni_sig!("(IIIIII)V"),
+        &[
+            JValue::Int(-84), // csiRsrp
+            JValue::Int(-11), // csiRsrq
+            JValue::Int(14),  // csiSinr
+            JValue::Int(-78), // ssRsrp → level 3
+            JValue::Int(-10), // ssRsrq
+            JValue::Int(18),  // ssSinr
+        ],
+    )
+    .ok()
+}
+
+fn sim_new_signal_strength_lte<'local>(jenv: &mut Env<'local>) -> Option<JObject<'local>> {
+    let cls = jenv.find_class(jni_str!("android/telephony/CellSignalStrengthLte")).ok()?;
+    jenv.new_object(
+        &cls,
+        jni_sig!("(IIIIIII)V"),
+        &[
+            JValue::Int(-75),      // rssi
+            JValue::Int(-88),      // rsrp
+            JValue::Int(-10),      // rsrq
+            JValue::Int(14),       // rssnr
+            JValue::Int(i32::MAX), // cqiTableIndex（不可用）
+            JValue::Int(12),       // cqi
+            JValue::Int(1),        // timingAdvance
+        ],
+    )
+    .ok()
+}
+
+fn sim_build_service_state<'local>(
+    jenv: &mut Env<'local>,
+    cfg: &BinderConfig,
+) -> Option<JObject<'local>> {
+    let profile = SimProfile::from_cfg(cfg);
+    let alpha = jenv.new_string(profile.alpha).ok()?;
+    let alpha_short = jenv.new_string(profile.alpha).ok()?;
+    let numeric = jenv.new_string(profile.numeric).ok()?;
+    let ss_cls = jenv.find_class(jni_str!("android/telephony/ServiceState")).ok()?;
+    let ss = jenv.new_object(&ss_cls, jni_sig!("()V"), &[]).ok()?;
+
+    sim_set_int(jenv, &ss, jni_str!("mVoiceRegState"), 0);
+    sim_set_int(jenv, &ss, jni_str!("mDataRegState"), 0);
+    sim_set_obj(
+        jenv,
+        &ss,
+        jni_str!("mOperatorAlphaLong"),
+        jni_sig!("Ljava/lang/String;"),
+        &alpha,
+    );
+    sim_set_obj(
+        jenv,
+        &ss,
+        jni_str!("mOperatorAlphaShort"),
+        jni_sig!("Ljava/lang/String;"),
+        &alpha_short,
+    );
+    sim_set_obj(
+        jenv,
+        &ss,
+        jni_str!("mOperatorNumeric"),
+        jni_sig!("Ljava/lang/String;"),
+        &numeric,
+    );
+    sim_set_int(jenv, &ss, jni_str!("mChannelNumber"), profile.arfcn);
+    let bandwidths = sim_new_int_array(jenv, &[profile.bandwidth_khz])?;
+    sim_set_obj(
+        jenv,
+        &ss,
+        jni_str!("mCellBandwidths"),
+        jni_sig!("[I"),
+        &bandwidths,
+    );
+    sim_set_int(
+        jenv,
+        &ss,
+        jni_str!("mNrFrequencyRange"),
+        if profile.is_5g { 1 } else { 0 },
+    );
+    sim_set_int(jenv, &ss, jni_str!("mArfcnRsrpBoost"), 0);
+    sim_set_bool(jenv, &ss, jni_str!("mIsEmergencyOnly"), false);
+
+    let cell = sim_new_cell_identity(jenv, cfg)?;
+
+    let nri_cls = jenv
+        .find_class(jni_str!("android/telephony/NetworkRegistrationInfo"))
+        .ok()?;
+
+    // SERVICE_TYPE_VOICE=1；SERVICE_TYPE_DATA=2 / SMS=3 / VIDEO=4
+    let voice_services = sim_new_int_list(jenv, &[1])?;
+    let data_services = sim_new_int_list(jenv, &[2, 3, 4])?;
+
+    let voice_nri = jenv
+        .new_object(
+            &nri_cls,
+            jni_sig!("(IIIIIZLjava/util/List;Landroid/telephony/CellIdentity;Ljava/lang/String;ZIII)V"),
+            &[
+                JValue::Int(1), // DOMAIN_CS
+                JValue::Int(1), // TRANSPORT_WWAN
+                JValue::Int(1), // REGISTRATION_STATE_HOME
+                JValue::Int(profile.ril_tech),
+                JValue::Int(0), // rejectCause
+                JValue::Bool(false),
+                JValue::Object(&voice_services),
+                JValue::Object(&cell),
+                JValue::Object(&numeric),
+                JValue::Bool(false), // cssSupported
+                JValue::Int(0),      // roamingIndicator
+                JValue::Int(0),      // systemIsInPrl
+                JValue::Int(0),      // defaultRoamingIndicator
+            ],
+        )
+        .ok()?;
+
+    let null_obj = JObject::null();
+    let data_nri = jenv
+        .new_object(
+            &nri_cls,
+            jni_sig!("(IIIIIZLjava/util/List;Landroid/telephony/CellIdentity;Ljava/lang/String;IZZZLandroid/telephony/VopsSupportInfo;)V"),
+            &[
+                JValue::Int(2), // DOMAIN_PS
+                JValue::Int(1),
+                JValue::Int(1),
+                JValue::Int(profile.ril_tech),
+                JValue::Int(0),
+                JValue::Bool(false),
+                JValue::Object(&data_services),
+                JValue::Object(&cell),
+                JValue::Object(&numeric),
+                JValue::Int(20),             // maxDataCalls
+                JValue::Bool(false),         // dcNrRestricted
+                JValue::Bool(profile.is_5g), // nrAvailable
+                JValue::Bool(profile.is_5g), // enDcAvailable
+                JValue::Object(&null_obj),   // vopsSupportInfo
+            ],
+        )
+        .ok()?;
+
+    let list = jenv
+        .get_field(
+            &ss,
+            jni_str!("mNetworkRegistrationInfos"),
+            jni_sig!("Ljava/util/List;"),
+        )
+        .and_then(|v| v.l())
+        .ok()?;
+    if list.is_null() {
+        return None;
+    }
+    array_list_add(jenv, &list, &voice_nri);
+    array_list_add(jenv, &list, &data_nri);
+
+    Some(ss)
+}
+
+fn sim_build_signal_strength<'local>(
+    jenv: &mut Env<'local>,
+    cfg: &BinderConfig,
+) -> Option<JObject<'local>> {
+    let profile = SimProfile::from_cfg(cfg);
+    let cls = jenv.find_class(jni_str!("android/telephony/SignalStrength")).ok()?;
+    let ss = jenv.new_object(&cls, jni_sig!("()V"), &[]).ok()?;
+    if profile.is_5g {
+        let nr = sim_new_signal_strength_nr(jenv)?;
+        sim_set_obj(
+            jenv,
+            &ss,
+            jni_str!("mNr"),
+            jni_sig!("Landroid/telephony/CellSignalStrengthNr;"),
+            &nr,
+        );
+    } else {
+        let lte = sim_new_signal_strength_lte(jenv)?;
+        sim_set_obj(
+            jenv,
+            &ss,
+            jni_str!("mLte"),
+            jni_sig!("Landroid/telephony/CellSignalStrengthLte;"),
+            &lte,
+        );
+    }
+    Some(ss)
+}
+
+fn sim_build_cell_info<'local>(
+    jenv: &mut Env<'local>,
+    cfg: &BinderConfig,
+) -> Option<JObject<'local>> {
+    let profile = SimProfile::from_cfg(cfg);
+    let cell = sim_new_cell_identity(jenv, cfg)?;
+    let clock_cls = jenv.find_class(jni_str!("android/os/SystemClock")).ok()?;
+    let timestamp = jenv
+        .call_static_method(
+            &clock_cls,
+            jni_str!("elapsedRealtimeNanos"),
+            jni_sig!("()J"),
+            &[],
+        )
+        .and_then(|v| v.j())
+        .unwrap_or(0);
+    jenv.exception_clear();
+    if profile.is_5g {
+        let sig = sim_new_signal_strength_nr(jenv)?;
+        let cls = jenv.find_class(jni_str!("android/telephony/CellInfoNr")).ok()?;
+        jenv.new_object(
+            &cls,
+            jni_sig!("(IZJLandroid/telephony/CellIdentityNr;Landroid/telephony/CellSignalStrengthNr;)V"),
+            &[
+                JValue::Int(CELL_CONNECTION_PRIMARY_SERVING),
+                JValue::Bool(true),
+                JValue::Long(timestamp),
+                JValue::Object(&cell),
+                JValue::Object(&sig),
+            ],
+        )
+        .ok()
+    } else {
+        let sig = sim_new_signal_strength_lte(jenv)?;
+        let cfg_cls = jenv.find_class(jni_str!("android/telephony/CellConfigLte")).ok()?;
+        let cell_cfg = jenv.new_object(&cfg_cls, jni_sig!("()V"), &[]).ok()?;
+        let cls = jenv.find_class(jni_str!("android/telephony/CellInfoLte")).ok()?;
+        jenv.new_object(
+            &cls,
+            jni_sig!("(IZJLandroid/telephony/CellIdentityLte;Landroid/telephony/CellSignalStrengthLte;Landroid/telephony/CellConfigLte;)V"),
+            &[
+                JValue::Int(CELL_CONNECTION_PRIMARY_SERVING),
+                JValue::Bool(true),
+                JValue::Long(timestamp),
+                JValue::Object(&cell),
+                JValue::Object(&sig),
+                JValue::Object(&cell_cfg),
+            ],
+        )
+        .ok()
+    }
+}
+
+fn sim_new_subscription_info<'local>(
+    jenv: &mut Env<'local>,
+    cfg: &BinderConfig,
+) -> Option<JObject<'local>> {
+    let profile = SimProfile::from_cfg(cfg);
+    let cls = jenv.find_class(jni_str!("android/telephony/SubscriptionInfo")).ok()?;
+    let icc = jenv.new_string(profile.iccid).ok()?;
+    let display = jenv.new_string(profile.alpha).ok()?;
+    let carrier = jenv.new_string(profile.alpha).ok()?;
+    let empty = jenv.new_string("").ok()?;
+    let mcc = jenv.new_string(profile.mcc).ok()?;
+    let mnc = jenv.new_string(profile.mnc).ok()?;
+    let iso = jenv.new_string("cn").ok()?;
+    let rules = sim_new_empty_array(jenv, "android.telephony.UiccAccessRule")?;
+    let null_obj = JObject::null();
+    jenv.new_object(
+        &cls,
+        jni_sig!("(ILjava/lang/String;ILjava/lang/CharSequence;Ljava/lang/CharSequence;IILjava/lang/String;ILandroid/graphics/Bitmap;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Z[Landroid/telephony/UiccAccessRule;Ljava/lang/String;IZLjava/lang/String;ZIIILjava/lang/String;[Landroid/telephony/UiccAccessRule;ZI)V"),
+        &[
+            JValue::Int(ACTIVE_SUB_ID),      // subscriptionId
+            JValue::Object(&icc),            // iccId
+            JValue::Int(SLOT_INDEX),         // simSlotIndex
+            JValue::Object(&display),        // displayName
+            JValue::Object(&carrier),        // carrierName
+            JValue::Int(1),                  // displayNameSource: NAME_SOURCE_SIM_SPN
+            JValue::Int(0),                  // iconTint
+            JValue::Object(&empty),          // number
+            JValue::Int(0),                  // dataRoaming
+            JValue::Object(&null_obj),       // iconBitmap
+            JValue::Object(&mcc),            // mcc
+            JValue::Object(&mnc),            // mnc
+            JValue::Object(&iso),            // countryIso
+            JValue::Bool(false),             // isEmbedded
+            JValue::Object(&rules),          // accessRules
+            JValue::Object(&empty),          // cardString
+            JValue::Int(1),                  // cardId
+            JValue::Bool(false),             // isOpportunistic
+            JValue::Object(&null_obj),       // groupUuid
+            JValue::Bool(false),             // isGroupDisabled
+            JValue::Int(profile.carrier_id), // carrierId
+            JValue::Int(0),                  // profileClass
+            JValue::Int(0),                  // type
+            JValue::Object(&null_obj),       // groupOwner
+            JValue::Object(&null_obj),       // carrierConfigAccessRules
+            JValue::Bool(true),              // areUiccApplicationsEnabled
+            JValue::Int(0),                  // portIndex
+        ],
+    )
+    .ok()
+}
+
+fn write_typed_object_reply(jenv: &mut Env, reply: &JObject, obj: &JObject) {
+    clear_and_write_no_exception(jenv, reply);
+    let _ = jenv.call_method(
+        reply,
+        jni_str!("writeTypedObject"),
+        jni_sig!("(Landroid/os/Parcelable;I)V"),
+        &[JValue::Object(obj), JValue::Int(0)],
+    );
+    jenv.exception_clear();
+    reset_reply_cursor(jenv, reply);
+}
+
+fn write_null_typed_object_reply(jenv: &mut Env, reply: &JObject) {
+    let null_obj = JObject::null();
+    clear_and_write_no_exception(jenv, reply);
+    let _ = jenv.call_method(
+        reply,
+        jni_str!("writeTypedObject"),
+        jni_sig!("(Landroid/os/Parcelable;I)V"),
+        &[JValue::Object(&null_obj), JValue::Int(0)],
+    );
+    jenv.exception_clear();
+    reset_reply_cursor(jenv, reply);
+}
+
+fn write_typed_list_reply(jenv: &mut Env, reply: &JObject, list: &JObject) {
+    clear_and_write_no_exception(jenv, reply);
+    let _ = jenv.call_method(
+        reply,
+        jni_str!("writeTypedList"),
+        jni_sig!("(Ljava/util/List;)V"),
+        &[JValue::Object(list)],
+    );
+    jenv.exception_clear();
+    reset_reply_cursor(jenv, reply);
+}
+
+fn patch_service_state_reply(jenv: &mut Env, reply: &JObject, cfg: &BinderConfig) {
+    match sim_build_service_state(jenv, cfg) {
+        Some(ss) => write_typed_object_reply(jenv, reply, &ss),
+        None => {
+            jenv.exception_clear();
+            reset_reply_cursor(jenv, reply);
+        }
+    }
+}
+
+fn patch_signal_strength_reply(jenv: &mut Env, reply: &JObject, cfg: &BinderConfig) {
+    match sim_build_signal_strength(jenv, cfg) {
+        Some(ss) => write_typed_object_reply(jenv, reply, &ss),
+        None => {
+            jenv.exception_clear();
+            reset_reply_cursor(jenv, reply);
+        }
+    }
+}
+
+fn patch_all_cell_info_reply(jenv: &mut Env, reply: &JObject, cfg: &BinderConfig) {
+    let Some(info) = sim_build_cell_info(jenv, cfg) else {
+        jenv.exception_clear();
+        reset_reply_cursor(jenv, reply);
+        return;
+    };
+    let Some(list) = new_array_list(jenv) else {
+        reset_reply_cursor(jenv, reply);
+        return;
+    };
+    array_list_add(jenv, &list, &info);
+    write_typed_list_reply(jenv, reply, &list);
+}
+
+fn patch_cell_location_reply(jenv: &mut Env, reply: &JObject, cfg: &BinderConfig) {
+    let Some(cell) = sim_new_cell_identity(jenv, cfg) else {
+        jenv.exception_clear();
+        reset_reply_cursor(jenv, reply);
+        return;
+    };
+    write_typed_object_reply(jenv, reply, &cell);
+}
+
+fn patch_sub_info_list_reply(jenv: &mut Env, reply: &JObject, cfg: &BinderConfig) {
+    let Some(info) = sim_new_subscription_info(jenv, cfg) else {
+        jenv.exception_clear();
+        reset_reply_cursor(jenv, reply);
+        return;
+    };
+    let Some(list) = new_array_list(jenv) else {
+        reset_reply_cursor(jenv, reply);
+        return;
+    };
+    array_list_add(jenv, &list, &info);
+    write_typed_list_reply(jenv, reply, &list);
+}
+
+fn patch_sub_info_single_reply(jenv: &mut Env, reply: &JObject, cfg: &BinderConfig) {
+    let Some(info) = sim_new_subscription_info(jenv, cfg) else {
+        jenv.exception_clear();
+        reset_reply_cursor(jenv, reply);
+        return;
+    };
+    write_typed_object_reply(jenv, reply, &info);
 }
 
 fn replace_int_reply(jenv: &mut Env, reply: &JObject, value: i32, overwrite_exception: bool) {

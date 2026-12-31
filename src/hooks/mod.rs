@@ -97,8 +97,51 @@ impl Carrier {
         match self {
             Self::Cmcc => "46000",
             Self::Cucc => "46001",
-            Self::Ctcc => "46003",
+            Self::Ctcc => "46011",
             Self::Cbn => "46015",
+        }
+    }
+
+    pub(super) fn mcc(self) -> &'static str {
+        "460"
+    }
+
+    pub(super) fn mnc(self) -> &'static str {
+        match self {
+            Self::Cmcc => "00",
+            Self::Cucc => "01",
+            Self::Ctcc => "11",
+            Self::Cbn => "15",
+        }
+    }
+
+    /// AOSP `carrier_list.textpb` 里的 canonical carrier id（`getSimCarrierId` 用）。
+    /// 移动 1435 / 联通 1436 / 电信 2237；广电在 AOSP 表里暂无条目，给固定正值占位。
+    pub(super) fn carrier_id(self) -> i32 {
+        match self {
+            Self::Cmcc => 1435,
+            Self::Cucc => 1436,
+            Self::Ctcc => 2237,
+            Self::Cbn => 2098,
+        }
+    }
+
+    pub(super) fn carrier_id_name(self) -> &'static str {
+        match self {
+            Self::Cmcc => "China Mobile",
+            Self::Cucc => "China Unicom",
+            Self::Ctcc => "China Telecom",
+            Self::Cbn => "China Broadnet",
+        }
+    }
+
+    /// 假 ICCID（`SubscriptionInfo.getIccId()`）。前缀按运营商区分，其余固定不变。
+    pub(super) fn iccid(self) -> &'static str {
+        match self {
+            Self::Cmcc => "89860010261231000001",
+            Self::Cucc => "89860110261231000002",
+            Self::Ctcc => "89860310261231000003",
+            Self::Cbn => "89861510261231000004",
         }
     }
 
