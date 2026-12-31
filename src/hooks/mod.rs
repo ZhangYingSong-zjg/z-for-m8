@@ -2,6 +2,7 @@
 // 自研 Zygisk 改参 hook 总入口（不使用 LSPosed / Xposed）
 
 mod binder;
+mod ks_did;
 mod ks_rdid;
 mod msa_oaid;
 mod native;
@@ -128,6 +129,8 @@ pub(super) struct HookConfig {
     pub build_date_utc: Option<i64>,
     /// 快手 DFP rdid 源串（Watermelon.jniCommand(1114129) 的返回）
     pub ks_rdid: Option<String>,
+    /// 快手云发码 did 强制替换值（AppEnv.DEVICE_ID = v4a.a.a）
+    pub ks_did: Option<String>,
     pub timezone: Option<String>,
     pub latitude: Option<f64>,
     pub longitude: Option<f64>,
@@ -265,6 +268,7 @@ impl HookConfig {
             ip_address,
             oaid: clean(&merged.oaid),
             ks_rdid: clean(&merged.ks_rdid),
+            ks_did: clean(&merged.ks_did),
             build_date_utc: merged.build_date_utc,
             timezone,
             latitude: if location_ok { latitude } else { None },
@@ -320,6 +324,7 @@ impl HookConfig {
             || self.ip_address.is_some()
             || self.oaid.is_some()
             || self.ks_rdid.is_some()
+            || self.ks_did.is_some()
             || self.timezone.is_some()
             || (self.latitude.is_some() && self.longitude.is_some())
             || self.ram_gb.is_some()
@@ -355,6 +360,9 @@ pub(crate) fn install(
         active = true;
     }
     if ks_rdid::install(cfg.ks_rdid.as_deref()) {
+        active = true;
+    }
+    if ks_did::install(cfg.ks_did.as_deref()) {
         active = true;
     }
     if let Some(ref tz) = cfg.timezone {
@@ -406,6 +414,7 @@ pub(crate) fn install_rom_hide(api: &mut ZygiskApi<V4>, env: &mut EnvUnowned) ->
 pub(crate) fn post_specialize(api: &mut ZygiskApi<V4>, env: &mut EnvUnowned) {
     msa_oaid::start(env);
     ks_rdid::start(env);
+    ks_did::start(env);
     timezone::reapply(env);
     native::refresh_late_plt_hooks(api);
 }

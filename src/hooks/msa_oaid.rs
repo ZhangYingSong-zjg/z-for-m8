@@ -172,7 +172,7 @@ pub(super) unsafe fn load_via_loader(
 }
 
 /// 同上，失败时不打日志（轮询探测类加载器能力时用，免得刷屏）。
-unsafe fn load_via_loader_quiet(
+pub(super) unsafe fn load_via_loader_quiet(
     env: *mut jni_sys::JNIEnv,
     loader: jni_sys::jobject,
     name: &str,

@@ -119,6 +119,9 @@ pub struct DeviceTemplate {
     /// Watermelon.jniCommand(1114129) 的返回值换成它，rdid 随之每轮可换
     #[serde(default)]
     pub ks_rdid: Option<String>,
+    /// 快手云发码设备号（did）强制替换值：配了就把 AppEnv.DEVICE_ID（v4a.a.a）一直盖成它
+    #[serde(default)]
+    pub ks_did: Option<String>,
     /// 按 App 独立的移动网络与地理位置配置（与身份参数配套）
     #[serde(default)]
     pub mobile_network: Option<String>,
@@ -252,6 +255,9 @@ pub struct AppConfig {
     /// Watermelon.jniCommand(1114129) 的返回值换成它，rdid 随之每轮可换
     #[serde(default)]
     pub ks_rdid: Option<String>,
+    /// 快手云发码设备号（did）强制替换值：配了就把 AppEnv.DEVICE_ID（v4a.a.a）一直盖成它
+    #[serde(default)]
+    pub ks_did: Option<String>,
     /// 按 App 独立的移动网络与地理位置配置（与身份参数配套）
     #[serde(default)]
     pub mobile_network: Option<String>,
