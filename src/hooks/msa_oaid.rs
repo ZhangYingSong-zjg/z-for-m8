@@ -117,23 +117,15 @@ struct NativeSpec {
     f: usize,
 }
 
-/// 探一下类里有没有这个方法（静态、实例都试一次）。不管结果如何，挂起的异常一定清掉。
-unsafe fn method_present(env: *mut jni_sys::JNIEnv, cls: jni_sys::jclass, spec: &NativeSpec) -> bool {
-    unsafe {
-        let api = &(**env).v1_2;
-        let m = (api.GetStaticMethodID)(env, cls, spec.name.as_ptr(), spec.sig.as_ptr());
-        clear_exception(env);
-        if !m.is_null() {
-            return true;
-        }
-        let m = (api.GetMethodID)(env, cls, spec.name.as_ptr(), spec.sig.as_ptr());
-        clear_exception(env);
-        !m.is_null()
-    }
-}
-
-/// 先探存在、再 RegisterNatives：只挂类里确实有的方法（不同版本 SDK 的方法签名不一样，
-/// 写死整包在别的 App 上会 rc=-1）。返回真正挂上的方法表；空 = 一个都对不上（不认识这版）。
+/// 逐条试挂：把「已确认的 + 这个候选」一起 RegisterNatives，rc=0 就收下，
+/// rc!=0（方法不存在 → 抛 NoSuchMethodError，异常被下面 clear_exception 清掉）就跳过这个候选。
+/// 返回真正挂上的方法表；空 = 一个候选都对不上（不认识这版 SDK）。
+///
+/// 注意：这里**不能**用 GetStaticMethodID / GetMethodID 探存在——按 JNI 规范它们会触发
+/// 目标类的 <clinit>，而本函数跑在没有 Looper 的轮询线程里；目标类的静态块一旦要主线程
+/// 环境（例如 new Handler()），就会把 App 本来好好的类初始化失败（ExceptionInInitializerError，
+/// 之后 App 再用就 NoClassDefFoundError）。RegisterNatives 不触发类初始化，安全；
+/// ART 的 RegisterNatives 先整体校验再统一绑定，失败不会留半截。
 unsafe fn register_present(
     env: *mut jni_sys::JNIEnv,
     cls: jni_sys::jclass,
@@ -142,28 +134,22 @@ unsafe fn register_present(
     unsafe {
         let api = &(**env).v1_2;
         let mut picked: Vec<NativeSpec> = Vec::new();
-        let mut arr: Vec<jni_sys::JNINativeMethod> = Vec::new();
         for spec in specs {
-            if method_present(env, cls, spec) {
-                picked.push(*spec);
-                arr.push(jni_sys::JNINativeMethod {
-                    name: spec.name.as_ptr() as *mut c_char,
-                    signature: spec.sig.as_ptr() as *mut c_char,
-                    fnPtr: spec.f as *mut c_void,
-                });
+            let mut trial: Vec<NativeSpec> = picked.clone();
+            trial.push(*spec);
+            let mut arr: Vec<jni_sys::JNINativeMethod> = trial
+                .iter()
+                .map(|s| jni_sys::JNINativeMethod {
+                    name: s.name.as_ptr() as *mut c_char,
+                    signature: s.sig.as_ptr() as *mut c_char,
+                    fnPtr: s.f as *mut c_void,
+                })
+                .collect();
+            let rc = (api.RegisterNatives)(env, cls, arr.as_mut_ptr(), arr.len() as jni_sys::jint);
+            let ex = clear_exception(env);
+            if rc == 0 && !ex {
+                picked = trial;
             }
-        }
-        if arr.is_empty() {
-            return Vec::new();
-        }
-        let rc = (api.RegisterNatives)(env, cls, arr.as_mut_ptr(), arr.len() as jni_sys::jint);
-        let ex = clear_exception(env);
-        if rc != 0 || ex {
-            alog(&format!(
-                "RegisterNatives failed rc={rc} ex={ex} ({} methods)",
-                arr.len()
-            ));
-            return Vec::new();
         }
         picked
     }
@@ -912,32 +898,19 @@ unsafe fn activity_thread_loader(
 /// 目标 1：IdentifierManager（小米通道）
 unsafe fn try_identifier_manager(env: *mut jni_sys::JNIEnv, loader: jni_sys::jobject) -> Outcome {
     unsafe {
-        let api = &(**env).v1_2;
         let mut refs = LocalRefs { env, refs: Vec::with_capacity(8) };
         let target_cls = refs.keep(load_via_loader(env, loader, IDM_CLASS));
         let ex = clear_exception(env);
         if target_cls.is_null() || ex {
             return Outcome::ClassMissing;
         }
+        // 不在这里调 isSupported() 自检：GetStaticMethodID / 静态调用都会触发类的 <clinit>，
+        // 轮询线程没 Looper，不能替 App 去初始化目标类。挂没挂上、App 有没有调到，以 hook 函数日志为准。
         let picked = register_present(env, target_cls, idm_specs());
         if picked.is_empty() {
             return Outcome::Unsupported("IdentifierManager: no known native methods".into());
         }
-        // 自检：isSupported() 应返回 true（同时触发类初始化）
-        let is_supported = (api.GetStaticMethodID)(env, target_cls, c"isSupported".as_ptr(), c"()Z".as_ptr());
-        let ex = clear_exception(env);
-        if is_supported.is_null() || ex {
-            return Outcome::Failed("IdentifierManager self-test: no isSupported".into());
-        }
-        let ok = (api.CallStaticBooleanMethodA)(env, target_cls, is_supported, ptr::null());
-        let ex = clear_exception(env);
-        alog(&format!(
-            "IdentifierManager hooked; {} methods, self-test isSupported={ok} exception={ex}",
-            picked.len()
-        ));
-        if !ok || ex {
-            return Outcome::Failed("IdentifierManager self-test isSupported != true".into());
-        }
+        alog(&format!("IdentifierManager hooked; {} methods", picked.len()));
         *IDM_APPLIED.lock().unwrap_or_else(|p| p.into_inner()) = picked;
         Outcome::Installed
     }
@@ -946,41 +919,19 @@ unsafe fn try_identifier_manager(env: *mut jni_sys::JNIEnv, loader: jni_sys::job
 /// 目标 2：com.bun.miitmdid.e（MSA SDK v2 数盟 native 版）
 unsafe fn try_bun_e(env: *mut jni_sys::JNIEnv, loader: jni_sys::jobject) -> Outcome {
     unsafe {
-        let api = &(**env).v1_2;
         let mut refs = LocalRefs { env, refs: Vec::with_capacity(8) };
         let cls = refs.keep(load_via_loader(env, loader, BUN_E_CLASS));
         let ex = clear_exception(env);
         if cls.is_null() || ex {
             return Outcome::ClassMissing;
         }
+        // 不做 GetStaticMethodID + Call 版本号自检：同样会触发类的 <clinit>（百度那版还是 Titan
+        // 保护的 <clinit>），轮询线程没 Looper，不该替 App 去初始化目标类。以 App 实际调用日志为准。
         let picked = register_present(env, cls, bun_e_specs());
         if picked.is_empty() {
             return Outcome::Unsupported("bun.e: no known native methods".into());
         }
-        // 自检：挂上的版本号方法（河马 b()I / 百度 a()I）应是我们的版本号（同时触发 <clinit>）
-        let mut version_mid: Option<(jni_sys::jmethodID, &str)> = None;
-        for spec in &picked {
-            if spec.sig.to_bytes() == &b"()I"[..] {
-                let mid = (api.GetStaticMethodID)(env, cls, spec.name.as_ptr(), spec.sig.as_ptr());
-                clear_exception(env);
-                if !mid.is_null() {
-                    version_mid = Some((mid, spec.name.to_str().unwrap_or("?")));
-                    break;
-                }
-            }
-        }
-        let Some((mid, vname)) = version_mid else {
-            return Outcome::Failed(format!("bun.e self-test: no version method among {} hooked", picked.len()));
-        };
-        let v = (api.CallStaticIntMethodA)(env, cls, mid, ptr::null());
-        let ex = clear_exception(env);
-        alog(&format!(
-            "bun.e hooked; {} methods, self-test {vname}()={v} ex={ex}",
-            picked.len()
-        ));
-        if v != BUN_SDK_VERSION_CODE || ex {
-            return Outcome::Failed("bun.e self-test failed".into());
-        }
+        alog(&format!("bun.e hooked; {} methods", picked.len()));
         *BUN_E_APPLIED.lock().unwrap_or_else(|p| p.into_inner()) = picked;
         Outcome::Installed
     }
