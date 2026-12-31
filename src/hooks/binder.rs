@@ -150,12 +150,15 @@ enum MethodAction {
     GetWifiConnectionInfo,
     GetWifiEnabledState,
     TelephonyDataState,
+    TelephonyDataStateForSub,
     TelephonyNetworkType,
+    TelephonyNetworkTypeSub,
     TelephonySimState,
     TelephonySimStateForSlot,
     TelephonyPhoneType,
     TelephonyCountryIso,
     TelephonyDataEnabled,
+    TelephonyDataEnabledSub,
     TelephonyHasIcc,
     TelephonyHasIccForSlot,
     TelephonyCarrierId,
@@ -165,6 +168,7 @@ enum MethodAction {
     TelephonyAllCellInfo,
     TelephonyCellLocation,
     SubDefaultId,
+    SubGetSubId,
     SubPhoneId,
     SubSlotIndex,
     SubActiveCount,
@@ -172,6 +176,11 @@ enum MethodAction {
     SubActiveInfoList,
     SubActiveInfoSingle,
     SubActiveInfoSlot,
+    SubActiveInfoForIccId,
+    SubIsActiveId,
+    SubPhoneNumber,
+    SubEnabledSubId,
+    SubOpportunisticList,
     DeviceSerial,
     Imei,
     BluetoothAddress,
@@ -275,8 +284,9 @@ unsafe extern "C" fn hooked_transact_native(
     let mut action = MethodAction::None;
     let mut content_call_kind = ContentCallKind::None;
     let mut battery_prop_id: i32 = -1;
-    // 部分 Telephony/ISub 事务的第一个 int 参数（slot 下标）。
-    let mut call_arg_int: i32 = SLOT_INDEX;
+    // 部分 Telephony/ISub 事务的第一个 int 参数（slot 下标 / subId），以及 ISub 的第一个字符串参数。
+    let mut call_arg_int: Option<i32> = None;
+    let mut call_arg_str: Option<String> = None;
 
     if n < 80 {
         diag(&format!("call#{n} code={code} flags={flags}"));
@@ -333,23 +343,46 @@ unsafe extern "C" fn hooked_transact_native(
                 }
             } else if matches!(
                 act,
-                MethodAction::TelephonySimStateForSlot | MethodAction::TelephonyHasIccForSlot
+                MethodAction::TelephonySimStateForSlot
+                    | MethodAction::TelephonyHasIccForSlot
+                    | MethodAction::TelephonyServiceState
+                    | MethodAction::TelephonySignalStrength
+                    | MethodAction::TelephonyCarrierId
+                    | MethodAction::TelephonyCarrierName
+                    | MethodAction::TelephonyNetworkTypeSub
+                    | MethodAction::TelephonyDataStateForSub
+                    | MethodAction::TelephonyDataEnabledSub
             ) {
                 let data_obj = ManuallyDrop::new(unsafe { JObject::from_raw(jenv, data) });
                 call_arg_int = read_parcel_call_int(
                     jenv,
                     &data_obj,
                     "com.android.internal.telephony.ITelephony",
-                )
-                .unwrap_or(SLOT_INDEX);
-            } else if act == MethodAction::SubActiveInfoSlot {
+                );
+            } else if matches!(
+                act,
+                MethodAction::SubActiveInfoSlot
+                    | MethodAction::SubGetSubId
+                    | MethodAction::SubPhoneId
+                    | MethodAction::SubSlotIndex
+                    | MethodAction::SubActiveInfoSingle
+                    | MethodAction::SubIsActiveId
+                    | MethodAction::SubPhoneNumber
+                    | MethodAction::SubEnabledSubId
+            ) {
                 let data_obj = ManuallyDrop::new(unsafe { JObject::from_raw(jenv, data) });
                 call_arg_int = read_parcel_call_int(
                     jenv,
                     &data_obj,
                     "com.android.internal.telephony.ISub",
-                )
-                .unwrap_or(SLOT_INDEX);
+                );
+            } else if act == MethodAction::SubActiveInfoForIccId {
+                let data_obj = ManuallyDrop::new(unsafe { JObject::from_raw(jenv, data) });
+                call_arg_str = read_parcel_call_string(
+                    jenv,
+                    &data_obj,
+                    "com.android.internal.telephony.ISub",
+                );
             }
             action = act;
             Ok(())
@@ -453,6 +486,18 @@ unsafe extern "C" fn hooked_transact_native(
                         replace_int_reply(jenv, &reply_obj, TELEPHONY_DATA_CONNECTED, true);
                     }
                 }
+                MethodAction::TelephonyDataStateForSub => {
+                    if cfg.force_cellular {
+                        // 参数是 subId：默认订阅=已连接(2)，其它 subId 返回 DATA_DISCONNECTED(0)。
+                        let sub = call_arg_int.unwrap_or(ACTIVE_SUB_ID);
+                        let state = if sub == ACTIVE_SUB_ID {
+                            TELEPHONY_DATA_CONNECTED
+                        } else {
+                            0
+                        };
+                        replace_int_reply(jenv, &reply_obj, state, true);
+                    }
+                }
                 MethodAction::TelephonyNetworkType => {
                     if cfg.force_cellular {
                         replace_int_reply(
@@ -463,6 +508,18 @@ unsafe extern "C" fn hooked_transact_native(
                         );
                     }
                 }
+                MethodAction::TelephonyNetworkTypeSub => {
+                    if cfg.force_cellular {
+                        // 参数是 subId：默认订阅给 5G/4G 制式，其它 subId 返回 NETWORK_TYPE_UNKNOWN(0)。
+                        let sub = call_arg_int.unwrap_or(ACTIVE_SUB_ID);
+                        let code = if sub == ACTIVE_SUB_ID {
+                            cfg.mobile_network.telephony_type_code()
+                        } else {
+                            0
+                        };
+                        replace_int_reply(jenv, &reply_obj, code, true);
+                    }
+                }
                 MethodAction::TelephonySimState => {
                     if cfg.force_cellular {
                         replace_int_reply(jenv, &reply_obj, TELEPHONY_SIM_STATE_READY, true);
@@ -470,7 +527,8 @@ unsafe extern "C" fn hooked_transact_native(
                 }
                 MethodAction::TelephonySimStateForSlot => {
                     if cfg.force_cellular {
-                        let state = if call_arg_int == SLOT_INDEX {
+                        let slot = call_arg_int.unwrap_or(SLOT_INDEX);
+                        let state = if slot == SLOT_INDEX {
                             TELEPHONY_SIM_STATE_READY
                         } else {
                             TELEPHONY_SIM_STATE_ABSENT
@@ -498,30 +556,67 @@ unsafe extern "C" fn hooked_transact_native(
                         replace_int_reply(jenv, &reply_obj, 1, true);
                     }
                 }
+                MethodAction::TelephonyDataEnabledSub => {
+                    if cfg.force_cellular {
+                        // 参数是 subId：默认订阅开了数据，其它 subId 返回 false。
+                        let sub = call_arg_int.unwrap_or(ACTIVE_SUB_ID);
+                        let enabled = if sub == ACTIVE_SUB_ID { 1 } else { 0 };
+                        replace_int_reply(jenv, &reply_obj, enabled, true);
+                    }
+                }
                 MethodAction::TelephonyHasIccForSlot => {
                     if cfg.force_cellular {
-                        let has_icc = if call_arg_int == SLOT_INDEX { 1 } else { 0 };
+                        let slot = call_arg_int.unwrap_or(SLOT_INDEX);
+                        let has_icc = if slot == SLOT_INDEX { 1 } else { 0 };
                         replace_int_reply(jenv, &reply_obj, has_icc, true);
                     }
                 }
                 MethodAction::TelephonyCarrierId => {
                     if cfg.force_cellular {
-                        replace_int_reply(jenv, &reply_obj, cfg.carrier.carrier_id(), true);
+                        // 参数是 subId：默认订阅给本卡 carrierId，其它 subId 返回 UNKNOWN_CARRIER_ID(-1)。
+                        let sub = call_arg_int.unwrap_or(ACTIVE_SUB_ID);
+                        let id = if sub == ACTIVE_SUB_ID {
+                            cfg.carrier.carrier_id()
+                        } else {
+                            -1
+                        };
+                        replace_int_reply(jenv, &reply_obj, id, true);
                     }
                 }
                 MethodAction::TelephonyCarrierName => {
                     if cfg.force_cellular {
-                        replace_string_reply(jenv, &reply_obj, cfg.carrier.carrier_id_name(), true);
+                        let sub = call_arg_int.unwrap_or(ACTIVE_SUB_ID);
+                        let name = if sub == ACTIVE_SUB_ID {
+                            cfg.carrier.carrier_id_name()
+                        } else {
+                            None
+                        };
+                        match name {
+                            Some(name) => replace_string_reply(jenv, &reply_obj, name, true),
+                            None => replace_null_string_reply(jenv, &reply_obj),
+                        }
                     }
                 }
                 MethodAction::TelephonyServiceState => {
                     if cfg.force_cellular {
-                        patch_service_state_reply(jenv, &reply_obj, &cfg);
+                        // 参数是 slotIndex：卡槽 0 返回有服务状态，其它槽位返回默认「无服务」ServiceState。
+                        let slot = call_arg_int.unwrap_or(SLOT_INDEX);
+                        if slot == SLOT_INDEX {
+                            patch_service_state_reply(jenv, &reply_obj, &cfg);
+                        } else {
+                            patch_default_service_state_reply(jenv, &reply_obj);
+                        }
                     }
                 }
                 MethodAction::TelephonySignalStrength => {
                     if cfg.force_cellular {
-                        patch_signal_strength_reply(jenv, &reply_obj, &cfg);
+                        // 参数是 subId：默认订阅给假信号，其它 subId 返回全无效 SignalStrength。
+                        let sub = call_arg_int.unwrap_or(ACTIVE_SUB_ID);
+                        if sub == ACTIVE_SUB_ID {
+                            patch_signal_strength_reply(jenv, &reply_obj, &cfg);
+                        } else {
+                            patch_default_signal_strength_reply(jenv, &reply_obj);
+                        }
                     }
                 }
                 MethodAction::TelephonyAllCellInfo => {
@@ -539,14 +634,36 @@ unsafe extern "C" fn hooked_transact_native(
                         replace_int_reply(jenv, &reply_obj, ACTIVE_SUB_ID, true);
                     }
                 }
+                MethodAction::SubGetSubId => {
+                    if cfg.force_cellular {
+                        // 参数是 slotIndex：卡槽 0 对应默认订阅 subId=1，其它槽位无订阅返回 -1。
+                        let slot = call_arg_int.unwrap_or(SLOT_INDEX);
+                        let sub = if slot == SLOT_INDEX { ACTIVE_SUB_ID } else { -1 };
+                        replace_int_reply(jenv, &reply_obj, sub, true);
+                    }
+                }
                 MethodAction::SubPhoneId => {
                     if cfg.force_cellular {
-                        replace_int_reply(jenv, &reply_obj, PHONE_ID, true);
+                        // 参数是 subId：只有默认订阅属于 phone 0，其它返回 -1。
+                        let sub = call_arg_int.unwrap_or(ACTIVE_SUB_ID);
+                        let phone = if sub == ACTIVE_SUB_ID { PHONE_ID } else { -1 };
+                        replace_int_reply(jenv, &reply_obj, phone, true);
                     }
                 }
                 MethodAction::SubSlotIndex => {
                     if cfg.force_cellular {
-                        replace_int_reply(jenv, &reply_obj, SLOT_INDEX, true);
+                        // 参数是 subId：只有默认订阅在卡槽 0，其它返回 -1。
+                        let sub = call_arg_int.unwrap_or(ACTIVE_SUB_ID);
+                        let slot = if sub == ACTIVE_SUB_ID { SLOT_INDEX } else { -1 };
+                        replace_int_reply(jenv, &reply_obj, slot, true);
+                    }
+                }
+                MethodAction::SubIsActiveId => {
+                    if cfg.force_cellular {
+                        // isActiveSubId(subId)：只有默认订阅是激活的。
+                        let sub = call_arg_int.unwrap_or(ACTIVE_SUB_ID);
+                        let active = if sub == ACTIVE_SUB_ID { 1 } else { 0 };
+                        replace_int_reply(jenv, &reply_obj, active, true);
                     }
                 }
                 MethodAction::SubActiveCount => {
@@ -564,18 +681,60 @@ unsafe extern "C" fn hooked_transact_native(
                         patch_sub_info_list_reply(jenv, &reply_obj, &cfg);
                     }
                 }
-                MethodAction::SubActiveInfoSingle => {
+                MethodAction::SubOpportunisticList => {
                     if cfg.force_cellular {
-                        patch_sub_info_single_reply(jenv, &reply_obj, &cfg);
+                        patch_empty_list_reply(jenv, &reply_obj);
                     }
                 }
-                MethodAction::SubActiveInfoSlot => {
+                MethodAction::SubActiveInfoSingle => {
                     if cfg.force_cellular {
-                        if call_arg_int == SLOT_INDEX {
+                        // 参数是 subId：只有默认订阅有 SubscriptionInfo，其它返回 null。
+                        let sub = call_arg_int.unwrap_or(ACTIVE_SUB_ID);
+                        if sub == ACTIVE_SUB_ID {
                             patch_sub_info_single_reply(jenv, &reply_obj, &cfg);
                         } else {
                             write_null_typed_object_reply(jenv, &reply_obj);
                         }
+                    }
+                }
+                MethodAction::SubActiveInfoSlot => {
+                    if cfg.force_cellular {
+                        let slot = call_arg_int.unwrap_or(SLOT_INDEX);
+                        if slot == SLOT_INDEX {
+                            patch_sub_info_single_reply(jenv, &reply_obj, &cfg);
+                        } else {
+                            write_null_typed_object_reply(jenv, &reply_obj);
+                        }
+                    }
+                }
+                MethodAction::SubActiveInfoForIccId => {
+                    if cfg.force_cellular {
+                        // 参数是 ICCID 字符串：只有跟本卡假 ICCID 完全一致才返回 SubscriptionInfo。
+                        let hit = call_arg_str.as_deref() == Some(cfg.carrier.iccid());
+                        if hit {
+                            patch_sub_info_single_reply(jenv, &reply_obj, &cfg);
+                        } else {
+                            write_null_typed_object_reply(jenv, &reply_obj);
+                        }
+                    }
+                }
+                MethodAction::SubPhoneNumber => {
+                    if cfg.force_cellular {
+                        // 参数是 subId：默认订阅有本机号码（空串，真机未写号码时也是空串），其它返回 null。
+                        let sub = call_arg_int.unwrap_or(ACTIVE_SUB_ID);
+                        if sub == ACTIVE_SUB_ID {
+                            replace_string_reply(jenv, &reply_obj, "", true);
+                        } else {
+                            replace_null_string_reply(jenv, &reply_obj);
+                        }
+                    }
+                }
+                MethodAction::SubEnabledSubId => {
+                    if cfg.force_cellular {
+                        // getEnabledSubscriptionId(slotIndex)：卡槽 0 有启用的订阅 1，其它槽位 -1。
+                        let slot = call_arg_int.unwrap_or(SLOT_INDEX);
+                        let sub = if slot == SLOT_INDEX { ACTIVE_SUB_ID } else { -1 };
+                        replace_int_reply(jenv, &reply_obj, sub, true);
                     }
                 }
                 MethodAction::DeviceSerial => {
@@ -959,6 +1118,42 @@ fn fallback_tx_name(
                 jni_str!("TRANSACTION_getActiveSubscriptionInfoForSimSlotIndex"),
                 "getActiveSubscriptionInfoForSimSlotIndex",
             ),
+            (
+                jni_str!("TRANSACTION_getActiveSubscriptionInfoForIccId"),
+                "getActiveSubscriptionInfoForIccId",
+            ),
+            (jni_str!("TRANSACTION_isActiveSubId"), "isActiveSubId"),
+            (jni_str!("TRANSACTION_isSubscriptionEnabled"), "isSubscriptionEnabled"),
+            (jni_str!("TRANSACTION_getPhoneNumber"), "getPhoneNumber"),
+            (
+                jni_str!("TRANSACTION_getPhoneNumberFromFirstAvailableSource"),
+                "getPhoneNumberFromFirstAvailableSource",
+            ),
+            (
+                jni_str!("TRANSACTION_getPreferredDataSubscriptionId"),
+                "getPreferredDataSubscriptionId",
+            ),
+            (
+                jni_str!("TRANSACTION_getEnabledSubscriptionId"),
+                "getEnabledSubscriptionId",
+            ),
+            (
+                jni_str!("TRANSACTION_getAccessibleSubscriptionInfoList"),
+                "getAccessibleSubscriptionInfoList",
+            ),
+            (jni_str!("TRANSACTION_getAllSubInfoList"), "getAllSubInfoList"),
+            (
+                jni_str!("TRANSACTION_getAvailableSubscriptionInfoList"),
+                "getAvailableSubscriptionInfoList",
+            ),
+            (
+                jni_str!("TRANSACTION_getOpportunisticSubscriptions"),
+                "getOpportunisticSubscriptions",
+            ),
+            (
+                jni_str!("TRANSACTION_getSubscriptionInfoListAssociatedWithUser"),
+                "getSubscriptionInfoListAssociatedWithUser",
+            ),
         ],
         ServiceKind::Bluetooth => &[(jni_str!("TRANSACTION_getAddress"), "getAddress")],
         _ => &[],
@@ -1187,11 +1382,20 @@ fn resolve_action(
         {
             MethodAction::Imei
         }
+        (ServiceKind::Telephony, "getDataStateForSubId") if cfg.force_cellular => {
+            MethodAction::TelephonyDataStateForSub
+        }
         (ServiceKind::Telephony, name)
             if cfg.force_cellular && name.starts_with("getDataState") =>
         {
             MethodAction::TelephonyDataState
         }
+        (
+            ServiceKind::Telephony,
+            "getNetworkTypeForSubscriber"
+            | "getDataNetworkTypeForSubscriber"
+            | "getVoiceNetworkTypeForSubscriber",
+        ) if cfg.force_cellular => MethodAction::TelephonyNetworkTypeSub,
         (ServiceKind::Telephony, name)
             if cfg.force_cellular && name.contains("NetworkType") && !name.contains("Name") =>
         {
@@ -1215,9 +1419,11 @@ fn resolve_action(
         }
         (ServiceKind::Telephony, name)
             if cfg.force_cellular
-                && (name.starts_with("isDataEnabled") || name == "getDataEnabled") =>
+                && (name == "isDataEnabled"
+                    || name == "isDataEnabledForReason"
+                    || name == "getDataEnabled") =>
         {
-            MethodAction::TelephonyDataEnabled
+            MethodAction::TelephonyDataEnabledSub
         }
         (ServiceKind::Telephony, "hasIccCardUsingSlotIndex") if cfg.force_cellular => {
             MethodAction::TelephonyHasIccForSlot
@@ -1255,20 +1461,44 @@ fn resolve_action(
             | "getDefaultSmsSubId"
             | "getDefaultSmsSubIdAsUser"
             | "getActiveDataSubscriptionId"
-            | "getSubId",
+            | "getPreferredDataSubscriptionId",
         ) => MethodAction::SubDefaultId,
+        (ServiceKind::Subscription, "getSubId") => MethodAction::SubGetSubId,
         (ServiceKind::Subscription, "getPhoneId") => MethodAction::SubPhoneId,
         (ServiceKind::Subscription, "getSlotIndex") => MethodAction::SubSlotIndex,
+        (ServiceKind::Subscription, "isActiveSubId" | "isSubscriptionEnabled") => {
+            MethodAction::SubIsActiveId
+        }
+        (
+            ServiceKind::Subscription,
+            "getPhoneNumber" | "getPhoneNumberFromFirstAvailableSource",
+        ) => MethodAction::SubPhoneNumber,
+        (ServiceKind::Subscription, "getEnabledSubscriptionId") => {
+            MethodAction::SubEnabledSubId
+        }
         (
             ServiceKind::Subscription,
             "getActiveSubInfoCount" | "getActiveSubInfoCountMax",
         ) => MethodAction::SubActiveCount,
         (ServiceKind::Subscription, "getActiveSubIdList") => MethodAction::SubActiveIdList,
-        (ServiceKind::Subscription, "getActiveSubscriptionInfoList") if cfg.force_cellular => {
-            MethodAction::SubActiveInfoList
+        (
+            ServiceKind::Subscription,
+            "getActiveSubscriptionInfoList"
+            | "getAccessibleSubscriptionInfoList"
+            | "getAllSubInfoList"
+            | "getAvailableSubscriptionInfoList"
+            | "getSubscriptionInfoListAssociatedWithUser",
+        ) if cfg.force_cellular => MethodAction::SubActiveInfoList,
+        (ServiceKind::Subscription, "getOpportunisticSubscriptions") if cfg.force_cellular => {
+            MethodAction::SubOpportunisticList
         }
         (ServiceKind::Subscription, "getActiveSubscriptionInfo") if cfg.force_cellular => {
             MethodAction::SubActiveInfoSingle
+        }
+        (ServiceKind::Subscription, "getActiveSubscriptionInfoForIccId")
+            if cfg.force_cellular =>
+        {
+            MethodAction::SubActiveInfoForIccId
         }
         (ServiceKind::Subscription, "getActiveSubscriptionInfoForSimSlotIndex")
             if cfg.force_cellular =>
@@ -1638,6 +1868,58 @@ fn read_parcel_call_int(jenv: &mut Env, parcel: &JObject, expected_token: &str) 
         diag(&format!("parcel token={expected_token} id={id}"));
     } else {
         diag("parcel token not found");
+    }
+    found
+}
+
+/// 读取 Binder data Parcel 里接口令牌后的第一个字符串（ISub.getActiveSubscriptionInfoForIccId 的 iccId）。
+fn read_parcel_call_string(jenv: &mut Env, parcel: &JObject, expected_token: &str) -> Option<String> {
+    let pos = jenv
+        .call_method(parcel, jni_str!("dataPosition"), jni_sig!("()I"), &[])
+        .and_then(|v| v.i())
+        .ok()?;
+    let mut found = None;
+    for off in [12i32, 0, 4, 8, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60] {
+        let _ = jenv.call_method(
+            parcel,
+            jni_str!("setDataPosition"),
+            jni_sig!("(I)V"),
+            &[JValue::Int(off)],
+        );
+        let tok = jenv
+            .call_method(
+                parcel,
+                jni_str!("readString"),
+                jni_sig!("()Ljava/lang/String;"),
+                &[],
+            )
+            .and_then(|v| v.l())
+            .ok()
+            .and_then(|obj| {
+                if obj.is_null() {
+                    None
+                } else {
+                    let js = unsafe { JString::from_raw(jenv, obj.into_raw()) };
+                    js.try_to_string(jenv).ok()
+                }
+            });
+        jenv.exception_clear();
+        if tok.as_deref() == Some(expected_token) {
+            found = read_parcel_string(jenv, parcel);
+            break;
+        }
+    }
+    let _ = jenv.call_method(
+        parcel,
+        jni_str!("setDataPosition"),
+        jni_sig!("(I)V"),
+        &[JValue::Int(pos)],
+    );
+    jenv.exception_clear();
+    if let Some(ref s) = found {
+        diag(&format!("parcel token={expected_token} str={s}"));
+    } else {
+        diag("parcel token not found (string)");
     }
     found
 }
@@ -3148,13 +3430,18 @@ fn sim_new_subscription_info<'local>(
     let cls = jenv.find_class(jni_str!("android/telephony/SubscriptionInfo")).ok()?;
     let icc = jenv.new_string(profile.iccid).ok()?;
     let display = jenv.new_string(profile.alpha).ok()?;
-    let carrier = jenv.new_string(profile.alpha).ok()?;
+    // 运营商 ID 表里查不到（广电 46015）时 carrierId=-1、carrierName 为 null，与真机一致。
+    let carrier = jenv.new_string(profile.alpha).ok();
     let empty = jenv.new_string("").ok()?;
     let mcc = jenv.new_string(profile.mcc).ok()?;
     let mnc = jenv.new_string(profile.mnc).ok()?;
     let iso = jenv.new_string("cn").ok()?;
     let rules = sim_new_empty_array(jenv, "android.telephony.UiccAccessRule")?;
     let null_obj = JObject::null();
+    let carrier_obj = match (profile.carrier_id >= 0, &carrier) {
+        (true, Some(c)) => JValue::Object(c),
+        _ => JValue::Object(&null_obj),
+    };
     jenv.new_object(
         &cls,
         jni_sig!("(ILjava/lang/String;ILjava/lang/CharSequence;Ljava/lang/CharSequence;IILjava/lang/String;ILandroid/graphics/Bitmap;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Z[Landroid/telephony/UiccAccessRule;Ljava/lang/String;IZLjava/lang/String;ZIIILjava/lang/String;[Landroid/telephony/UiccAccessRule;ZI)V"),
@@ -3163,7 +3450,7 @@ fn sim_new_subscription_info<'local>(
             JValue::Object(&icc),            // iccId
             JValue::Int(SLOT_INDEX),         // simSlotIndex
             JValue::Object(&display),        // displayName
-            JValue::Object(&carrier),        // carrierName
+            carrier_obj,                     // carrierName
             JValue::Int(1),                  // displayNameSource: NAME_SOURCE_SIM_SPN
             JValue::Int(0),                  // iconTint
             JValue::Object(&empty),          // number
@@ -3246,6 +3533,43 @@ fn patch_signal_strength_reply(jenv: &mut Env, reply: &JObject, cfg: &BinderConf
             reset_reply_cursor(jenv, reply);
         }
     }
+}
+
+/// 无卡槽位的 ServiceState：直接用无参构造（默认 OUT_OF_SERVICE、channel=-1、空 NRI 列表）。
+fn patch_default_service_state_reply(jenv: &mut Env, reply: &JObject) {
+    let Some(ss) = jenv
+        .find_class(jni_str!("android/telephony/ServiceState"))
+        .ok()
+        .and_then(|cls| jenv.new_object(&cls, jni_sig!("()V"), &[]).ok())
+    else {
+        jenv.exception_clear();
+        reset_reply_cursor(jenv, reply);
+        return;
+    };
+    write_typed_object_reply(jenv, reply, &ss);
+}
+
+/// 非默认订阅的 SignalStrength：无参构造即全无效（level=0、dBm=MAX）。
+fn patch_default_signal_strength_reply(jenv: &mut Env, reply: &JObject) {
+    let Some(strength) = jenv
+        .find_class(jni_str!("android/telephony/SignalStrength"))
+        .ok()
+        .and_then(|cls| jenv.new_object(&cls, jni_sig!("()V"), &[]).ok())
+    else {
+        jenv.exception_clear();
+        reset_reply_cursor(jenv, reply);
+        return;
+    };
+    write_typed_object_reply(jenv, reply, &strength);
+}
+
+/// 空 typed list 回包（getOpportunisticSubscriptions 等）。
+fn patch_empty_list_reply(jenv: &mut Env, reply: &JObject) {
+    let Some(list) = new_array_list(jenv) else {
+        reset_reply_cursor(jenv, reply);
+        return;
+    };
+    write_typed_list_reply(jenv, reply, &list);
 }
 
 fn patch_all_cell_info_reply(jenv: &mut Env, reply: &JObject, cfg: &BinderConfig) {
@@ -3363,6 +3687,21 @@ fn replace_int_array_single_reply(jenv: &mut Env, reply: &JObject, value: i32) {
         jni_str!("writeIntArray"),
         jni_sig!("([I)V"),
         &[JValue::Object(&arr_obj)],
+    );
+    jenv.exception_clear();
+    reset_reply_cursor(jenv, reply);
+}
+
+/// 回包写成 Java null 字符串（writeString(null)），用于「无此数据」的字符串返回值。
+fn replace_null_string_reply(jenv: &mut Env, reply: &JObject) {
+    reset_reply_cursor(jenv, reply);
+    clear_and_write_no_exception(jenv, reply);
+    let null_obj = JObject::null();
+    let _ = jenv.call_method(
+        reply,
+        jni_str!("writeString"),
+        jni_sig!("(Ljava/lang/String;)V"),
+        &[JValue::Object(&null_obj)],
     );
     jenv.exception_clear();
     reset_reply_cursor(jenv, reply);
