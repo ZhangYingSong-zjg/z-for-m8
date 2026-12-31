@@ -1181,12 +1181,31 @@ unsafe fn install_idprovider(env: *mut jni_sys::JNIEnv, app_loader: jni_sys::job
             // 4) 合并：app 原数组 + 内存 dex 的 Element，写回 app 的 DexPathList.dexElements
             let app_n = (api.GetArrayLength)(env, app_elems);
             let new_n = (api.GetArrayLength)(env, new_elems);
-            let obj_cls = refs.keep((api.FindClass)(env, c"java/lang/Object".as_ptr()));
-            if clear_exception(env) || obj_cls.is_null() {
-                alog("idprovider: FindClass Object failed");
+            // 必须用 DexPathList$Element 类来建新数组：之前用 java/lang/Object 建出 Object[] 写回
+            // dexElements 字段，JNI 不校验类型所以能过，但 App 里自己合并 dexElements 的加固壳
+            // （如芒果TV的 MgJiaGuProxyApplication）再 field.set 时就会因 Element[] vs Object[] 崩掉。
+            let mut elem_cls: jni_sys::jclass = ptr::null_mut();
+            for (arr, n) in [(app_elems, app_n), (new_elems, new_n)] {
+                if elem_cls.is_null() && n > 0 {
+                    let e0 = (api.GetObjectArrayElement)(env, arr, 0);
+                    if !(api.ExceptionCheck)(env) && !e0.is_null() {
+                        elem_cls = (api.GetObjectClass)(env, e0);
+                    }
+                    clear_exception(env);
+                    if !e0.is_null() {
+                        (api.DeleteLocalRef)(env, e0);
+                    }
+                }
+            }
+            if elem_cls.is_null() {
+                elem_cls = (api.FindClass)(env, c"dalvik/system/DexPathList$Element".as_ptr());
+                clear_exception(env);
+            }
+            if elem_cls.is_null() {
+                alog("idprovider: cannot resolve DexPathList$Element");
                 return false;
             }
-            let merged = refs.keep((api.NewObjectArray)(env, app_n + new_n, obj_cls, ptr::null_mut()));
+            let merged = refs.keep((api.NewObjectArray)(env, app_n + new_n, elem_cls, ptr::null_mut()));
             if clear_exception(env) || merged.is_null() {
                 alog("idprovider: NewObjectArray failed");
                 return false;
