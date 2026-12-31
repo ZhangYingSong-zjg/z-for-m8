@@ -2724,11 +2724,6 @@ fn sim_set_bool(jenv: &mut Env, obj: &JObject, name: &JNIStr, value: bool) {
     jenv.exception_clear();
 }
 
-fn sim_set_obj(jenv: &mut Env, obj: &JObject, name: &JNIStr, sig: &JNIStr, value: &JObject) {
-    let _ = jenv.set_field(obj, name, sig, JValue::Object(value));
-    jenv.exception_clear();
-}
-
 /// 走反射造 int[]（jni 0.22 里没有直接 new_int_array 的封装）。
 fn sim_new_int_array<'local>(jenv: &mut Env<'local>, values: &[i32]) -> Option<JObject<'local>> {
     let int_cls = match jenv.find_class(jni_str!("java/lang/Integer")) {
@@ -2973,36 +2968,16 @@ fn sim_build_service_state<'local>(
 
     sim_set_int(jenv, &ss, jni_str!("mVoiceRegState"), 0);
     sim_set_int(jenv, &ss, jni_str!("mDataRegState"), 0);
-    sim_set_obj(
-        jenv,
-        &ss,
-        jni_str!("mOperatorAlphaLong"),
-        jni_sig!("Ljava/lang/String;"),
-        &alpha,
-    );
-    sim_set_obj(
-        jenv,
-        &ss,
-        jni_str!("mOperatorAlphaShort"),
-        jni_sig!("Ljava/lang/String;"),
-        &alpha_short,
-    );
-    sim_set_obj(
-        jenv,
-        &ss,
-        jni_str!("mOperatorNumeric"),
-        jni_sig!("Ljava/lang/String;"),
-        &numeric,
-    );
+    let _ = jenv.set_field(&ss, jni_str!("mOperatorAlphaLong"), jni_sig!("Ljava/lang/String;"), JValue::Object(&alpha));
+    jenv.exception_clear();
+    let _ = jenv.set_field(&ss, jni_str!("mOperatorAlphaShort"), jni_sig!("Ljava/lang/String;"), JValue::Object(&alpha_short));
+    jenv.exception_clear();
+    let _ = jenv.set_field(&ss, jni_str!("mOperatorNumeric"), jni_sig!("Ljava/lang/String;"), JValue::Object(&numeric));
+    jenv.exception_clear();
     sim_set_int(jenv, &ss, jni_str!("mChannelNumber"), profile.arfcn);
     let bandwidths = sim_new_int_array(jenv, &[profile.bandwidth_khz])?;
-    sim_set_obj(
-        jenv,
-        &ss,
-        jni_str!("mCellBandwidths"),
-        jni_sig!("[I"),
-        &bandwidths,
-    );
+    let _ = jenv.set_field(&ss, jni_str!("mCellBandwidths"), jni_sig!("[I"), JValue::Object(&bandwidths));
+    jenv.exception_clear();
     sim_set_int(
         jenv,
         &ss,
@@ -3094,22 +3069,12 @@ fn sim_build_signal_strength<'local>(
     let ss = jenv.new_object(&cls, jni_sig!("()V"), &[]).ok()?;
     if profile.is_5g {
         let nr = sim_new_signal_strength_nr(jenv)?;
-        sim_set_obj(
-            jenv,
-            &ss,
-            jni_str!("mNr"),
-            jni_sig!("Landroid/telephony/CellSignalStrengthNr;"),
-            &nr,
-        );
+        let _ = jenv.set_field(&ss, jni_str!("mNr"), jni_sig!("Landroid/telephony/CellSignalStrengthNr;"), JValue::Object(&nr));
+        jenv.exception_clear();
     } else {
         let lte = sim_new_signal_strength_lte(jenv)?;
-        sim_set_obj(
-            jenv,
-            &ss,
-            jni_str!("mLte"),
-            jni_sig!("Landroid/telephony/CellSignalStrengthLte;"),
-            &lte,
-        );
+        let _ = jenv.set_field(&ss, jni_str!("mLte"), jni_sig!("Landroid/telephony/CellSignalStrengthLte;"), JValue::Object(&lte));
+        jenv.exception_clear();
     }
     Some(ss)
 }
