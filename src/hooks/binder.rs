@@ -80,9 +80,10 @@ const TELEPHONY_SIM_STATE_READY: i32 = 5;
 const TELEPHONY_SIM_STATE_ABSENT: i32 = 1;
 const TELEPHONY_PHONE_TYPE_GSM: i32 = 1;
 const TELEPHONY_NETWORK_COUNTRY_ISO: &str = "cn";
-/// RIL 无线技术：NR=20，LTE=14（注意 TelephonyManager.NETWORK_TYPE_* 是 20/13，两者不同）。
-const RIL_RADIO_TECH_LTE: i32 = 14;
-const RIL_RADIO_TECH_NR: i32 = 20;
+/// NetworkRegistrationInfo 的 accessNetworkTechnology 存的是 TelephonyManager.NETWORK_TYPE_*：
+/// NR=20，LTE=13（不是 RIL 的 14，14 在 NETWORK_TYPE 里是 eHRPD）。
+const NET_TYPE_LTE: i32 = 13;
+const NET_TYPE_NR: i32 = 20;
 const CELL_CONNECTION_PRIMARY_SERVING: i32 = 1;
 const WIFI_STATE_DISABLED: i32 = 1;
 const ACTIVE_SUB_ID: i32 = 1;
@@ -2701,7 +2702,7 @@ impl SimProfile {
             mnc: cfg.carrier.mnc(),
             carrier_id: cfg.carrier.carrier_id(),
             iccid: cfg.carrier.iccid(),
-            ril_tech: if is_5g { RIL_RADIO_TECH_NR } else { RIL_RADIO_TECH_LTE },
+            ril_tech: if is_5g { NET_TYPE_NR } else { NET_TYPE_LTE },
             // 5G：n78 / 3409MHz / PCI 397；4G：B3 / 1850MHz / PCI 231；TAC 统一 40128。
             pci: if is_5g { 397 } else { 231 },
             tac: 40128,
@@ -2976,14 +2977,21 @@ fn sim_build_service_state<'local>(
     jenv.exception_clear();
     sim_set_int(jenv, &ss, jni_str!("mChannelNumber"), profile.arfcn);
     let bandwidths = sim_new_int_array(jenv, &[profile.bandwidth_khz])?;
-    let _ = jenv.set_field(&ss, jni_str!("mCellBandwidths"), jni_sig!("[I"), JValue::Object(&bandwidths));
-    jenv.exception_clear();
-    sim_set_int(
-        jenv,
+    // 直接 set_field 设 int[] 字段在 jni 0.22 下静默失败（实测 mCellBandwidths 仍为空），改走公开 setter。
+    let _ = jenv.call_method(
         &ss,
-        jni_str!("mNrFrequencyRange"),
-        if profile.is_5g { 1 } else { 0 },
+        jni_str!("setCellBandwidths"),
+        jni_sig!("([I)V"),
+        &[JValue::Object(&bandwidths)],
     );
+    jenv.exception_clear();
+    let _ = jenv.call_method(
+        &ss,
+        jni_str!("setNrFrequencyRange"),
+        jni_sig!("(I)V"),
+        &[JValue::Int(if profile.is_5g { 1 } else { 0 })],
+    );
+    jenv.exception_clear();
     sim_set_int(jenv, &ss, jni_str!("mArfcnRsrpBoost"), 0);
     sim_set_bool(jenv, &ss, jni_str!("mIsEmergencyOnly"), false);
 
