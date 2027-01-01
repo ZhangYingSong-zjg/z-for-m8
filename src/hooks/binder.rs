@@ -298,6 +298,8 @@ unsafe extern "C" fn hooked_transact_native(
     // 部分 Telephony/ISub 事务的第一个 int 参数（slot 下标 / subId），以及 ISub 的第一个字符串参数。
     let mut call_arg_int: Option<i32> = None;
     let mut call_arg_str: Option<String> = None;
+    // 非空时用这个新 Parcel 代替原 data 调原始 transactNative（目前只有 TelephonyRegistry listen 用）。
+    let mut replaced_data: jobject = std::ptr::null_mut();
 
     if n < 80 {
         diag(&format!("call#{n} code={code} flags={flags}"));
@@ -395,10 +397,12 @@ unsafe extern "C" fn hooked_transact_native(
                     "com.android.internal.telephony.ISub",
                 );
             } else if act == MethodAction::TelephonyRegistryListen {
-                // 推送回调入口：把 listenWithEventList 里的 IPhoneStateListener binder
-                // 原位换成代理 binder，后续 system_server 推回来的真实状态才会经过我们。
-                if !super::phonestate::wrap_listen(raw_env, data) {
-                    diag("phonestate: wrap_listen no-op");
+                // 推送回调入口：调 Java 侧 rewriteListen 生成一个把 IPhoneStateListener binder
+                // 换成代理 binder 的新 Parcel，随后用它代替原 data 发事务。
+                super::phonestate::alog("binder: TelephonyRegistryListen hit");
+                let new_parcel = super::phonestate::wrap_listen(raw_env, data);
+                if !new_parcel.is_null() {
+                    replaced_data = new_parcel;
                 }
             }
             action = act;
@@ -416,7 +420,11 @@ unsafe extern "C" fn hooked_transact_native(
         _ => {}
     }
 
-    let orig_ret = unsafe { call_orig(raw_env, thiz, code, data, reply, flags) };
+    let send_data = if replaced_data.is_null() { data } else { replaced_data };
+    let orig_ret = unsafe { call_orig(raw_env, thiz, code, send_data, reply, flags) };
+    if !replaced_data.is_null() {
+        unsafe { super::phonestate::recycle_parcel(raw_env, replaced_data) };
+    }
 
     // 进程刚启动后的前 10 秒：处理完 Binder 事务后检查时区是否被 ActivityThread 重置，
     // 被重置则立刻设回本 App 的目标时区（见 timezone::ensure_default 注释）。

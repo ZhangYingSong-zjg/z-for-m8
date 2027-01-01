@@ -29,6 +29,24 @@ use log::{info, warn};
 
 use super::binder::{self, BinderConfig};
 
+#[cfg(target_os = "android")]
+#[link(name = "log")]
+unsafe extern "C" {
+    fn __android_log_print(prio: i32, tag: *const c_char, fmt: *const c_char, ...) -> i32;
+}
+
+/// 运行期 file_logger 在 App 进程里只缓冲不落盘（同 msa_oaid::alog），直接写 logcat 方便真机核对。
+pub(super) fn alog(msg: &str) {
+    #[cfg(target_os = "android")]
+    if let Ok(c) = std::ffi::CString::new(msg) {
+        unsafe {
+            __android_log_print(4, c"ZFPHONE".as_ptr(), c"%s".as_ptr(), c.as_ptr());
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = msg;
+}
+
 /// 由 src/hooks/phoneproxy/PhoneStateProxy.java 编译出的内存 dex（~3KB）。
 const PHONE_PROXY_DEX: &[u8] = include_bytes!("phonestate.dex");
 const PHONE_PROXY_CLASS: &str = "zf.telephony.PhoneStateProxy";
@@ -36,10 +54,12 @@ const LISTENER_DESCRIPTOR: &str = "com.android.internal.telephony.IPhoneStateLis
 
 /// zf.telephony.PhoneStateProxy 的 jclass 全局引用（0 = 尚未加载）。
 static PROXY_CLASS_GLOBAL: AtomicUsize = AtomicUsize::new(0);
-/// PhoneStateProxy.wrapListen(Parcel)I 的方法 ID。
-static WRAP_LISTEN_MID: AtomicUsize = AtomicUsize::new(0);
+/// PhoneStateProxy.rewriteListen(Parcel)Landroid/os/Parcel; 的方法 ID。
+static REWRITE_LISTEN_MID: AtomicUsize = AtomicUsize::new(0);
 /// 已伪造的推送回调计数（日志限流用）。
 static DELIVER_COUNT: AtomicU32 = AtomicU32::new(0);
+/// nativeOnTransact 进入次数（logcat 诊断限流用）。
+static PUSH_COUNT: AtomicU32 = AtomicU32::new(0);
 /// 加载/RegisterNatives 只做一次，串行化避免并发首次加载。
 static INIT_LOCK: Mutex<()> = Mutex::new(());
 
@@ -79,7 +99,10 @@ unsafe fn ensure_phone_proxy(env: *mut jni_sys::JNIEnv) -> bool {
     }
     unsafe {
         let api = &(**env).v1_2;
-        let cat = |msg: &str| warn!("phonestate: {msg}");
+        let cat = |msg: &str| {
+            warn!("phonestate: {msg}");
+            alog(&format!("ensure: {msg}"));
+        };
 
         // 1) ByteBuffer.allocateDirect(len) → put(dex) → position(0)
         let bb_cls = (api.FindClass)(env, c"java/nio/ByteBuffer".as_ptr());
@@ -242,15 +265,15 @@ unsafe fn ensure_phone_proxy(env: *mut jni_sys::JNIEnv) -> bool {
             return false;
         }
 
-        // 6) 缓存 wrapListen(Parcel)I 方法 ID 与 jclass 全局引用
+        // 6) 缓存 rewriteListen(Parcel)Parcel 方法 ID 与 jclass 全局引用
         let wrap = (api.GetStaticMethodID)(
             env,
             cls,
-            c"wrapListen".as_ptr(),
-            c"(Landroid/os/Parcel;)I".as_ptr(),
+            c"rewriteListen".as_ptr(),
+            c"(Landroid/os/Parcel;)Landroid/os/Parcel;".as_ptr(),
         );
         if clear_exception(env) || wrap.is_null() {
-            cat("GetStaticMethodID wrapListen failed");
+            cat("GetStaticMethodID rewriteListen failed");
             return false;
         }
         let g = (api.NewGlobalRef)(env, cls);
@@ -258,43 +281,67 @@ unsafe fn ensure_phone_proxy(env: *mut jni_sys::JNIEnv) -> bool {
             cat("NewGlobalRef failed");
             return false;
         }
-        WRAP_LISTEN_MID.store(wrap as usize, Ordering::Release);
+        REWRITE_LISTEN_MID.store(wrap as usize, Ordering::Release);
         PROXY_CLASS_GLOBAL.store(g as usize, Ordering::Release);
         info!("phonestate: PhoneStateProxy loaded (dex {} bytes)", PHONE_PROXY_DEX.len());
+        alog(&format!("ensure: PhoneStateProxy loaded (dex {} bytes)", PHONE_PROXY_DEX.len()));
         true
     }
 }
 
 /// 在 hooked_transact_native 拦到 ITelephonyRegistry.listenWithEventList 的请求 Parcel 时调用：
-/// 把 listener binder 原位换成代理 binder。返回 true 表示已替换。
-pub(super) fn wrap_listen(env: *mut jni_sys::JNIEnv, parcel: jni_sys::jobject) -> bool {
-    if parcel.is_null() {
-        return false;
+/// 调 Java 侧 rewriteListen 生成一个把 listener 换成代理 binder 的新 Parcel（原 Parcel 不能原位改，
+/// 那样会在 Parcel.mObjects 里留重复偏移）。返回新 Parcel 局部引用（调用方 transact 后
+/// 用 recycle_parcel 回收）；失败/不匹配返回空。
+pub(super) fn wrap_listen(env: *mut jni_sys::JNIEnv, parcel: jni_sys::jobject) -> jni_sys::jobject {
+    if env.is_null() || parcel.is_null() {
+        return ptr::null_mut();
     }
     unsafe {
         if !ensure_phone_proxy(env) {
-            return false;
+            alog("wrap_listen: ensure_phone_proxy failed");
+            return ptr::null_mut();
         }
         let api = &(**env).v1_2;
         let cls = PROXY_CLASS_GLOBAL.load(Ordering::Acquire) as jni_sys::jclass;
-        let mid = WRAP_LISTEN_MID.load(Ordering::Acquire) as jni_sys::jmethodID;
+        let mid = REWRITE_LISTEN_MID.load(Ordering::Acquire) as jni_sys::jmethodID;
         if cls.is_null() || mid.is_null() {
-            return false;
+            return ptr::null_mut();
         }
         let args = [jni_sys::jvalue { l: parcel }];
-        let ret = (api.CallStaticIntMethodA)(env, cls, mid, args.as_ptr());
-        if clear_exception(env) {
-            warn!("phonestate: wrapListen threw exception");
-            return false;
+        let out = (api.CallStaticObjectMethodA)(env, cls, mid, args.as_ptr());
+        let had_exc = clear_exception(env);
+        if had_exc {
+            warn!("phonestate: rewriteListen threw exception");
+            alog("wrap_listen: rewriteListen threw exception");
         }
-        if ret != 0 {
-            let n = DELIVER_COUNT.fetch_add(1, Ordering::Relaxed);
-            let _ = n;
-            info!("phonestate: listener binder swapped to proxy");
-            true
+        if out.is_null() {
+            alog("wrap_listen: rewriteListen returned null");
         } else {
-            false
+            info!("phonestate: listener binder swapped to proxy");
+            alog("wrap_listen: listener binder swapped to proxy (new parcel)");
         }
+        out
+    }
+}
+
+/// 调完 transact 后回收 rewriteListen 新建的 Parcel 并删除其局部引用。
+pub(super) fn recycle_parcel(env: *mut jni_sys::JNIEnv, parcel: jni_sys::jobject) {
+    if env.is_null() || parcel.is_null() {
+        return;
+    }
+    unsafe {
+        let api = &(**env).v1_2;
+        let cls = (api.FindClass)(env, c"android/os/Parcel".as_ptr());
+        if !clear_exception(env) && !cls.is_null() {
+            let mid = (api.GetMethodID)(env, cls, c"recycle".as_ptr(), c"()V".as_ptr());
+            if !clear_exception(env) && !mid.is_null() {
+                (api.CallVoidMethodA)(env, parcel, mid, ptr::null());
+                clear_exception(env);
+            }
+            (api.DeleteLocalRef)(env, cls);
+        }
+        (api.DeleteLocalRef)(env, parcel);
     }
 }
 
@@ -361,9 +408,15 @@ fn finish_deliver(
             jni::objects::JValue::Int(1),
         ],
     );
-    let ok = r.is_ok();
+    let ok = match r {
+        Ok(v) => v.z().unwrap_or(false),
+        Err(_) => {
+            jenv.exception_clear();
+            false
+        }
+    };
     if !ok {
-        jenv.exception_clear();
+        alog(&format!("deliver: orig.transact failed code={code}"));
     }
     let _ = jenv.call_method(parcel, jni_str!("recycle"), jni_sig!("()V"), &[]);
     jenv.exception_clear();
@@ -378,9 +431,11 @@ fn finish_deliver(
 
 fn deliver_typed_object(jenv: &mut Env, orig: &JObject, code: i32, obj: &JObject) -> bool {
     let Some(parcel) = new_parcel(jenv) else {
+        alog("deliver_typed_object: Parcel.obtain failed");
         return false;
     };
     if !write_listener_token(jenv, &parcel) {
+        alog("deliver_typed_object: writeInterfaceToken failed");
         return false;
     }
     let w = jenv.call_method(
@@ -391,6 +446,7 @@ fn deliver_typed_object(jenv: &mut Env, orig: &JObject, code: i32, obj: &JObject
     );
     if w.is_err() {
         jenv.exception_clear();
+        alog("deliver_typed_object: writeTypedObject threw");
         return false;
     }
     finish_deliver(jenv, orig, &parcel, code)
@@ -398,9 +454,11 @@ fn deliver_typed_object(jenv: &mut Env, orig: &JObject, code: i32, obj: &JObject
 
 fn deliver_typed_list(jenv: &mut Env, orig: &JObject, code: i32, list: &JObject) -> bool {
     let Some(parcel) = new_parcel(jenv) else {
+        alog("deliver_typed_list: Parcel.obtain failed");
         return false;
     };
     if !write_listener_token(jenv, &parcel) {
+        alog("deliver_typed_list: writeInterfaceToken failed");
         return false;
     }
     let w = jenv.call_method(
@@ -411,6 +469,7 @@ fn deliver_typed_list(jenv: &mut Env, orig: &JObject, code: i32, list: &JObject)
     );
     if w.is_err() {
         jenv.exception_clear();
+        alog("deliver_typed_list: writeTypedList threw");
         return false;
     }
     finish_deliver(jenv, orig, &parcel, code)
@@ -418,9 +477,11 @@ fn deliver_typed_list(jenv: &mut Env, orig: &JObject, code: i32, list: &JObject)
 
 fn deliver_int(jenv: &mut Env, orig: &JObject, code: i32, value: i32) -> bool {
     let Some(parcel) = new_parcel(jenv) else {
+        alog("deliver_int: Parcel.obtain failed");
         return false;
     };
     if !write_listener_token(jenv, &parcel) {
+        alog("deliver_int: writeInterfaceToken failed");
         return false;
     }
     let w = jenv.call_method(
@@ -431,6 +492,7 @@ fn deliver_int(jenv: &mut Env, orig: &JObject, code: i32, value: i32) -> bool {
     );
     if w.is_err() {
         jenv.exception_clear();
+        alog("deliver_int: writeInt threw");
         return false;
     }
     finish_deliver(jenv, orig, &parcel, code)
@@ -438,9 +500,11 @@ fn deliver_int(jenv: &mut Env, orig: &JObject, code: i32, value: i32) -> bool {
 
 fn deliver_two_ints(jenv: &mut Env, orig: &JObject, code: i32, a: i32, b: i32) -> bool {
     let Some(parcel) = new_parcel(jenv) else {
+        alog("deliver_two_ints: Parcel.obtain failed");
         return false;
     };
     if !write_listener_token(jenv, &parcel) {
+        alog("deliver_two_ints: writeInterfaceToken failed");
         return false;
     }
     for v in [a, b] {
@@ -452,6 +516,7 @@ fn deliver_two_ints(jenv: &mut Env, orig: &JObject, code: i32, a: i32, b: i32) -
         );
         if w.is_err() {
             jenv.exception_clear();
+            alog("deliver_two_ints: writeInt threw");
             return false;
         }
     }
@@ -464,12 +529,19 @@ const TX_DATA_CONNECTION_STATE_CHANGED: i32 = 8;
 const TX_SIGNAL_STRENGTHS_CHANGED: i32 = 10;
 const TX_CELL_INFO_CHANGED: i32 = 11;
 const TX_DISPLAY_INFO_CHANGED: i32 = 21;
+const TX_ACTIVE_DATA_SUB_ID_CHANGED: i32 = 23;
+const TX_RADIO_POWER_STATE_CHANGED: i32 = 24;
+/// 假 SIM 的默认订阅 ID（与 binder.rs 的 ACTIVE_SUB_ID 一致）。
+const SIM_ACTIVE_SUB_ID: i32 = 1;
+/// TelephonyManager.RADIO_POWER_STATE_ON
+const RADIO_POWER_STATE_ON: i32 = 1;
 
 fn deliver_for_code(jenv: &mut Env, orig: &JObject, code: i32, cfg: &BinderConfig) -> bool {
     match code {
         TX_SERVICE_STATE_CHANGED => {
             let Some(ss) = binder::sim_build_service_state(jenv, cfg) else {
                 jenv.exception_clear();
+                alog("deliver: sim_build_service_state failed");
                 return false;
             };
             deliver_typed_object(jenv, orig, code, &ss)
@@ -477,6 +549,7 @@ fn deliver_for_code(jenv: &mut Env, orig: &JObject, code: i32, cfg: &BinderConfi
         TX_SIGNAL_STRENGTHS_CHANGED => {
             let Some(ss) = binder::sim_build_signal_strength(jenv, cfg) else {
                 jenv.exception_clear();
+                alog("deliver: sim_build_signal_strength failed");
                 return false;
             };
             deliver_typed_object(jenv, orig, code, &ss)
@@ -484,9 +557,11 @@ fn deliver_for_code(jenv: &mut Env, orig: &JObject, code: i32, cfg: &BinderConfi
         TX_CELL_INFO_CHANGED => {
             let Some(info) = binder::sim_build_cell_info(jenv, cfg) else {
                 jenv.exception_clear();
+                alog("deliver: sim_build_cell_info failed");
                 return false;
             };
             let Some(list) = binder::new_array_list(jenv) else {
+                alog("deliver: new_array_list failed");
                 return false;
             };
             binder::array_list_add(jenv, &list, &info);
@@ -502,6 +577,7 @@ fn deliver_for_code(jenv: &mut Env, orig: &JObject, code: i32, cfg: &BinderConfi
         TX_DISPLAY_INFO_CHANGED => {
             let Ok(cls) = jenv.find_class(jni_str!("android/telephony/TelephonyDisplayInfo")) else {
                 jenv.exception_clear();
+                alog("deliver: find TelephonyDisplayInfo failed");
                 return false;
             };
             let net = cfg.mobile_network.telephony_type_code();
@@ -515,9 +591,16 @@ fn deliver_for_code(jenv: &mut Env, orig: &JObject, code: i32, cfg: &BinderConfi
             );
             let Ok(obj) = obj else {
                 jenv.exception_clear();
+                alog("deliver: new TelephonyDisplayInfo failed");
                 return false;
             };
             deliver_typed_object(jenv, orig, code, &obj)
+        }
+        TX_ACTIVE_DATA_SUB_ID_CHANGED => {
+            deliver_int(jenv, orig, code, SIM_ACTIVE_SUB_ID)
+        }
+        TX_RADIO_POWER_STATE_CHANGED => {
+            deliver_int(jenv, orig, code, RADIO_POWER_STATE_ON)
         }
         _ => false,
     }
@@ -537,11 +620,17 @@ unsafe extern "C" fn phone_proxy_native_on_transact(
     if env.is_null() || orig.is_null() {
         return false;
     }
+    let seq = PUSH_COUNT.fetch_add(1, Ordering::Relaxed);
     let Some(cfg) = binder::binder_config() else {
+        alog("nativeOnTransact: binder_config None");
         return false;
     };
     if !cfg.force_cellular {
+        alog("nativeOnTransact: force_cellular=false");
         return false;
+    }
+    if seq < 24 {
+        alog(&format!("nativeOnTransact: code={code}"));
     }
     let mut unowned = unsafe { EnvUnowned::from_raw(env) };
     let handled = unowned
@@ -550,5 +639,8 @@ unsafe extern "C" fn phone_proxy_native_on_transact(
             Ok(deliver_for_code(jenv, &orig_obj, code, cfg))
         })
         .resolve::<ThrowRuntimeExAndDefault>();
+    if seq < 24 {
+        alog(&format!("nativeOnTransact: code={code} handled={handled}"));
+    }
     handled
 }
