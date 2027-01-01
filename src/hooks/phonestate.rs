@@ -1,0 +1,554 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// 自研：SIM 推送回调（TelephonyCallback → IPhoneStateListener）代理。
+//
+// 系统服务 TelephonyRegistry 会把真实的 ServiceState / SignalStrength / CellInfo /
+// DataConnectionState / TelephonyDisplayInfo 用 oneway 事务主动推给 App 注册时传过去的
+// IPhoneStateListener binder（走 App 进程的 Binder.onTransact，不经过 BinderProxy.transactNative，
+// 所以拦系统服务回包那套碰不到它）。
+//
+// 做法（全程只在当前 App 进程内存里）：
+// 1) binder.rs 拦到 ITelephonyRegistry.listenWithEventList(4) 的请求 Parcel 时调
+//    wrap_listen：用进程内 InMemoryDexClassLoader 载入 phonestate.dex 里的
+//    zf.telephony.PhoneStateProxy，把请求里的 listener binder 原位替换成代理 binder；
+// 2) 回调进来时代理的 onTransact 调本文件的 nativeOnTransact：按事件号造伪造对象，
+//    写一个新 Parcel 调原 binder.transact（本地 binder 直接同步走原 onTransact），
+//    原 IPhoneStateListenerStub 照常把伪造对象分发给 App 的 executor；
+// 3) 其它事件（通话状态等）原样转发。
+
+use std::ffi::{c_char, c_void};
+use std::mem::ManuallyDrop;
+use std::ptr;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+
+use jni::errors::ThrowRuntimeExAndDefault;
+use jni::objects::JObject;
+use jni::sys as jni_sys;
+use jni::{Env, EnvUnowned, jni_sig, jni_str};
+use log::{info, warn};
+
+use super::binder::{self, BinderConfig};
+
+/// 由 src/hooks/phoneproxy/PhoneStateProxy.java 编译出的内存 dex（~3KB）。
+const PHONE_PROXY_DEX: &[u8] = include_bytes!("phonestate.dex");
+const PHONE_PROXY_CLASS: &str = "zf.telephony.PhoneStateProxy";
+const LISTENER_DESCRIPTOR: &str = "com.android.internal.telephony.IPhoneStateListener";
+
+/// zf.telephony.PhoneStateProxy 的 jclass 全局引用（0 = 尚未加载）。
+static PROXY_CLASS_GLOBAL: AtomicUsize = AtomicUsize::new(0);
+/// PhoneStateProxy.wrapListen(Parcel)I 的方法 ID。
+static WRAP_LISTEN_MID: AtomicUsize = AtomicUsize::new(0);
+/// 已伪造的推送回调计数（日志限流用）。
+static DELIVER_COUNT: AtomicU32 = AtomicU32::new(0);
+/// 加载/RegisterNatives 只做一次，串行化避免并发首次加载。
+static INIT_LOCK: Mutex<()> = Mutex::new(());
+
+unsafe fn clear_exception(env: *mut jni_sys::JNIEnv) -> bool {
+    unsafe {
+        let api = &(**env).v1_2;
+        let pending = (api.ExceptionCheck)(env);
+        if pending {
+            (api.ExceptionClear)(env);
+        }
+        pending
+    }
+}
+
+unsafe fn new_jstring(env: *mut jni_sys::JNIEnv, value: &str) -> jni_sys::jstring {
+    unsafe {
+        let api = &(**env).v1_2;
+        let utf16: Vec<u16> = value.encode_utf16().collect();
+        (api.NewString)(env, utf16.as_ptr(), utf16.len() as jni_sys::jsize)
+    }
+}
+
+/// 首次调用时把 phonestate.dex 用 InMemoryDexClassLoader 载入本进程，注册 nativeOnTransact，
+/// 缓存 jclass 全局引用和 wrapListen 方法 ID。只在 App 进程内生效，不改任何系统状态。
+unsafe fn ensure_phone_proxy(env: *mut jni_sys::JNIEnv) -> bool {
+    if env.is_null() {
+        return false;
+    }
+    if PROXY_CLASS_GLOBAL.load(Ordering::Acquire) != 0 {
+        return true;
+    }
+    let Ok(_guard) = INIT_LOCK.lock() else {
+        return false;
+    };
+    if PROXY_CLASS_GLOBAL.load(Ordering::Acquire) != 0 {
+        return true;
+    }
+    unsafe {
+        let api = &(**env).v1_2;
+        let cat = |msg: &str| warn!("phonestate: {msg}");
+
+        // 1) ByteBuffer.allocateDirect(len) → put(dex) → position(0)
+        let bb_cls = (api.FindClass)(env, c"java/nio/ByteBuffer".as_ptr());
+        if clear_exception(env) || bb_cls.is_null() {
+            cat("FindClass ByteBuffer failed");
+            return false;
+        }
+        let alloc = (api.GetStaticMethodID)(
+            env,
+            bb_cls,
+            c"allocateDirect".as_ptr(),
+            c"(I)Ljava/nio/ByteBuffer;".as_ptr(),
+        );
+        if clear_exception(env) || alloc.is_null() {
+            cat("GetStaticMethodID allocateDirect failed");
+            return false;
+        }
+        let len = PHONE_PROXY_DEX.len() as jni_sys::jint;
+        let a_len = [jni_sys::jvalue { i: len }];
+        let buf = (api.CallStaticObjectMethodA)(env, bb_cls, alloc, a_len.as_ptr());
+        if clear_exception(env) || buf.is_null() {
+            cat("ByteBuffer.allocateDirect failed");
+            return false;
+        }
+        let bytes = (api.NewByteArray)(env, len);
+        if clear_exception(env) || bytes.is_null() {
+            cat("NewByteArray failed");
+            return false;
+        }
+        (api.SetByteArrayRegion)(
+            env,
+            bytes,
+            0,
+            len,
+            PHONE_PROXY_DEX.as_ptr() as *const jni_sys::jbyte,
+        );
+        if clear_exception(env) {
+            cat("SetByteArrayRegion failed");
+            return false;
+        }
+        let put = (api.GetMethodID)(
+            env,
+            bb_cls,
+            c"put".as_ptr(),
+            c"([B)Ljava/nio/ByteBuffer;".as_ptr(),
+        );
+        if clear_exception(env) || put.is_null() {
+            cat("GetMethodID put failed");
+            return false;
+        }
+        let a_put = [jni_sys::jvalue { l: bytes }];
+        let put_ret = (api.CallObjectMethodA)(env, buf, put, a_put.as_ptr());
+        if !put_ret.is_null() {
+            (api.DeleteLocalRef)(env, put_ret);
+        }
+        if clear_exception(env) {
+            cat("ByteBuffer.put failed");
+            return false;
+        }
+        let pos = (api.GetMethodID)(
+            env,
+            bb_cls,
+            c"position".as_ptr(),
+            c"(I)Ljava/nio/ByteBuffer;".as_ptr(),
+        );
+        if clear_exception(env) || pos.is_null() {
+            cat("GetMethodID position failed");
+            return false;
+        }
+        let a_pos = [jni_sys::jvalue { i: 0 }];
+        let pos_ret = (api.CallObjectMethodA)(env, buf, pos, a_pos.as_ptr());
+        if !pos_ret.is_null() {
+            (api.DeleteLocalRef)(env, pos_ret);
+        }
+        if clear_exception(env) {
+            cat("ByteBuffer.position failed");
+            return false;
+        }
+
+        // 2) 父加载器用系统 ClassLoader（代理类只引用框架公开类，不依赖 App 的类）
+        let cl_cls = (api.FindClass)(env, c"java/lang/ClassLoader".as_ptr());
+        if clear_exception(env) || cl_cls.is_null() {
+            cat("FindClass ClassLoader failed");
+            return false;
+        }
+        let get_sys = (api.GetStaticMethodID)(
+            env,
+            cl_cls,
+            c"getSystemClassLoader".as_ptr(),
+            c"()Ljava/lang/ClassLoader;".as_ptr(),
+        );
+        let mut parent: jni_sys::jobject = ptr::null_mut();
+        if !clear_exception(env) && !get_sys.is_null() {
+            parent = (api.CallStaticObjectMethodA)(env, cl_cls, get_sys, ptr::null());
+            if clear_exception(env) {
+                parent = ptr::null_mut();
+            }
+        }
+
+        // 3) new InMemoryDexClassLoader(buf, parent)
+        let idcl_cls = (api.FindClass)(env, c"dalvik/system/InMemoryDexClassLoader".as_ptr());
+        if clear_exception(env) || idcl_cls.is_null() {
+            cat("FindClass InMemoryDexClassLoader failed");
+            return false;
+        }
+        let ctor = (api.GetMethodID)(
+            env,
+            idcl_cls,
+            c"<init>".as_ptr(),
+            c"(Ljava/nio/ByteBuffer;Ljava/lang/ClassLoader;)V".as_ptr(),
+        );
+        if clear_exception(env) || ctor.is_null() {
+            cat("GetMethodID InMemoryDexClassLoader.<init> failed");
+            return false;
+        }
+        let a_ctor = [
+            jni_sys::jvalue { l: buf },
+            jni_sys::jvalue { l: parent },
+        ];
+        let loader = (api.NewObjectA)(env, idcl_cls, ctor, a_ctor.as_ptr());
+        if clear_exception(env) || loader.is_null() {
+            cat("InMemoryDexClassLoader ctor failed");
+            return false;
+        }
+
+        // 4) loadClass("zf.telephony.PhoneStateProxy")
+        let load = (api.GetMethodID)(
+            env,
+            cl_cls,
+            c"loadClass".as_ptr(),
+            c"(Ljava/lang/String;)Ljava/lang/Class;".as_ptr(),
+        );
+        if clear_exception(env) || load.is_null() {
+            cat("GetMethodID loadClass failed");
+            return false;
+        }
+        let cls_name = new_jstring(env, PHONE_PROXY_CLASS);
+        if cls_name.is_null() {
+            clear_exception(env);
+            cat("new String failed");
+            return false;
+        }
+        let a_load = [jni_sys::jvalue { l: cls_name }];
+        let cls = (api.CallObjectMethodA)(env, loader, load, a_load.as_ptr());
+        if clear_exception(env) || cls.is_null() {
+            cat("loadClass PhoneStateProxy failed");
+            return false;
+        }
+
+        // 5) RegisterNatives(nativeOnTransact)
+        let mut method = [jni_sys::JNINativeMethod {
+            name: c"nativeOnTransact".as_ptr() as *mut c_char,
+            signature: c"(Landroid/os/IBinder;ILandroid/os/Parcel;Landroid/os/Parcel;I)Z".as_ptr()
+                as *mut c_char,
+            fnPtr: phone_proxy_native_on_transact as *mut c_void,
+        }];
+        let rc = (api.RegisterNatives)(env, cls, method.as_mut_ptr(), 1);
+        if rc != 0 || clear_exception(env) {
+            cat("RegisterNatives failed");
+            return false;
+        }
+
+        // 6) 缓存 wrapListen(Parcel)I 方法 ID 与 jclass 全局引用
+        let wrap = (api.GetStaticMethodID)(
+            env,
+            cls,
+            c"wrapListen".as_ptr(),
+            c"(Landroid/os/Parcel;)I".as_ptr(),
+        );
+        if clear_exception(env) || wrap.is_null() {
+            cat("GetStaticMethodID wrapListen failed");
+            return false;
+        }
+        let g = (api.NewGlobalRef)(env, cls);
+        if g.is_null() {
+            cat("NewGlobalRef failed");
+            return false;
+        }
+        WRAP_LISTEN_MID.store(wrap as usize, Ordering::Release);
+        PROXY_CLASS_GLOBAL.store(g as usize, Ordering::Release);
+        info!("phonestate: PhoneStateProxy loaded (dex {} bytes)", PHONE_PROXY_DEX.len());
+        true
+    }
+}
+
+/// 在 hooked_transact_native 拦到 ITelephonyRegistry.listenWithEventList 的请求 Parcel 时调用：
+/// 把 listener binder 原位换成代理 binder。返回 true 表示已替换。
+pub(super) fn wrap_listen(env: *mut jni_sys::JNIEnv, parcel: jni_sys::jobject) -> bool {
+    if parcel.is_null() {
+        return false;
+    }
+    unsafe {
+        if !ensure_phone_proxy(env) {
+            return false;
+        }
+        let api = &(**env).v1_2;
+        let cls = PROXY_CLASS_GLOBAL.load(Ordering::Acquire) as jni_sys::jclass;
+        let mid = WRAP_LISTEN_MID.load(Ordering::Acquire) as jni_sys::jmethodID;
+        if cls.is_null() || mid.is_null() {
+            return false;
+        }
+        let args = [jni_sys::jvalue { l: parcel }];
+        let ret = (api.CallStaticIntMethodA)(env, cls, mid, args.as_ptr());
+        if clear_exception(env) {
+            warn!("phonestate: wrapListen threw exception");
+            return false;
+        }
+        if ret != 0 {
+            let n = DELIVER_COUNT.fetch_add(1, Ordering::Relaxed);
+            let _ = n;
+            info!("phonestate: listener binder swapped to proxy");
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn new_parcel<'local>(jenv: &mut Env<'local>) -> Option<JObject<'local>> {
+    let cls = match jenv.find_class(jni_str!("android/os/Parcel")) {
+        Ok(c) => c,
+        Err(_) => {
+            jenv.exception_clear();
+            return None;
+        }
+    };
+    match jenv
+        .call_static_method(
+            &cls,
+            jni_str!("obtain"),
+            jni_sig!("()Landroid/os/Parcel;"),
+            &[],
+        )
+        .and_then(|v| v.l())
+    {
+        Ok(p) => Some(p),
+        Err(_) => {
+            jenv.exception_clear();
+            None
+        }
+    }
+}
+
+fn write_listener_token(jenv: &mut Env, parcel: &JObject) -> bool {
+    let Ok(desc) = jenv.new_string(LISTENER_DESCRIPTOR) else {
+        jenv.exception_clear();
+        return false;
+    };
+    let ok = jenv
+        .call_method(
+            parcel,
+            jni_str!("writeInterfaceToken"),
+            jni_sig!("(Ljava/lang/String;)V"),
+            &[jni::objects::JValue::Object(&desc)],
+        )
+        .is_ok();
+    if !ok {
+        jenv.exception_clear();
+    }
+    ok
+}
+
+/// 用新 Parcel 把（伪造的）回调参数转交给 App 自己的 IPhoneStateListenerStub。
+fn finish_deliver(
+    jenv: &mut Env,
+    orig: &JObject,
+    parcel: &JObject,
+    code: i32,
+) -> bool {
+    let null = JObject::null();
+    let r = jenv.call_method(
+        orig,
+        jni_str!("transact"),
+        jni_sig!("(ILandroid/os/Parcel;Landroid/os/Parcel;I)Z"),
+        &[
+            jni::objects::JValue::Int(code),
+            jni::objects::JValue::Object(parcel),
+            jni::objects::JValue::Object(&null),
+            jni::objects::JValue::Int(1),
+        ],
+    );
+    let ok = r.is_ok();
+    if !ok {
+        jenv.exception_clear();
+    }
+    let _ = jenv.call_method(parcel, jni_str!("recycle"), jni_sig!("()V"), &[]);
+    jenv.exception_clear();
+    if ok {
+        let n = DELIVER_COUNT.fetch_add(1, Ordering::Relaxed);
+        if n < 16 {
+            info!("phonestate: push callback code={code} spoofed (#{})", n + 1);
+        }
+    }
+    ok
+}
+
+fn deliver_typed_object(jenv: &mut Env, orig: &JObject, code: i32, obj: &JObject) -> bool {
+    let Some(parcel) = new_parcel(jenv) else {
+        return false;
+    };
+    if !write_listener_token(jenv, &parcel) {
+        return false;
+    }
+    let w = jenv.call_method(
+        &parcel,
+        jni_str!("writeTypedObject"),
+        jni_sig!("(Landroid/os/Parcelable;I)V"),
+        &[jni::objects::JValue::Object(obj), jni::objects::JValue::Int(0)],
+    );
+    if w.is_err() {
+        jenv.exception_clear();
+        return false;
+    }
+    finish_deliver(jenv, orig, &parcel, code)
+}
+
+fn deliver_typed_list(jenv: &mut Env, orig: &JObject, code: i32, list: &JObject) -> bool {
+    let Some(parcel) = new_parcel(jenv) else {
+        return false;
+    };
+    if !write_listener_token(jenv, &parcel) {
+        return false;
+    }
+    let w = jenv.call_method(
+        &parcel,
+        jni_str!("writeTypedList"),
+        jni_sig!("(Ljava/util/List;)V"),
+        &[jni::objects::JValue::Object(list)],
+    );
+    if w.is_err() {
+        jenv.exception_clear();
+        return false;
+    }
+    finish_deliver(jenv, orig, &parcel, code)
+}
+
+fn deliver_int(jenv: &mut Env, orig: &JObject, code: i32, value: i32) -> bool {
+    let Some(parcel) = new_parcel(jenv) else {
+        return false;
+    };
+    if !write_listener_token(jenv, &parcel) {
+        return false;
+    }
+    let w = jenv.call_method(
+        &parcel,
+        jni_str!("writeInt"),
+        jni_sig!("(I)V"),
+        &[jni::objects::JValue::Int(value)],
+    );
+    if w.is_err() {
+        jenv.exception_clear();
+        return false;
+    }
+    finish_deliver(jenv, orig, &parcel, code)
+}
+
+fn deliver_two_ints(jenv: &mut Env, orig: &JObject, code: i32, a: i32, b: i32) -> bool {
+    let Some(parcel) = new_parcel(jenv) else {
+        return false;
+    };
+    if !write_listener_token(jenv, &parcel) {
+        return false;
+    }
+    for v in [a, b] {
+        let w = jenv.call_method(
+            &parcel,
+            jni_str!("writeInt"),
+            jni_sig!("(I)V"),
+            &[jni::objects::JValue::Int(v)],
+        );
+        if w.is_err() {
+            jenv.exception_clear();
+            return false;
+        }
+    }
+    finish_deliver(jenv, orig, &parcel, code)
+}
+
+/// IPhoneStateListener 各事务号（Android 15 / IPhoneStateListener.Stub）。
+const TX_SERVICE_STATE_CHANGED: i32 = 1;
+const TX_DATA_CONNECTION_STATE_CHANGED: i32 = 8;
+const TX_SIGNAL_STRENGTHS_CHANGED: i32 = 10;
+const TX_CELL_INFO_CHANGED: i32 = 11;
+const TX_DISPLAY_INFO_CHANGED: i32 = 21;
+
+fn deliver_for_code(jenv: &mut Env, orig: &JObject, code: i32, cfg: &BinderConfig) -> bool {
+    match code {
+        TX_SERVICE_STATE_CHANGED => {
+            let Some(ss) = binder::sim_build_service_state(jenv, cfg) else {
+                jenv.exception_clear();
+                return false;
+            };
+            deliver_typed_object(jenv, orig, code, &ss)
+        }
+        TX_SIGNAL_STRENGTHS_CHANGED => {
+            let Some(ss) = binder::sim_build_signal_strength(jenv, cfg) else {
+                jenv.exception_clear();
+                return false;
+            };
+            deliver_typed_object(jenv, orig, code, &ss)
+        }
+        TX_CELL_INFO_CHANGED => {
+            let Some(info) = binder::sim_build_cell_info(jenv, cfg) else {
+                jenv.exception_clear();
+                return false;
+            };
+            let Some(list) = binder::new_array_list(jenv) else {
+                return false;
+            };
+            binder::array_list_add(jenv, &list, &info);
+            deliver_typed_list(jenv, orig, code, &list)
+        }
+        TX_DATA_CONNECTION_STATE_CHANGED => deliver_two_ints(
+            jenv,
+            orig,
+            code,
+            binder::TELEPHONY_DATA_CONNECTED,
+            cfg.mobile_network.telephony_type_code(),
+        ),
+        TX_DISPLAY_INFO_CHANGED => {
+            let Ok(cls) = jenv.find_class(jni_str!("android/telephony/TelephonyDisplayInfo")) else {
+                jenv.exception_clear();
+                return false;
+            };
+            let net = cfg.mobile_network.telephony_type_code();
+            let obj = jenv.new_object(
+                &cls,
+                jni_sig!("(II)V"),
+                &[
+                    jni::objects::JValue::Int(net),
+                    jni::objects::JValue::Int(0),
+                ],
+            );
+            let Ok(obj) = obj else {
+                jenv.exception_clear();
+                return false;
+            };
+            deliver_typed_object(jenv, orig, code, &obj)
+        }
+        _ => false,
+    }
+}
+
+/// PhoneStateProxy.nativeOnTransact 的 native 实现。
+/// 返回 1 表示已伪造并转交；0 由 Java 侧把原 Parcel 原样转给原 binder。
+unsafe extern "C" fn phone_proxy_native_on_transact(
+    env: *mut jni_sys::JNIEnv,
+    _cls: jni_sys::jclass,
+    orig: jni_sys::jobject,
+    code: jni_sys::jint,
+    _data: jni_sys::jobject,
+    _reply: jni_sys::jobject,
+    _flags: jni_sys::jint,
+) -> jni_sys::jboolean {
+    if env.is_null() || orig.is_null() {
+        return 0;
+    }
+    let Some(cfg) = binder::binder_config() else {
+        return 0;
+    };
+    if !cfg.force_cellular {
+        return 0;
+    }
+    let mut unowned = unsafe { EnvUnowned::from_raw(env) };
+    let handled = unowned
+        .with_env(|jenv| -> Result<bool, jni::errors::Error> {
+            let orig_obj = ManuallyDrop::new(unsafe { JObject::from_raw(jenv, orig) });
+            Ok(deliver_for_code(jenv, &orig_obj, code, cfg))
+        })
+        .resolve::<ThrowRuntimeExAndDefault>();
+    if handled { 1 } else { 0 }
+}

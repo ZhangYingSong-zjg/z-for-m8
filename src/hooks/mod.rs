@@ -3,6 +3,7 @@
 
 mod binder;
 mod cpu_profile;
+mod phonestate;
 mod msa_oaid;
 mod native;
 mod power;

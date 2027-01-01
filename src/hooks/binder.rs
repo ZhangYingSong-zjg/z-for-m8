@@ -75,7 +75,7 @@ const CAP_TEMPORARILY_NOT_METERED: i64 = 1 << 25;
 const CAP_LOCAL_NETWORK: i64 = 1 << 36;
 const CAP_NOT_BANDWIDTH_CONSTRAINED: i64 = 1 << 37;
 
-const TELEPHONY_DATA_CONNECTED: i32 = 2;
+pub(super) const TELEPHONY_DATA_CONNECTED: i32 = 2;
 const TELEPHONY_SIM_STATE_READY: i32 = 5;
 const TELEPHONY_SIM_STATE_ABSENT: i32 = 1;
 const TELEPHONY_PHONE_TYPE_GSM: i32 = 1;
@@ -129,6 +129,7 @@ enum ServiceKind {
     Oaid,
     MsaId,
     Display,
+    TelephonyRegistry,
     Other,
 }
 
@@ -195,10 +196,16 @@ enum MethodAction {
     OaidEmpty,
     OaidFlagTrue,
     GetDisplayInfo,
+    TelephonyRegistryListen,
     ListServices,
 }
 
 static BINDER_CFG: OnceLock<BinderConfig> = OnceLock::new();
+
+/// 供同模块的 phonestate.rs 读取本轮 SIM 配置（carrier / 制式 / force_cellular）。
+pub(super) fn binder_config() -> Option<&'static BinderConfig> {
+    BINDER_CFG.get()
+}
 static ORIG_TRANSACT_NATIVE: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static ORIG_LIST_AUDIO_PORTS: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static PROXY_CACHE: OnceLock<Mutex<HashMap<(i64, i32), ServiceKind>>> = OnceLock::new();
@@ -387,6 +394,12 @@ unsafe extern "C" fn hooked_transact_native(
                     &data_obj,
                     "com.android.internal.telephony.ISub",
                 );
+            } else if act == MethodAction::TelephonyRegistryListen {
+                // 推送回调入口：把 listenWithEventList 里的 IPhoneStateListener binder
+                // 原位换成代理 binder，后续 system_server 推回来的真实状态才会经过我们。
+                if !super::phonestate::wrap_listen(raw_env, data) {
+                    diag("phonestate: wrap_listen no-op");
+                }
             }
             action = act;
             Ok(())
@@ -796,6 +809,7 @@ unsafe extern "C" fn hooked_transact_native(
                         patch_display_info_reply(jenv, &reply_obj, display);
                     }
                 }
+                MethodAction::TelephonyRegistryListen => {}
                 MethodAction::ListServices => {
                     filter_service_list_reply(jenv, &reply_obj);
                 }
@@ -897,6 +911,7 @@ fn classify_proxy(jenv: &mut Env, proxy: &JObject) -> ServiceKind {
         // MSA 旧版 SDK 的 AIDL：getOAID/getAAID/getVAID/isDataArrived/isSupported/shutDown。
         "com.bun.lib.MsaIdInterface" => ServiceKind::MsaId,
         "android.hardware.display.IDisplayManager" => ServiceKind::Display,
+        "com.android.internal.telephony.ITelephonyRegistry" => ServiceKind::TelephonyRegistry,
         _ => ServiceKind::Other,
     };
     info!("binder classify: desc={desc} kind={kind:?}");
@@ -1007,6 +1022,10 @@ fn fallback_tx_name(
         ServiceKind::Display => &[(
             jni_str!("TRANSACTION_getDisplayInfo"),
             "getDisplayInfo",
+        )],
+        ServiceKind::TelephonyRegistry => &[(
+            jni_str!("TRANSACTION_listenWithEventList"),
+            "listenWithEventList",
         )],
         ServiceKind::Telephony => &[
             (jni_str!("TRANSACTION_getImeiForSlot"), "getImeiForSlot"),
@@ -1297,6 +1316,12 @@ fn resolve_action(
             }
             11u8
         }
+        ServiceKind::TelephonyRegistry => {
+            if !cfg.force_cellular {
+                return MethodAction::None;
+            }
+            12u8
+        }
         _ => return MethodAction::None,
     };
 
@@ -1321,6 +1346,9 @@ fn resolve_action(
         ServiceKind::Battery => jni_str!("android/os/IBatteryPropertiesRegistrar$Stub"),
         ServiceKind::BatteryStats => jni_str!("com/android/internal/app/IBatteryStats$Stub"),
         ServiceKind::Display => jni_str!("android/hardware/display/IDisplayManager$Stub"),
+        ServiceKind::TelephonyRegistry => {
+            jni_str!("com/android/internal/telephony/ITelephonyRegistry$Stub")
+        }
         _ => return MethodAction::None,
     };
 
@@ -1386,6 +1414,9 @@ fn resolve_action(
         ) => MethodAction::GetLinkProperties,
         (ServiceKind::Activity, "getMemoryInfo") => MethodAction::GetMemoryInfo,
         (ServiceKind::Display, "getDisplayInfo") => MethodAction::GetDisplayInfo,
+        (ServiceKind::TelephonyRegistry, "listenWithEventList") if cfg.force_cellular => {
+            MethodAction::TelephonyRegistryListen
+        }
         (ServiceKind::Activity, name) if name.starts_with("registerReceiver") => {
             MethodAction::RegisterReceiver
         }
@@ -3322,7 +3353,7 @@ fn sim_new_signal_strength_lte<'local>(jenv: &mut Env<'local>) -> Option<JObject
     .ok()
 }
 
-fn sim_build_service_state<'local>(
+pub(super) fn sim_build_service_state<'local>(
     jenv: &mut Env<'local>,
     cfg: &BinderConfig,
 ) -> Option<JObject<'local>> {
@@ -3434,7 +3465,7 @@ fn sim_build_service_state<'local>(
     Some(ss)
 }
 
-fn sim_build_signal_strength<'local>(
+pub(super) fn sim_build_signal_strength<'local>(
     jenv: &mut Env<'local>,
     cfg: &BinderConfig,
 ) -> Option<JObject<'local>> {
@@ -3453,7 +3484,7 @@ fn sim_build_signal_strength<'local>(
     Some(ss)
 }
 
-fn sim_build_cell_info<'local>(
+pub(super) fn sim_build_cell_info<'local>(
     jenv: &mut Env<'local>,
     cfg: &BinderConfig,
 ) -> Option<JObject<'local>> {
@@ -4650,7 +4681,7 @@ fn new_route_info<'local>(
     }
 }
 
-fn new_array_list<'local>(jenv: &mut Env<'local>) -> Option<JObject<'local>> {
+pub(super) fn new_array_list<'local>(jenv: &mut Env<'local>) -> Option<JObject<'local>> {
     let cls = jenv.find_class(jni_str!("java/util/ArrayList")).ok()?;
     match jenv.new_object(&cls, jni_sig!("()V"), &[]) {
         Ok(obj) => Some(obj),
@@ -4661,7 +4692,7 @@ fn new_array_list<'local>(jenv: &mut Env<'local>) -> Option<JObject<'local>> {
     }
 }
 
-fn array_list_add(jenv: &mut Env, list: &JObject, obj: &JObject) {
+pub(super) fn array_list_add(jenv: &mut Env, list: &JObject, obj: &JObject) {
     let _ = jenv.call_method(
         list,
         jni_str!("add"),
