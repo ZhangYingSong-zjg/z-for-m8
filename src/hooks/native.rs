@@ -2767,7 +2767,7 @@ pub(super) fn install(
     let (getprop_values, getprop_dump) = build_getprop_state(&hook_cfg.prop_values);
     let uname_release = hook_cfg.uname_release.as_deref().map(|s| s.as_bytes().to_vec());
     let uname_version = hook_cfg.uname_version.as_deref().map(|s| s.as_bytes().to_vec());
-    // /proc/sys/kernel/{osrelease,version} 与 uname 保持一致，避免直接读 proc 暴露真机内核。
+    // 内核文件：/proc/sys/kernel/{osrelease,version} 与 uname 保持一致。
     if let Some(ref rel) = uname_release {
         let mut data = rel.clone();
         data.push(b'\n');
@@ -2779,6 +2779,26 @@ pub(super) fn install(
         data.push(b'\n');
         let idx = fake_files.len();
         fake_files.push(make_fake_file(idx, "/proc/sys/kernel/version", data, None, 0o444));
+    }
+    // SoC / 设备树型号假文件（模板 soc_model / marketname）
+    if let Some(ref soc) = hook_cfg.soc_model {
+        for (path, data) in [
+            ("/sys/devices/soc0/machine", soc.as_bytes().to_vec()),
+            ("/sys/devices/soc0/family", b"Snapdragon".to_vec()),
+        ] {
+            let idx = fake_files.len();
+            fake_files.push(make_fake_file(idx, path, data, None, 0o444));
+        }
+    }
+    if let Some(ref market) = hook_cfg.marketname {
+        let model_bytes = market.as_bytes().to_vec();
+        for path in [
+            "/proc/device-tree/model",
+            "/sys/firmware/devicetree/base/model",
+        ] {
+            let idx = fake_files.len();
+            fake_files.push(make_fake_file(idx, path, model_bytes.clone(), None, 0o444));
+        }
     }
     let need_uname = uname_release.is_some() || uname_version.is_some();
     let need_exec_hook = !getprop_values.is_empty() || need_uname;

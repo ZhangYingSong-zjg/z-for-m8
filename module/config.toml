@@ -754,6 +754,7 @@ uname_release = "6.6.30-android15-8-geae86f166c48-abogki367569362-4k"
 uname_version = "#1 SMP PREEMPT Mon Sep 16 14:52:44 UTC 2024"
 
 [templates.xiaomi_15_cn_android15.custom_props]
+"ro.build.version.base_os" = "Xiaomi/dada/dada:15/AQ3A.240812.002/OS2.0.213.0.VOCCNXM:user/release-keys"
 "ro.build.type" = "user"
 "ro.build.tags" = "release-keys"
 "ro.bootloader" = "unknown"

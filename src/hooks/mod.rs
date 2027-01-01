@@ -202,6 +202,10 @@ pub(super) struct HookConfig {
     pub gpu_vendor: Option<String>,
     pub gpu_renderer: Option<String>,
     pub gpu_gl_version: Option<String>,
+    /// 模板 SoC 型号（用于 /sys/devices/soc0/machine 假文件）
+    pub soc_model: Option<String>,
+    /// 模板市场名（用于 /proc/device-tree/model 假文件）
+    pub marketname: Option<String>,
     /// 内核版本伪装：uname().release + System.getProperty("os.version") + `uname -r` 子进程
     pub uname_release: Option<String>,
     /// 内核编译版本伪装：uname().version + `uname -v` 子进程
@@ -374,6 +378,8 @@ impl HookConfig {
             gpu_vendor: clean(&merged.gpu_vendor),
             gpu_renderer: clean(&merged.gpu_renderer),
             gpu_gl_version: clean(&merged.gpu_gl_version),
+            soc_model: clean(&merged.soc_model),
+            marketname: clean(&merged.marketname),
             uname_release: clean_uname(&merged.uname_release, false),
             uname_version: clean_uname(&merged.uname_version, true),
             power: power::PowerSpoof::from_fields(

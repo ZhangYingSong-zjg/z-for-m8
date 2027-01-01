@@ -327,8 +327,21 @@ fn fake_version_fields(env: &RawEnv, merged_config: &MergedAppConfig) -> anyhow:
                 (c"INCREMENTAL", field_str(&merged_config.incremental)),
                 // Build.VERSION.SECURITY_PATCH 的属性来源是 ro.build.version.security_patch
                 (c"SECURITY_PATCH", field_str(&merged_config.security_patch)),
-                // 正式版 Android 的 codename 恒为 REL（真机固件 build.prop 已核对）
+            ],
+        )?;
+        // 正式版 Android 的 codename 恒为 REL（真机固件 build.prop 已核对）；
+        // BASE_OS 只有模板显式给了 ro.build.version.base_os 时才改，避免凭空造值。
+        let base_os = merged_config
+            .custom_props
+            .as_ref()
+            .and_then(|props| props.get("ro.build.version.base_os"))
+            .cloned();
+        set_optional_string_fields(
+            env,
+            version_class,
+            &[
                 (c"CODENAME", Some("REL")),
+                (c"BASE_OS", field_str(&base_os)),
             ],
         )?;
 
