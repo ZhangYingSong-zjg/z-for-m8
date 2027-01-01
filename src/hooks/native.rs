@@ -1586,6 +1586,58 @@ fn mac_bytes_from_str(mac: &str) -> Option<[u8; 6]> {
     Some(out)
 }
 
+fn is_tunnel_iface(name: &str) -> bool {
+    let name = name.trim();
+    ["tun", "tap", "wg", "utun", "ppp"]
+        .iter()
+        .any(|p| name.starts_with(p))
+}
+
+/// 读真实 /proc/net 文件并去掉隧道接口相关行，生成进程内假文件内容。
+/// kind: 0=/proc/net/route 1=/proc/net/ipv6_route 2=/proc/net/dev 3=/proc/net/if_inet6
+fn filtered_net_file(path: &str, kind: u8) -> Option<Vec<u8>> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut out = String::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let keep = match kind {
+            0 => trimmed.starts_with("Iface")
+                || trimmed
+                    .split_whitespace()
+                    .next()
+                    .map(|n| !is_tunnel_iface(n))
+                    .unwrap_or(true),
+            1 => {
+                let toks: Vec<&str> = trimmed.split_whitespace().collect();
+                toks.len() < 10 || !is_tunnel_iface(toks[9])
+            }
+            2 => {
+                if let Some(pos) = trimmed.find(':') {
+                    !is_tunnel_iface(trimmed[..pos].trim())
+                } else {
+                    true
+                }
+            }
+            3 => {
+                let toks: Vec<&str> = trimmed.split_whitespace().collect();
+                toks.len() < 6 || !is_tunnel_iface(toks[5])
+            }
+            _ => true,
+        };
+        if keep {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if out.is_empty() {
+        return None;
+    }
+    Some(out.into_bytes())
+}
+
 unsafe extern "C" fn hooked_getifaddrs(ifap: *mut *mut libc::ifaddrs) -> c_int {
     let orig_ptr = ORIG_GETIFADDRS.load(Ordering::Acquire);
     if orig_ptr.is_null() {
@@ -1596,6 +1648,32 @@ unsafe extern "C" fn hooked_getifaddrs(ifap: *mut *mut libc::ifaddrs) -> c_int {
     let ret = unsafe { orig(ifap) };
     if ret != 0 || ifap.is_null() {
         return ret;
+    }
+    // VPN 隐藏：从 getifaddrs 链表里摘掉 tun*/tap*/wg*/utun*/ppp* 接口，
+    // 这样 Java NetworkInterface 枚举和 native 遍历都看不到 VPN 虚拟网卡。
+    {
+        let mut prev: *mut libc::ifaddrs = std::ptr::null_mut();
+        let mut cur = unsafe { *ifap };
+        while !cur.is_null() {
+            let node = unsafe { &mut *cur };
+            let next = node.ifa_next;
+            let is_tunnel = if !node.ifa_name.is_null() {
+                let name = unsafe { CStr::from_ptr(node.ifa_name) }.to_string_lossy();
+                is_tunnel_iface(&name)
+            } else {
+                false
+            };
+            if is_tunnel {
+                if prev.is_null() {
+                    unsafe { *ifap = next };
+                } else {
+                    unsafe { (*prev).ifa_next = next };
+                }
+            } else {
+                prev = cur;
+            }
+            cur = next;
+        }
     }
     let Some(cfg) = NATIVE_CFG.get() else {
         return ret;
@@ -2599,6 +2677,25 @@ pub(super) fn install(
         let idx = fake_files.len();
         fake_files.push(make_fake_file(idx, path, data.clone(), None, 0o444));
     }
+    // VPN 隐藏：/proc/net/{route,ipv6_route,dev,if_inet6} 去掉隧道接口行，
+    // 同时覆盖 /proc/self/net/* 访问路径，避免 App 读默认路由/网卡列表发现 tun0。
+    let mut net_file_count = 0usize;
+    for (name, kind) in [
+        ("route", 0u8),
+        ("ipv6_route", 1),
+        ("dev", 2),
+        ("if_inet6", 3),
+    ] {
+        for prefix in ["/proc/net", "/proc/self/net"] {
+            let real = format!("/proc/net/{name}");
+            if let Some(data) = filtered_net_file(&real, kind) {
+                let path = format!("{prefix}/{name}");
+                let idx = fake_files.len();
+                fake_files.push(make_fake_file(idx, &path, data, None, 0o444));
+                net_file_count += 1;
+            }
+        }
+    }
     // 存储容量伪装：模板 GB 折算成 /data 总字节数（保留 mi8 实测的 0.914227 可用比例）。
     let storage_total_bytes = hook_cfg
         .storage_gb
@@ -2607,6 +2704,19 @@ pub(super) fn install(
     let (getprop_values, getprop_dump) = build_getprop_state(&hook_cfg.prop_values);
     let uname_release = hook_cfg.uname_release.as_deref().map(|s| s.as_bytes().to_vec());
     let uname_version = hook_cfg.uname_version.as_deref().map(|s| s.as_bytes().to_vec());
+    // /proc/sys/kernel/{osrelease,version} 与 uname 保持一致，避免直接读 proc 暴露真机内核。
+    if let Some(ref rel) = uname_release {
+        let mut data = rel.clone();
+        data.push(b'\n');
+        let idx = fake_files.len();
+        fake_files.push(make_fake_file(idx, "/proc/sys/kernel/osrelease", data, None, 0o444));
+    }
+    if let Some(ref ver) = uname_version {
+        let mut data = ver.clone();
+        data.push(b'\n');
+        let idx = fake_files.len();
+        fake_files.push(make_fake_file(idx, "/proc/sys/kernel/version", data, None, 0o444));
+    }
     let need_uname = uname_release.is_some() || uname_version.is_some();
     let need_exec_hook = !getprop_values.is_empty() || need_uname;
     debug!(
@@ -2661,7 +2771,8 @@ pub(super) fn install(
             .unwrap_or([10, 0, 0, 2])
     });
     let need_vfs = !fake_files.is_empty();
-    let need_getifaddrs = wifi_mac_bytes.is_some() || hook_cfg.force_cellular;
+    // getifaddrs 始终挂上：即使没配 Wi-Fi MAC/不强制蜂窝，也要过滤掉 VPN 隧道接口。
+    let need_getifaddrs = true;
     let need_sysinfo = hook_cfg.ram_gb.is_some();
     let need_platform_gl = gpu.is_some();
     let need_system_properties = hook_cfg.force_cellular;

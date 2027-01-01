@@ -138,6 +138,7 @@ enum ContentCallKind {
     None,
     AndroidId,
     BluetoothAddress,
+    HideVpnSetting,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -462,6 +463,8 @@ unsafe extern "C" fn hooked_transact_native(
                         if let Some(ref bt) = cfg.bluetooth_mac {
                             patch_settings_bundle_reply(jenv, &reply_obj, bt);
                         }
+                    } else if content_call_kind == ContentCallKind::HideVpnSetting {
+                        patch_settings_bundle_reply(jenv, &reply_obj, "");
                     }
                 }
                 MethodAction::GetNetworkCapabilities => {
@@ -1620,6 +1623,21 @@ fn match_settings_method_arg(method: &str, arg: &str, cfg: &BinderConfig) -> Con
     if method == "GET_secure" && cfg.bluetooth_mac.is_some() && arg == "bluetooth_address" {
         return ContentCallKind::BluetoothAddress;
     }
+    // VPN/全局代理相关设置一律隐藏（目标 App 进程内看到空值）。
+    let hide_vpn = (method == "GET_secure"
+        && matches!(arg, "always_on_vpn_app" | "always_on_vpn_lockdown" | "vpn_key"))
+        || (method == "GET_global"
+            && matches!(
+                arg,
+                "http_proxy"
+                    | "global_http_proxy_host"
+                    | "global_http_proxy_port"
+                    | "global_http_proxy_exclusion_list"
+                    | "global_proxy_pac_url"
+            ));
+    if hide_vpn {
+        return ContentCallKind::HideVpnSetting;
+    }
     ContentCallKind::None
 }
 
@@ -2505,6 +2523,30 @@ fn scrub_network_capabilities(
         jni_str!("mForbiddenNetworkCapabilities"),
         jni_sig!("J"),
         JValue::Long(0),
+    );
+    jenv.exception_clear();
+
+    // 清掉 VPN 残留字段：underlyingNetworks（API 31+）和 ownerUid（VPN 会是 VPN App 的 uid）。
+    let null_obj = JObject::null();
+    let _ = jenv.set_field(
+        caps_obj,
+        jni_str!("mUnderlyingNetworks"),
+        jni_sig!("[Landroid/net/Network;"),
+        JValue::Object(&null_obj),
+    );
+    jenv.exception_clear();
+    let _ = jenv.set_field(
+        caps_obj,
+        jni_str!("mOwnerUid"),
+        jni_sig!("I"),
+        JValue::Int(-1),
+    );
+    jenv.exception_clear();
+    let _ = jenv.set_field(
+        caps_obj,
+        jni_str!("mAdministratorUids"),
+        jni_sig!("[I"),
+        JValue::Object(&null_obj),
     );
     jenv.exception_clear();
 

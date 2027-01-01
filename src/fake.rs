@@ -55,6 +55,17 @@ pub fn fake_build_fields(
         let build_host = custom_prop("ro.build.host");
         let hardware_sku = custom_prop("ro.boot.hardware.sku");
         let odm_sku = custom_prop("ro.boot.product.hardware.sku");
+        // Build.* 的这几个静态字段在 zygote 启动时就从真实系统属性初始化，只改
+        // getprop/属性区不会改变 Java 常量；必须按模板 custom_props 里的真实值同步覆写，
+        // 否则 Build.TYPE/TAGS/BOOTLOADER/RADIO/CHARACTERISTICS 会残留 LineageOS 真机值。
+        let build_type = custom_prop("ro.build.type");
+        let build_tags = custom_prop("ro.build.tags");
+        let build_bootloader = custom_prop("ro.bootloader");
+        let build_radio = custom_prop("gsm.version.baseband");
+        let build_characteristics = merged_config
+            .characteristics
+            .clone()
+            .or_else(|| custom_prop("ro.build.characteristics"));
         set_string_fields(
             &jenv,
             build_class,
@@ -88,6 +99,11 @@ pub fn fake_build_fields(
                 (c"HOST", field_str(&build_host)),
                 (c"SKU", field_str(&hardware_sku)),
                 (c"ODM_SKU", field_str(&odm_sku)),
+                (c"TYPE", field_str(&build_type)),
+                (c"TAGS", field_str(&build_tags)),
+                (c"BOOTLOADER", field_str(&build_bootloader)),
+                (c"RADIO", field_str(&build_radio)),
+                (c"CHARACTERISTICS", field_str(&build_characteristics)),
             ],
         )?;
 
@@ -311,6 +327,8 @@ fn fake_version_fields(env: &RawEnv, merged_config: &MergedAppConfig) -> anyhow:
                 (c"INCREMENTAL", field_str(&merged_config.incremental)),
                 // Build.VERSION.SECURITY_PATCH 的属性来源是 ro.build.version.security_patch
                 (c"SECURITY_PATCH", field_str(&merged_config.security_patch)),
+                // 正式版 Android 的 codename 恒为 REL（真机固件 build.prop 已核对）
+                (c"CODENAME", Some("REL")),
             ],
         )?;
 
