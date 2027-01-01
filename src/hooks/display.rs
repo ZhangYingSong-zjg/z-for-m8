@@ -168,6 +168,7 @@ unsafe fn global_class(env: *mut jni_sys::JNIEnv, name: &CStr) -> Option<jni_sys
         let c = (api.FindClass)(env, name.as_ptr());
         if c.is_null() {
             clear_exception(env);
+            alog(&format!("FindClass failed: {}", name.to_string_lossy()));
             return None;
         }
         let g = (api.NewGlobalRef)(env, c as jni_sys::jobject) as jni_sys::jclass;
@@ -187,6 +188,11 @@ unsafe fn static_mid(
         let m = (api.GetStaticMethodID)(env, cls, name.as_ptr(), sig.as_ptr());
         if m.is_null() {
             clear_exception(env);
+            alog(&format!(
+                "GetStaticMethodID failed: {} {}",
+                name.to_string_lossy(),
+                sig.to_string_lossy()
+            ));
             return None;
         }
         Some(m)
@@ -204,6 +210,11 @@ unsafe fn method_id(
         let m = (api.GetMethodID)(env, cls, name.as_ptr(), sig.as_ptr());
         if m.is_null() {
             clear_exception(env);
+            alog(&format!(
+                "GetMethodID failed: {} {}",
+                name.to_string_lossy(),
+                sig.to_string_lossy()
+            ));
             return None;
         }
         Some(m)
@@ -241,7 +252,7 @@ unsafe fn build_ids(env: *mut jni_sys::JNIEnv) -> Option<Ids> {
             env,
             at_cls,
             c"getSystemContext",
-            c"()Landroid/content/ContextImpl;",
+            c"()Landroid/app/ContextImpl;",
         )?;
         let ctx_cls = global_class(env, c"android/content/Context")?;
         let mid_get_res =
