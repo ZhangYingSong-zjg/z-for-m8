@@ -69,7 +69,7 @@ pub struct DeviceTemplate {
     /// 模板机型官方编译时间戳（ro.build.date.utc，秒）
     #[serde(default)]
     pub build_date_utc: Option<i64>,
-    /// 临时覆盖系统显示密度（120–640），由 companion 使用 `wm density` 应用
+    /// 进程内显示密度伪装（dpi，120–640），仅作用于目标 App 进程（display.rs），不做全局 wm density
     #[serde(default)]
     pub dpi: Option<u32>,
     /// 模板硬件配置：物理内存（GB），用于 ActivityManager / /proc/meminfo / sysinfo 对齐
@@ -225,7 +225,7 @@ pub struct AppConfig {
     /// 模板机型官方编译时间戳（ro.build.date.utc，秒）
     #[serde(default)]
     pub build_date_utc: Option<i64>,
-    /// 临时覆盖系统显示密度（120–640），由 companion 使用 `wm density` 应用
+    /// 进程内显示密度伪装（dpi，120–640），仅作用于目标 App 进程（display.rs），不做全局 wm density
     #[serde(default)]
     pub dpi: Option<u32>,
     /// 模板硬件配置：物理内存（GB），用于 ActivityManager / /proc/meminfo / sysinfo 对齐

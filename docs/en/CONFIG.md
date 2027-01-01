@@ -153,9 +153,19 @@ The following fields can be used in templates or `[[apps]]`. Each field rewrites
 
 > `security_patch` is written together with all of its partition copies.
 
-### Per-app DPI
+### Display / Storage / CPU Spoofing (target app process only)
 
-Set `dpi` (range `120`–`640`) in a template or `[[apps]]`, for example `dpi = 420`. The current density override is saved first; it is restored right after the target app goes to the background or exits, and reapplied when the app returns to the foreground. If there was no override, it is reset with `wm density reset`.
+All of the following fields take effect **only inside the target app's own process**. The module does not touch global display settings (no `wm size` / `wm density` / global `resetprop`); other apps and the system UI still see the real device values:
+
+| Field | Description |
+|------|------|
+| `dpi` | Display density (range `120`–`640`), written into DisplayMetrics/Configuration in-process |
+| `screen_width` / `screen_height` | Screen resolution in pixels (native portrait orientation) |
+| `refresh_rate` | Refresh rate in Hz |
+| `screen_ppi` | Physical pixel density (xdpi/ydpi) |
+| `cutout_left` / `cutout_top` / `cutout_right` / `cutout_bottom` | Display cutout rectangle in pixels |
+| `storage_gb` | Storage capacity tier (GB); scales the `/data` StatFs result |
+| `cpu_profile` | CPU profile: `sm8650` / `sm8550` / `sm8475` / `sm8750`, generating the matching cpufreq sysfs files and `/proc/cpuinfo` |
 
 ### Custom Properties
 
@@ -179,20 +189,20 @@ manufacturer = "Custom"
 | Normal string | Set to that value |
 | `""` | Set to an empty string (equivalent to `__EMPTY__`) |
 | `"__EMPTY__"` | Set to an empty string |
-| `"__DELETE__"` | Delete the property (for structured fields: the whole property family; **only actually applied when `companion_resetprop = true`**) |
+| `"__DELETE__"` | Delete the property (for structured fields: the whole property family); deprecated with the removed global resetprop and no longer applied |
 
 > **Structured fields** (`brand`, `model`, `fingerprint`, `android_version`, …) with `__DELETE__`: the field is no longer written and the whole group of properties behind it is deleted; `__EMPTY__` writes an empty string (the Build field becomes an empty string too). A few fields also handle vendor aliases (e.g. `marketname`, `security_patch`).
 >
 > `sdk_int` is written as `sdk_int = "__DELETE__"` (a string marker on a numeric field; the WebUI form only accepts integers, so edit the TOML by hand) — **reads depending on it will fail afterwards, so treat it as high risk**.
 >
-> ⚠️ **Deletion only runs with `companion_resetprop = true`**: under the default mode the delete list is skipped (`__DELETE__` conflicts with "only this app is affected"). `__EMPTY__` still works in the default mode.
+> ⚠️ **`__DELETE__` is no longer applied in the current version**: the global resetprop fallback has been removed, so the delete list is skipped. `__EMPTY__` still works.
 
 ### Feature Switches
 
 | Field | Default | Description |
 |-------|---------|-------------|
-| `companion_resetprop` | `false` | When `true`, the spoofed values apply **system-wide** (`getprop` and other apps see them) and are restored once the app goes to the background or exits; when `false` (default) spoofing stays inside the app's own process. Enable it only when you need the system-wide effect; see [How It Takes Effect](#how-it-takes-effect) |
-| `dpi` | — | Temporarily changes the system display density (range `120`–`640`); restored automatically once the app goes to the background or exits |
+| `companion_resetprop` | `false` | Deprecated and ignored: the global resetprop fallback has been removed to keep all spoofing inside the target app process only |
+| `dpi` | — | In-process display density spoofing (range `120`–`640`); does not change the global system density |
 | `force_denylist_unmount` | inherits `default_force_denylist_unmount` | Force-enable Zygisk `FORCE_DENYLIST_UNMOUNT` for this app; priority: app > template > global default |
 
 **Notes**:
@@ -206,13 +216,13 @@ manufacturer = "Custom"
 All apps go through the same unified flow (no mode selection needed):
 
 ```
-① Overwrite the Build fields → ② Rewrite the system properties → ③ Spoof DPI → ④ Unload the module
+① Overwrite the Build fields → ② Rewrite system properties in-process → ③ In-process display/storage/CPU spoofing → ④ Unload the module
 ```
 
 - **Default (recommended)**: spoofing stays **inside the app's own process** — the app reads the spoofed values while other apps, system services and `getprop` still see the real ones; the module unloads right after patching, leaving nothing resident.
-- **`companion_resetprop = true`**: the spoofed values become **system-wide** (`getprop` and other apps see them too). They are restored as soon as the app goes to the background or exits, and reapplied when it comes back.
+- **`companion_resetprop = true` (deprecated)**: this switch is ignored; no global `resetprop` is performed and all spoofing still takes effect only inside the target app process.
 
-Enable `companion_resetprop` only when detection tooling (usually reading through a `getprop` subprocess) must also see the spoofed values — the trade-off is that the spoofed properties are globally visible while the app runs.
+Global `resetprop` has been removed and `companion_resetprop` no longer has any effect; all spoofing always stays inside the target app process and is invisible to other apps and system services.
 
 ## Complete Configuration Example
 
@@ -253,7 +263,7 @@ force_denylist_unmount = true  # overrides the global default, this app only
 
 [[apps]]
 package = "com.example.detected.app"
-companion_resetprop = true     # system-wide consistent properties (restored automatically on app exit)
+companion_resetprop = false     # deprecated; global resetprop removed, process-only spoofing always applies
 manufacturer = "Custom"
 
 [apps.custom_props]

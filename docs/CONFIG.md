@@ -154,9 +154,19 @@ manufacturer = "Samsung"
 
 > `security_patch` 会连同各分区副本一起写入。
 
-### DPI伪装
+### 屏幕/存储/CPU 伪装（仅目标 App 进程内）
 
-在模板或 `[[apps]]` 中设置 `dpi`（范围 `120`–`640`），例如 `dpi = 420`。模块先保存当前的 DPI；目标应用退到后台或退出后恢复原值，回到前台时重新应用。原本没有保存时走 DPI 重置。
+以下字段全部只在目标 App 自己的进程内生效，不修改系统全局显示（不使用 `wm size`/`wm density`/全局 `resetprop`），其它 App 和系统界面仍看到真机值：
+
+| 字段 | 说明 |
+|------|------|
+| `dpi` | 显示密度（范围 `120`–`640`），进程内写入 DisplayMetrics/Configuration |
+| `screen_width` / `screen_height` | 屏幕分辨率（像素，竖屏原生方向） |
+| `refresh_rate` | 刷新率（Hz） |
+| `screen_ppi` | 物理像素密度（xdpi/ydpi） |
+| `cutout_left` / `cutout_top` / `cutout_right` / `cutout_bottom` | 挖孔区域矩形（像素） |
+| `storage_gb` | 存储容量档位（GB），按比例缩放 `/data` 的 StatFs 结果 |
+| `cpu_profile` | CPU 档案：`sm8650` / `sm8550` / `sm8475` / `sm8750`，生成对应的 cpufreq sysfs 假文件与 `/proc/cpuinfo` |
 
 ### 自定义属性
 
@@ -182,20 +192,20 @@ manufacturer = "Custom"
 | 普通字符串 | 设置为该值 |
 | `""` | 设置为空字符串（等价于 `__EMPTY__`） |
 | `"__EMPTY__"` | 设置为空字符串 |
-| `"__DELETE__"` | 删除该属性（结构化字段则删除对应属性族；**仅在 `companion_resetprop = true` 时真正执行**） |
+| `"__DELETE__"` | 删除该属性（结构化字段则删除对应属性族）；随全局 resetprop 一并移除，当前版本不再实际执行 |
 
 > **结构化字段**（`brand`、`model`、`fingerprint`、`android_version` 等）写 `__DELETE__` 时：该字段不再写入，并删除它对应的整组属性；`__EMPTY__` 则按空字符串写入（Build 字段同样写成空串）。少数字段会一并处理厂商别名（如 `marketname`、`security_patch`）。
 >
 > `sdk_int` 的写法是 `sdk_int = "__DELETE__"`（数值字段的字符串标记，WebUI 表单只接受整数，需手改 TOML）——**删除后相关读取会失败，属高风险操作**。
 >
-> ⚠️ **删除只在 `companion_resetprop = true` 时执行**：默认模式下删除列表会被跳过（`__DELETE__` 与「只影响本应用」天然冲突）。`__EMPTY__` 在默认模式下也能正常生效。
+> ⚠️ **当前版本不再执行 `__DELETE__`**：全局 resetprop 回退已移除，删除列表会被跳过。`__EMPTY__` 仍可正常生效。
 
 ### 功能开关
 
 | 字段 | 默认值 | 说明 |
 |------|--------|------|
-| `companion_resetprop` | `false` | `true` 时伪装值对**全系统生效**（`getprop`、其它应用也能读到），应用切到后台或退出后自动恢复真值；`false`（默认）时只在应用自己的进程内生效。需要全局生效时再开启，详见 [生效方式](#生效方式) |
-| `dpi` | — | 临时修改系统显示密度（范围 `120`–`640`）；应用退到后台或退出后自动恢复原值 |
+| `companion_resetprop` | `false` | 已废弃并被忽略：为遵守“只针对目标 App、不做全局改参”的规矩，全局 resetprop 回退已移除，始终只在应用自己的进程内生效 |
+| `dpi` | — | 进程内显示密度伪装（范围 `120`–`640`），不改系统全局密度 |
 | `force_denylist_unmount` | 继承 `default_force_denylist_unmount` | 对该应用强制启用 Zygisk `FORCE_DENYLIST_UNMOUNT`；优先级：应用 > 模板 > 全局默认 |
 
 **注意**：
@@ -209,13 +219,13 @@ manufacturer = "Custom"
 所有应用统一走同一执行流（无需选择模式）：
 
 ```
-① 覆写 Build 字段 → ② 修改系统属性 → ③ DPI 伪装 → ④ 卸载模块
+① 覆写 Build 字段 → ② 进程内改写系统属性 → ③ 进程内屏幕/存储/CPU 伪装 → ④ 卸载模块
 ```
 
 - **默认（推荐）**：伪装只在**应用自己的进程内**生效——应用里读到的都是伪装值，其它应用、系统服务和 `getprop` 读到的仍是真值；模块改完立即卸载，不常驻、不残留。
-- **`companion_resetprop = true`**：伪装值**对全系统生效**（`getprop`、其它应用也能读到）。应用切到后台或退出后自动恢复真值，回到前台重新应用。
+- **`companion_resetprop = true`（已废弃）**：为避免全局副作用，该开关已被忽略，不会再做全局 `resetprop`，所有伪装仍只在目标 App 进程内生效。
 
-需要让检测工具（多数通过 `getprop` 子进程读取属性）也看到伪装值时，才需要开启 `companion_resetprop`；代价是应用运行期间伪装值对全局可见。
+全局 `resetprop` 已移除，`companion_resetprop` 不再有任何效果；所有伪装始终只在目标 App 进程内生效，其它应用与系统服务看不到。
 
 ## 完整配置示例
 
@@ -256,7 +266,7 @@ force_denylist_unmount = true  # 覆盖全局默认，仅对该应用启用
 
 [[apps]]
 package = "com.example.detected.app"
-companion_resetprop = true     # 全系统属性一致（应用退出后自动恢复）
+companion_resetprop = false    # 已废弃；全局 resetprop 已移除，始终仅进程内生效
 manufacturer = "Custom"
 
 [apps.custom_props]

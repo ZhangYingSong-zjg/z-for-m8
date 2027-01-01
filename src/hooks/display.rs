@@ -113,7 +113,6 @@ struct Ids {
     mid_resmgr_get_instance: jni_sys::jmethodID,
     f_resmgr_config: jni_sys::jfieldID,
     f_res_history: jni_sys::jfieldID,
-    coll_cls: jni_sys::jclass,
     mid_coll_to_array: jni_sys::jmethodID,
     dm_cls: jni_sys::jclass,
     f_dm_w: jni_sys::jfieldID,
@@ -141,10 +140,8 @@ struct Ids {
     f_wc_bounds: jni_sys::jfieldID,
     f_wc_maxbounds: jni_sys::jfieldID,
     f_wc_appbounds: jni_sys::jfieldID,
-    res_impl_cls: jni_sys::jclass,
     f_res_impl: jni_sys::jfieldID,
     f_impl_da: jni_sys::jfieldID,
-    da_cls: jni_sys::jclass,
     f_da_cfg: jni_sys::jfieldID,
     rect_cls: jni_sys::jclass,
     f_rect_l: jni_sys::jfieldID,
@@ -268,6 +265,7 @@ unsafe fn static_field_id(
 
 unsafe fn build_ids(env: *mut jni_sys::JNIEnv) -> Option<Ids> {
     unsafe {
+        let api = &(**env).v1_2;
         let at_cls = global_class(env, c"android/app/ActivityThread")?;
         let mid_current_at = static_mid(
             env,
@@ -320,6 +318,7 @@ unsafe fn build_ids(env: *mut jni_sys::JNIEnv) -> Option<Ids> {
         let coll_cls = global_class(env, c"java/util/Collection")?;
         let mid_coll_to_array =
             method_id(env, coll_cls, c"toArray", c"()[Ljava/lang/Object;")?;
+        (api.DeleteGlobalRef)(env, coll_cls as jni_sys::jobject);
         let dm_cls = global_class(env, c"android/util/DisplayMetrics")?;
         let f_dm_w = field_id(env, dm_cls, c"widthPixels", c"I");
         let f_dm_h = field_id(env, dm_cls, c"heightPixels", c"I");
@@ -374,6 +373,8 @@ unsafe fn build_ids(env: *mut jni_sys::JNIEnv) -> Option<Ids> {
             c"mConfiguration",
             c"Landroid/content/res/Configuration;",
         );
+        (api.DeleteGlobalRef)(env, res_impl_cls as jni_sys::jobject);
+        (api.DeleteGlobalRef)(env, da_cls as jni_sys::jobject);
         let rect_cls = global_class(env, c"android/graphics/Rect")?;
         let f_rect_l = field_id(env, rect_cls, c"left", c"I");
         let f_rect_t = field_id(env, rect_cls, c"top", c"I");
@@ -394,7 +395,6 @@ unsafe fn build_ids(env: *mut jni_sys::JNIEnv) -> Option<Ids> {
             mid_resmgr_get_instance,
             f_resmgr_config,
             f_res_history,
-            coll_cls,
             mid_coll_to_array,
             dm_cls,
             f_dm_w,
@@ -422,10 +422,8 @@ unsafe fn build_ids(env: *mut jni_sys::JNIEnv) -> Option<Ids> {
             f_wc_bounds,
             f_wc_maxbounds,
             f_wc_appbounds,
-            res_impl_cls,
             f_res_impl,
             f_impl_da,
-            da_cls,
             f_da_cfg,
             rect_cls,
             f_rect_l,
