@@ -25,7 +25,7 @@ use crate::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use companion::{CompanionRequest, WriteSelfcheckRequest, handle_companion_request, spoof_system_props_via_companion};
-use config::{Config, MergedAppConfig, NumberSetting};
+use config::{Config, MergedAppConfig, NumberSetting, SCREEN_DIM_MAX, SCREEN_DIM_MIN};
 use fake::fake_build_fields;
 use jni::EnvUnowned;
 use jni_raw::RawEnv;
@@ -267,6 +267,17 @@ impl MyModule {
             );
         }
 
+        // 屏幕分辨率会话参数：宽高都合法（240–10000）才随前台会话覆盖 wm size。
+        let wm_size: Option<String> = match (merged.screen_width, merged.screen_height) {
+            (Some(w), Some(h))
+                if (SCREEN_DIM_MIN..=SCREEN_DIM_MAX).contains(&w)
+                    && (SCREEN_DIM_MIN..=SCREEN_DIM_MAX).contains(&h) =>
+            {
+                Some(format!("{w}x{h}"))
+            }
+            _ => None,
+        };
+
         if merged.companion_resetprop {
             // 全属性走 companion resetprop（getprop 和进程内读取一致）。
             //
@@ -283,7 +294,11 @@ impl MyModule {
             let _ = cow_props::apply_cow_spoof(&prop_map, &explicit_props);
 
             let delete_props = Config::build_delete_props_list(&merged);
-            if !prop_map.is_empty() || !delete_props.is_empty() || merged.dpi.is_some() {
+            if !prop_map.is_empty()
+                || !delete_props.is_empty()
+                || merged.dpi.is_some()
+                || wm_size.is_some()
+            {
                 if let Err(e) = spoof_system_props_via_companion(
                     api,
                     &prop_map,
@@ -291,14 +306,17 @@ impl MyModule {
                     &delete_props,
                     &package_name,
                     merged.dpi,
+                    wm_size.as_deref(),
                     config.debug,
                 ) {
-                    error!("Companion resetprop (full) failed: {e:?}");
+                    error!("Companion resetprop/dpi/size (full) failed: {e:?}");
                 } else if config.debug {
                     info!(
-                        "Companion resetprop (full): {} set + {} delete for {package_name}",
+                        "Companion resetprop/dpi/size (full): {} set + {} delete, dpi={:?}, wm_size={:?} for {package_name}",
                         prop_map.len(),
-                        delete_props.len()
+                        delete_props.len(),
+                        merged.dpi,
+                        wm_size
                     );
                 }
             }
@@ -331,9 +349,9 @@ impl MyModule {
                 );
             }
 
-            // dpi 与属性伪装无关（companion 经 wm density 修改全局 settings），
+            // dpi / wm size 与属性伪装无关（companion 经 wm density/size 修改全局设置），
             // 配置了仍走 companion。
-            if merged.dpi.is_some() {
+            if merged.dpi.is_some() || wm_size.is_some() {
                 let empty: HashMap<String, String> = HashMap::default();
                 let no_explicit: HashSet<String> = HashSet::default();
                 if let Err(e) = spoof_system_props_via_companion(
@@ -343,11 +361,12 @@ impl MyModule {
                     &[],
                     &package_name,
                     merged.dpi,
+                    wm_size.as_deref(),
                     config.debug,
                 ) {
-                    error!("Companion dpi failed: {e:?}");
+                    error!("Companion dpi/size failed: {e:?}");
                 } else if config.debug {
-                    info!("Companion dpi applied for {package_name}");
+                    info!("Companion dpi/size applied for {package_name} (dpi={:?}, wm_size={:?})", merged.dpi, wm_size);
                 }
             }
         }
@@ -513,6 +532,15 @@ fn build_selfcheck_json(package: &str, merged: &MergedAppConfig) -> String {
             "CHARGING": text(&merged.charging),
             "BATTERY_TEMP_C": text(&merged.battery_temp_c),
             "HEADSET": text(&merged.headset)
+        },
+        "hardware": {
+            "RAM_GB": merged.ram_gb,
+            "STORAGE_GB": merged.storage_gb,
+            "SCREEN_WIDTH": merged.screen_width,
+            "SCREEN_HEIGHT": merged.screen_height,
+            "REFRESH_RATE": merged.refresh_rate,
+            "SCREEN_PPI": merged.screen_ppi,
+            "CPU_PROFILE": text(&merged.cpu_profile)
         },
         "build_prop_paths": [
             "/system/build.prop",

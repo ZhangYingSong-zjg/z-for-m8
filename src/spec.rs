@@ -147,6 +147,26 @@ fn app_table(merged: &MergedAppConfig, package: &str) -> toml::Value {
     if let Some(ram_gb) = merged.ram_gb {
         app.insert("ram_gb".to_string(), toml::Value::Integer(i64::from(ram_gb)));
     }
+    for (key, value) in [
+        ("screen_width", merged.screen_width.map(i64::from)),
+        ("screen_height", merged.screen_height.map(i64::from)),
+        ("cutout_left", merged.cutout_left.map(i64::from)),
+        ("cutout_top", merged.cutout_top.map(i64::from)),
+        ("cutout_right", merged.cutout_right.map(i64::from)),
+        ("cutout_bottom", merged.cutout_bottom.map(i64::from)),
+        ("storage_gb", merged.storage_gb.map(i64::from)),
+    ] {
+        if let Some(value) = value {
+            app.insert(key.to_string(), toml::Value::Integer(value));
+        }
+    }
+    if let Some(refresh_rate) = merged.refresh_rate {
+        app.insert("refresh_rate".to_string(), toml::Value::Float(refresh_rate));
+    }
+    if let Some(screen_ppi) = merged.screen_ppi {
+        app.insert("screen_ppi".to_string(), toml::Value::Float(screen_ppi));
+    }
+    push_opt(&mut app, "cpu_profile", &merged.cpu_profile);
     push_opt(&mut app, "gpu_vendor", &merged.gpu_vendor);
     push_opt(&mut app, "gpu_renderer", &merged.gpu_renderer);
     push_opt(&mut app, "gpu_gl_version", &merged.gpu_gl_version);

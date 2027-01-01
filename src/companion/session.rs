@@ -10,7 +10,7 @@ use std::sync::Mutex;
 use log::{error, info};
 
 use super::{
-    density::{restore_density, set_density},
+    density::{restore_density, restore_size, set_density, set_size},
     procs::session_process_alive,
     props::{apply_props_batch, restore_props_batch},
     watch::{generation_stale, invalidate, spawn_session_watch},
@@ -38,6 +38,7 @@ pub(super) struct SessionSpec {
     pub(super) props: HashMap<String, String>,
     pub(super) delete_props: Vec<String>,
     pub(super) density: Option<u32>,
+    pub(super) wm_size: Option<String>,
 }
 
 pub(super) struct Originals {
@@ -48,6 +49,8 @@ pub(super) struct Originals {
     /// `__system_property_foreach` / 全量 dump 里就是真机没有的可枚举幽灵属性。
     pub(super) absent_props: HashSet<String>,
     pub(super) orig_density: Option<u32>,
+    /// Apply 时采样的 `wm size` Override size（无覆盖时为 None，恢复即 reset）
+    pub(super) orig_wm_size: Option<String>,
 }
 
 pub(super) fn handle_fg_event(top: &[String]) {
@@ -103,13 +106,19 @@ pub(super) fn activate_session(sess: &mut Session) {
     {
         error!("FG activation: density failed for '{}': {e}", sess.package);
     }
+    if let Some(ref size) = sess.spec.wm_size
+        && let Err(e) = set_size(Some(size))
+    {
+        error!("FG activation: wm size failed for '{}': {e}", sess.package);
+    }
     sess.activated = true;
     info!(
-        "FG == {}: density/props activated ({} set, {} delete, dpi={:?})",
+        "FG == {}: density/size/props activated ({} set, {} delete, dpi={:?}, wm_size={:?})",
         sess.package,
         sess.spec.props.len(),
         sess.spec.delete_props.len(),
-        sess.spec.density
+        sess.spec.density,
+        sess.spec.wm_size
     );
     spawn_session_watch(sess.app_pid, sess.app_start_time, sess.package.clone());
 }
@@ -133,13 +142,23 @@ pub(super) fn deactivate_session(sess: &mut Session, focused: &str) {
             sess.package
         );
     }
+    // 同理：只有 spec 里真的配了分辨率才需要还原 wm size，否则会误清用户自己设的覆盖。
+    if sess.spec.wm_size.is_some()
+        && let Err(e) = restore_size(sess.originals.orig_wm_size.as_deref())
+    {
+        error!(
+            "FG handoff: wm size restore failed for '{}': {e}",
+            sess.package
+        );
+    }
     sess.activated = false;
     // 本轮结束：代次 +1 让监视线程判作废；pidfd 路径阻塞在 epoll 里，顺手唤醒它。
     invalidate();
     info!(
-        "FG -> {focused}: density/props restored for '{}' (deactivated, orig_density={:?}, {} props)",
+        "FG -> {focused}: density/size/props restored for '{}' (deactivated, orig_density={:?}, orig_wm_size={:?}, {} props)",
         sess.package,
         sess.originals.orig_density,
+        sess.originals.orig_wm_size,
         sess.originals.prop_backups.len()
     );
 }

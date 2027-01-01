@@ -53,6 +53,9 @@ pub(crate) struct ResetpropSessionRequest {
     pub(crate) package_name: String,
     #[serde(default)]
     pub(crate) density: Option<u32>,
+    /// 屏幕分辨率覆盖（`宽x高`，走 `wm size`，随前台会话激活/恢复）
+    #[serde(default)]
+    pub(crate) wm_size: Option<String>,
     /// 全局 debug 开关：debug=false 时 companion 完全不打印日志。
     #[serde(default)]
     pub(crate) debug: bool,

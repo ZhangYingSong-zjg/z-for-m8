@@ -20,7 +20,7 @@ use jni::{Env, EnvUnowned, jni_sig, jni_str};
 use log::{debug, info};
 use zygisk_api::api::{V4, ZygiskApi};
 
-use super::{Carrier, HookConfig, MobileNetwork};
+use super::{Carrier, DisplaySpoof, HookConfig, MobileNetwork};
 use super::power::PowerSpoof;
 
 #[cfg(target_os = "android")]
@@ -100,6 +100,8 @@ pub(super) struct BinderConfig {
     pub imei: Option<String>,
     pub bluetooth_mac: Option<String>,
     pub ram_gb: Option<u32>,
+    /// 屏幕参数伪装（DisplayInfo / Display.Mode / DisplayCutout）
+    pub display: Option<DisplaySpoof>,
     pub location: Option<(f64, f64)>,
     pub wifi_mac: Option<String>,
     pub ip_address: Option<String>,
@@ -126,6 +128,7 @@ enum ServiceKind {
     BatteryStats,
     Oaid,
     MsaId,
+    Display,
     Other,
 }
 
@@ -191,6 +194,7 @@ enum MethodAction {
     OaidTrackLimited,
     OaidEmpty,
     OaidFlagTrue,
+    GetDisplayInfo,
     ListServices,
 }
 
@@ -787,6 +791,11 @@ unsafe extern "C" fn hooked_transact_native(
                         replace_int_reply(jenv, &reply_obj, 1, true);
                     }
                 }
+                MethodAction::GetDisplayInfo => {
+                    if let Some(ref display) = cfg.display {
+                        patch_display_info_reply(jenv, &reply_obj, display);
+                    }
+                }
                 MethodAction::ListServices => {
                     filter_service_list_reply(jenv, &reply_obj);
                 }
@@ -887,6 +896,7 @@ fn classify_proxy(jenv: &mut Env, proxy: &JObject) -> ServiceKind {
         | "com.uodis.opendevice.IOpenDeviceIdentifierService" => ServiceKind::Oaid,
         // MSA 旧版 SDK 的 AIDL：getOAID/getAAID/getVAID/isDataArrived/isSupported/shutDown。
         "com.bun.lib.MsaIdInterface" => ServiceKind::MsaId,
+        "android.hardware.display.IDisplayManager" => ServiceKind::Display,
         _ => ServiceKind::Other,
     };
     info!("binder classify: desc={desc} kind={kind:?}");
@@ -994,6 +1004,10 @@ fn fallback_tx_name(
                 "getSerialForPackage",
             ),
         ],
+        ServiceKind::Display => &[(
+            jni_str!("TRANSACTION_getDisplayInfo"),
+            "getDisplayInfo",
+        )],
         ServiceKind::Telephony => &[
             (jni_str!("TRANSACTION_getImeiForSlot"), "getImeiForSlot"),
             (
@@ -1277,6 +1291,12 @@ fn resolve_action(
             }
             9u8
         }
+        ServiceKind::Display => {
+            if cfg.display.is_none() {
+                return MethodAction::None;
+            }
+            11u8
+        }
         _ => return MethodAction::None,
     };
 
@@ -1300,6 +1320,7 @@ fn resolve_action(
         ServiceKind::Bluetooth => jni_str!("android/bluetooth/IBluetoothManager$Stub"),
         ServiceKind::Battery => jni_str!("android/os/IBatteryPropertiesRegistrar$Stub"),
         ServiceKind::BatteryStats => jni_str!("com/android/internal/app/IBatteryStats$Stub"),
+        ServiceKind::Display => jni_str!("android/hardware/display/IDisplayManager$Stub"),
         _ => return MethodAction::None,
     };
 
@@ -1364,6 +1385,7 @@ fn resolve_action(
             | "getRedactedLinkPropertiesForPackage",
         ) => MethodAction::GetLinkProperties,
         (ServiceKind::Activity, "getMemoryInfo") => MethodAction::GetMemoryInfo,
+        (ServiceKind::Display, "getDisplayInfo") => MethodAction::GetDisplayInfo,
         (ServiceKind::Activity, name) if name.starts_with("registerReceiver") => {
             MethodAction::RegisterReceiver
         }
@@ -3007,6 +3029,11 @@ fn sim_set_bool(jenv: &mut Env, obj: &JObject, name: &JNIStr, value: bool) {
     jenv.exception_clear();
 }
 
+fn sim_set_float(jenv: &mut Env, obj: &JObject, name: &JNIStr, value: f32) {
+    let _ = jenv.set_field(obj, name, jni_sig!("F"), JValue::Float(value));
+    jenv.exception_clear();
+}
+
 /// 走反射造 int[]（jni 0.22 里没有直接 new_int_array 的封装）。
 fn sim_new_int_array<'local>(jenv: &mut Env<'local>, values: &[i32]) -> Option<JObject<'local>> {
     let int_cls = match jenv.find_class(jni_str!("java/lang/Integer")) {
@@ -3057,6 +3084,63 @@ fn sim_new_int_array<'local>(jenv: &mut Env<'local>, values: &[i32]) -> Option<J
                 JValue::Object(&arr),
                 JValue::Int(idx as i32),
                 JValue::Int(*value),
+            ],
+        );
+        jenv.exception_clear();
+    }
+    Some(arr)
+}
+
+/// 走反射造 float[]（Display.Mode 的 mAlternativeRefreshRates / DisplayInfo.supportedRefreshRates 用）。
+fn sim_new_float_array<'local>(jenv: &mut Env<'local>, values: &[f32]) -> Option<JObject<'local>> {
+    let float_cls = match jenv.find_class(jni_str!("java/lang/Float")) {
+        Ok(c) => c,
+        Err(_) => {
+            jenv.exception_clear();
+            return None;
+        }
+    };
+    let float_type = match jenv
+        .get_static_field(&float_cls, jni_str!("TYPE"), jni_sig!("Ljava/lang/Class;"))
+        .and_then(|v| v.l())
+    {
+        Ok(v) => v,
+        Err(_) => {
+            jenv.exception_clear();
+            return None;
+        }
+    };
+    let arr_cls = match jenv.find_class(jni_str!("java/lang/reflect/Array")) {
+        Ok(c) => c,
+        Err(_) => {
+            jenv.exception_clear();
+            return None;
+        }
+    };
+    let arr = match jenv
+        .call_static_method(
+            &arr_cls,
+            jni_str!("newInstance"),
+            jni_sig!("(Ljava/lang/Class;I)Ljava/lang/Object;"),
+            &[JValue::Object(&float_type), JValue::Int(values.len() as i32)],
+        )
+        .and_then(|v| v.l())
+    {
+        Ok(v) => v,
+        Err(_) => {
+            jenv.exception_clear();
+            return None;
+        }
+    };
+    for (idx, value) in values.iter().enumerate() {
+        let _ = jenv.call_static_method(
+            &arr_cls,
+            jni_str!("setFloat"),
+            jni_sig!("(Ljava/lang/Object;IF)V"),
+            &[
+                JValue::Object(&arr),
+                JValue::Int(idx as i32),
+                JValue::Float(*value),
             ],
         );
         jenv.exception_clear();
@@ -3832,6 +3916,312 @@ fn patch_memory_info_reply(jenv: &mut Env, reply: &JObject, ram_gb: u32) {
     );
     jenv.exception_clear();
     reset_reply_cursor(jenv, reply);
+}
+
+/// 把 `Display.Mode[]` 里每个元素（`Display$Mode` 的私有 final 字段）改成模板值：
+/// 统一成「模板分辨率 @ 主刷新率」，可选刷新档位统一为 [60]，HDR 类型统一为 1/2/3/4。
+fn patch_display_mode_array(
+    jenv: &mut Env,
+    info: &JObject,
+    field: &JNIStr,
+    width: i32,
+    height: i32,
+    refresh: f32,
+    alt_rates: &JObject,
+    hdr_types: &JObject,
+) {
+    let Ok(modes) = jenv
+        .get_field(info, field, jni_sig!("[Landroid/view/Display$Mode;"))
+        .and_then(|v| v.l())
+    else {
+        jenv.exception_clear();
+        return;
+    };
+    if modes.is_null() {
+        return;
+    }
+    let Ok(array_cls) = jenv.find_class(jni_str!("java/lang/reflect/Array")) else {
+        jenv.exception_clear();
+        return;
+    };
+    let Ok(len) = jenv
+        .call_static_method(
+            &array_cls,
+            jni_str!("getLength"),
+            jni_sig!("(Ljava/lang/Object;)I"),
+            &[JValue::Object(&modes)],
+        )
+        .and_then(|v| v.i())
+    else {
+        jenv.exception_clear();
+        return;
+    };
+    for idx in 0..len {
+        let Ok(mode) = jenv
+            .call_static_method(
+                &array_cls,
+                jni_str!("get"),
+                jni_sig!("(Ljava/lang/Object;I)Ljava/lang/Object;"),
+                &[JValue::Object(&modes), JValue::Int(idx)],
+            )
+            .and_then(|v| v.l())
+        else {
+            jenv.exception_clear();
+            continue;
+        };
+        if mode.is_null() {
+            continue;
+        }
+        sim_set_int(jenv, &mode, jni_str!("mModeId"), 1);
+        sim_set_int(jenv, &mode, jni_str!("mWidth"), width);
+        sim_set_int(jenv, &mode, jni_str!("mHeight"), height);
+        sim_set_float(jenv, &mode, jni_str!("mPeakRefreshRate"), refresh);
+        sim_set_float(jenv, &mode, jni_str!("mVsyncRate"), refresh);
+        let _ = jenv.set_field(
+            &mode,
+            jni_str!("mAlternativeRefreshRates"),
+            jni_sig!("[F"),
+            JValue::Object(alt_rates),
+        );
+        jenv.exception_clear();
+        let _ = jenv.set_field(
+            &mode,
+            jni_str!("mSupportedHdrTypes"),
+            jni_sig!("[I"),
+            JValue::Object(hdr_types),
+        );
+        jenv.exception_clear();
+    }
+}
+
+/// 造 `DisplayCutout`：安全区 inset 取 top，挖孔区域只给顶部矩形（其余三个 null，
+/// 构造器内部把 null 当 ZERO_RECT 处理）。
+fn build_display_cutout<'local>(
+    jenv: &mut Env<'local>,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+) -> Option<JObject<'local>> {
+    let insets_cls = jenv.find_class(jni_str!("android/graphics/Insets")).ok()?;
+    let insets = jenv
+        .call_static_method(
+            &insets_cls,
+            jni_str!("of"),
+            jni_sig!("(IIII)Landroid/graphics/Insets;"),
+            &[
+                JValue::Int(0),
+                JValue::Int(top),
+                JValue::Int(0),
+                JValue::Int(0),
+            ],
+        )
+        .ok()?
+        .l()
+        .ok()?;
+    let rect_cls = jenv.find_class(jni_str!("android/graphics/Rect")).ok()?;
+    let top_rect = jenv
+        .new_object(
+            &rect_cls,
+            jni_sig!("(IIII)V"),
+            &[
+                JValue::Int(left),
+                JValue::Int(top),
+                JValue::Int(right),
+                JValue::Int(bottom),
+            ],
+        )
+        .ok()?;
+    let cutout_cls = jenv.find_class(jni_str!("android/view/DisplayCutout")).ok()?;
+    let null_obj = JObject::null();
+    jenv.new_object(
+        &cutout_cls,
+        jni_sig!(
+            "(Landroid/graphics/Insets;Landroid/graphics/Rect;Landroid/graphics/Rect;Landroid/graphics/Rect;Landroid/graphics/Rect;)V"
+        ),
+        &[
+            JValue::Object(&insets),
+            JValue::Object(&null_obj),
+            JValue::Object(&top_rect),
+            JValue::Object(&null_obj),
+            JValue::Object(&null_obj),
+        ],
+    )
+    .ok()
+}
+
+/// 改写 `IDisplayManager.getDisplayInfo` 回包里的 `DisplayInfo`：
+/// 分辨率 / 密度 / 像素密度 / 刷新率 / 挖孔 / 模式列表全部换成模板值，再重新序列化回 Parcel。
+fn patch_display_info_reply(jenv: &mut Env, reply: &JObject, display: &DisplaySpoof) {
+    reset_reply_cursor(jenv, reply);
+    if jenv
+        .call_method(reply, jni_str!("readException"), jni_sig!("()V"), &[])
+        .is_err()
+    {
+        jenv.exception_clear();
+        reset_reply_cursor(jenv, reply);
+        return;
+    }
+    let Ok(present) = jenv
+        .call_method(reply, jni_str!("readInt"), jni_sig!("()I"), &[])
+        .and_then(|v| v.i())
+    else {
+        jenv.exception_clear();
+        reset_reply_cursor(jenv, reply);
+        return;
+    };
+    if present == 0 {
+        reset_reply_cursor(jenv, reply);
+        return;
+    }
+    let Ok(info_cls) = jenv.find_class(jni_str!("android/view/DisplayInfo")) else {
+        jenv.exception_clear();
+        reset_reply_cursor(jenv, reply);
+        return;
+    };
+    let Ok(creator_obj) = jenv
+        .get_static_field(
+            &info_cls,
+            jni_str!("CREATOR"),
+            jni_sig!("Landroid/os/Parcelable$Creator;"),
+        )
+        .and_then(|v| v.l())
+    else {
+        jenv.exception_clear();
+        reset_reply_cursor(jenv, reply);
+        return;
+    };
+    let Ok(info) = jenv
+        .call_method(
+            &creator_obj,
+            jni_str!("createFromParcel"),
+            jni_sig!("(Landroid/os/Parcel;)Ljava/lang/Object;"),
+            &[JValue::Object(reply)],
+        )
+        .and_then(|v| v.l())
+    else {
+        jenv.exception_clear();
+        reset_reply_cursor(jenv, reply);
+        return;
+    };
+
+    // 旋转 90/270 时逻辑尺寸与物理尺寸互换（native_w/native_h 是竖屏原生方向）。
+    let rotation = jenv
+        .get_field(&info, jni_str!("rotation"), jni_sig!("I"))
+        .and_then(|v| v.i())
+        .unwrap_or(0);
+    jenv.exception_clear();
+    let native_w = display.width as i32;
+    let native_h = display.height as i32;
+    let (logical_w, logical_h) = if rotation == 1 || rotation == 3 {
+        (native_h, native_w)
+    } else {
+        (native_w, native_h)
+    };
+    for (name, value) in [
+        (jni_str!("appWidth"), logical_w),
+        (jni_str!("appHeight"), logical_h),
+        (jni_str!("smallestNominalAppWidth"), logical_w),
+        (jni_str!("smallestNominalAppHeight"), logical_h),
+        (jni_str!("largestNominalAppWidth"), logical_w),
+        (jni_str!("largestNominalAppHeight"), logical_h),
+        (jni_str!("logicalWidth"), logical_w),
+        (jni_str!("logicalHeight"), logical_h),
+    ] {
+        sim_set_int(jenv, &info, name, value);
+    }
+    if let Some(dpi) = display.density_dpi {
+        sim_set_int(jenv, &info, jni_str!("logicalDensityDpi"), dpi as i32);
+    }
+    if let Some(ppi) = display.ppi {
+        sim_set_float(jenv, &info, jni_str!("physicalXDpi"), ppi);
+        sim_set_float(jenv, &info, jni_str!("physicalYDpi"), ppi);
+    }
+
+    if let Some(refresh) = display.refresh_rate {
+        // 只模拟单档主模式：modeId/defaultModeId 指向被改成 mModeId=1 的那个 Mode。
+        sim_set_int(jenv, &info, jni_str!("modeId"), 1);
+        sim_set_int(jenv, &info, jni_str!("defaultModeId"), 1);
+        sim_set_int(jenv, &info, jni_str!("userPreferredModeId"), -1);
+        sim_set_float(jenv, &info, jni_str!("renderFrameRate"), refresh);
+        sim_set_float(jenv, &info, jni_str!("refreshRateOverride"), 0.0);
+        let rates: Vec<f32> = if (refresh - 60.0).abs() < 1.0 {
+            vec![60.0]
+        } else if refresh > 60.0 {
+            vec![60.0, refresh]
+        } else {
+            vec![refresh]
+        };
+        if let Some(arr) = sim_new_float_array(jenv, &rates) {
+            let _ = jenv.set_field(
+                &info,
+                jni_str!("supportedRefreshRates"),
+                jni_sig!("[F"),
+                JValue::Object(&arr),
+            );
+            jenv.exception_clear();
+        }
+        if let (Some(alt), Some(hdr)) = (
+            sim_new_float_array(jenv, &[60.0]),
+            sim_new_int_array(jenv, &[1, 2, 3, 4]),
+        ) {
+            patch_display_mode_array(
+                jenv,
+                &info,
+                jni_str!("supportedModes"),
+                native_w,
+                native_h,
+                refresh,
+                &alt,
+                &hdr,
+            );
+            patch_display_mode_array(
+                jenv,
+                &info,
+                jni_str!("appsSupportedModes"),
+                native_w,
+                native_h,
+                refresh,
+                &alt,
+                &hdr,
+            );
+        }
+    }
+
+    if let Some((left, top, right, bottom)) = display.cutout {
+        match build_display_cutout(jenv, left, top, right, bottom) {
+            Some(cutout) => {
+                let _ = jenv.set_field(
+                    &info,
+                    jni_str!("displayCutout"),
+                    jni_sig!("Landroid/view/DisplayCutout;"),
+                    JValue::Object(&cutout),
+                );
+                jenv.exception_clear();
+            }
+            None => jenv.exception_clear(),
+        }
+    }
+
+    clear_and_write_no_exception(jenv, reply);
+    let _ = jenv.call_method(
+        reply,
+        jni_str!("writeInt"),
+        jni_sig!("(I)V"),
+        &[JValue::Int(1)],
+    );
+    let _ = jenv.call_method(
+        &info,
+        jni_str!("writeToParcel"),
+        jni_sig!("(Landroid/os/Parcel;I)V"),
+        &[JValue::Object(reply), JValue::Int(0)],
+    );
+    jenv.exception_clear();
+    reset_reply_cursor(jenv, reply);
+    debug!(
+        "BinderProxy patched DisplayInfo reply -> {}x{} dpi={:?} ppi={:?} refresh={:?} cutout={:?}",
+        display.width, display.height, display.density_dpi, display.ppi, display.refresh_rate, display.cutout
+    );
 }
 
 fn patch_location_reply(jenv: &mut Env, reply: &JObject, lat: f64, lon: f64) {
@@ -4777,6 +5167,7 @@ pub(super) fn install(
         || hook_cfg.imei.is_some()
         || hook_cfg.bluetooth_mac.is_some()
         || hook_cfg.ram_gb.is_some()
+        || hook_cfg.display.is_some()
         || (hook_cfg.latitude.is_some() && hook_cfg.longitude.is_some())
         || hook_cfg.wifi_mac.is_some()
         || hook_cfg.ip_address.is_some()
@@ -4797,6 +5188,7 @@ pub(super) fn install(
         imei: hook_cfg.imei.clone(),
         bluetooth_mac: hook_cfg.bluetooth_mac.clone(),
         ram_gb: hook_cfg.ram_gb,
+        display: hook_cfg.display,
         location: match (hook_cfg.latitude, hook_cfg.longitude) {
             (Some(lat), Some(lon)) => Some((lat, lon)),
             _ => None,
@@ -4811,6 +5203,7 @@ pub(super) fn install(
             || hook_cfg.imei.is_some()
             || hook_cfg.bluetooth_mac.is_some()
             || hook_cfg.ram_gb.is_some()
+            || hook_cfg.display.is_some()
             || (hook_cfg.latitude.is_some() && hook_cfg.longitude.is_some())
             || hook_cfg.wifi_mac.is_some()
             || hook_cfg.ip_address.is_some()
@@ -4858,7 +5251,7 @@ pub(super) fn install(
     }
 
     info!(
-        "Installed Zygisk BinderProxy hook: aid={} serial={} imei={} bt={} wifi={} cellular={} net={}/{} ram={:?} loc={} power={}",
+        "Installed Zygisk BinderProxy hook: aid={} serial={} imei={} bt={} wifi={} cellular={} net={}/{} ram={:?} display={} loc={} power={}",
         cfg.android_id.as_deref().unwrap_or("-"),
         cfg.serial.as_deref().unwrap_or("-"),
         cfg.imei.as_deref().unwrap_or("-"),
@@ -4868,6 +5261,7 @@ pub(super) fn install(
         cfg.mobile_network.short_name(),
         cfg.carrier.key(),
         cfg.ram_gb,
+        cfg.display.is_some(),
         cfg.location.is_some(),
         cfg.power.any()
     );

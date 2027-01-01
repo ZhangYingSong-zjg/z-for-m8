@@ -10,6 +10,19 @@ use serde::Deserialize;
 pub const DPI_MIN: u32 = 120;
 pub const DPI_MAX: u32 = 640;
 
+/// 屏幕物理分辨率边长合法区间（像素）。
+pub(crate) const SCREEN_DIM_MIN: u32 = 240;
+pub(crate) const SCREEN_DIM_MAX: u32 = 10_000;
+/// 存储容量合法区间（GB）。
+pub(crate) const STORAGE_GB_MIN: u32 = 16;
+pub(crate) const STORAGE_GB_MAX: u32 = 4096;
+/// 屏幕刷新率合法区间（Hz）。
+pub(crate) const REFRESH_RATE_MIN: f64 = 10.0;
+pub(crate) const REFRESH_RATE_MAX: f64 = 240.0;
+/// 屏幕像素密度合法区间（ppi）。
+pub(crate) const PPI_MIN: f64 = 50.0;
+pub(crate) const PPI_MAX: f64 = 2000.0;
+
 /// 字符串标记：删除该字段对应的整个属性族（仅 `companion_resetprop = true` 时真正执行）。
 pub(crate) const DELETE_MARKER: &str = "__DELETE__";
 /// 字符串标记：置为空字符串。
@@ -17,6 +30,22 @@ pub(crate) const EMPTY_MARKER: &str = "__EMPTY__";
 
 pub(super) fn valid_dpi(value: Option<u32>) -> Option<u32> {
     value.filter(|dpi| (DPI_MIN..=DPI_MAX).contains(dpi))
+}
+
+pub(super) fn valid_screen_dim(value: Option<u32>) -> Option<u32> {
+    value.filter(|dim| (SCREEN_DIM_MIN..=SCREEN_DIM_MAX).contains(dim))
+}
+
+pub(super) fn valid_storage_gb(value: Option<u32>) -> Option<u32> {
+    value.filter(|gb| (STORAGE_GB_MIN..=STORAGE_GB_MAX).contains(gb))
+}
+
+pub(super) fn valid_refresh_rate(value: Option<f64>) -> Option<f64> {
+    value.filter(|hz| hz.is_finite() && (REFRESH_RATE_MIN..=REFRESH_RATE_MAX).contains(hz))
+}
+
+pub(super) fn valid_ppi(value: Option<f64>) -> Option<f64> {
+    value.filter(|ppi| ppi.is_finite() && (PPI_MIN..=PPI_MAX).contains(ppi))
 }
 
 /// 顶层字段是否标了 [`DELETE_MARKER`]。

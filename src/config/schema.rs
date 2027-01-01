@@ -75,6 +75,33 @@ pub struct DeviceTemplate {
     /// 模板硬件配置：物理内存（GB），用于 ActivityManager / /proc/meminfo / sysinfo 对齐
     #[serde(default)]
     pub ram_gb: Option<u32>,
+    /// 模板屏幕物理分辨率宽（像素，240–10000，竖屏原生方向）
+    #[serde(default)]
+    pub screen_width: Option<u32>,
+    /// 模板屏幕物理分辨率高（像素，240–10000，竖屏原生方向）
+    #[serde(default)]
+    pub screen_height: Option<u32>,
+    /// 模板主刷新率（Hz，10–240），用于 Display.Mode 假刷新率
+    #[serde(default)]
+    pub refresh_rate: Option<f64>,
+    /// 模板屏幕像素密度（ppi，50–2000），映射 DisplayInfo physicalXDpi/YDpi
+    #[serde(default)]
+    pub screen_ppi: Option<f64>,
+    /// 前摄挖孔安全区（屏幕物理像素，left/top/right/bottom，需成套配置）
+    #[serde(default)]
+    pub cutout_left: Option<i32>,
+    #[serde(default)]
+    pub cutout_top: Option<i32>,
+    #[serde(default)]
+    pub cutout_right: Option<i32>,
+    #[serde(default)]
+    pub cutout_bottom: Option<i32>,
+    /// 模板存储容量（GB，16–4096），用于 statfs/statvfs 伪造 /data 总容量
+    #[serde(default)]
+    pub storage_gb: Option<u32>,
+    /// 模板 CPU 档位（目前仅 "sm8650"），生成 cpufreq sysfs 假文件与 /proc/cpuinfo
+    #[serde(default)]
+    pub cpu_profile: Option<String>,
     /// 模板 GPU 厂商（如 Qualcomm）
     #[serde(default)]
     pub gpu_vendor: Option<String>,
@@ -204,6 +231,33 @@ pub struct AppConfig {
     /// 模板硬件配置：物理内存（GB），用于 ActivityManager / /proc/meminfo / sysinfo 对齐
     #[serde(default)]
     pub ram_gb: Option<u32>,
+    /// 模板屏幕物理分辨率宽（像素，240–10000，竖屏原生方向）
+    #[serde(default)]
+    pub screen_width: Option<u32>,
+    /// 模板屏幕物理分辨率高（像素，240–10000，竖屏原生方向）
+    #[serde(default)]
+    pub screen_height: Option<u32>,
+    /// 模板主刷新率（Hz，10–240），用于 Display.Mode 假刷新率
+    #[serde(default)]
+    pub refresh_rate: Option<f64>,
+    /// 模板屏幕像素密度（ppi，50–2000），映射 DisplayInfo physicalXDpi/YDpi
+    #[serde(default)]
+    pub screen_ppi: Option<f64>,
+    /// 前摄挖孔安全区（屏幕物理像素，left/top/right/bottom，需成套配置）
+    #[serde(default)]
+    pub cutout_left: Option<i32>,
+    #[serde(default)]
+    pub cutout_top: Option<i32>,
+    #[serde(default)]
+    pub cutout_right: Option<i32>,
+    #[serde(default)]
+    pub cutout_bottom: Option<i32>,
+    /// 模板存储容量（GB，16–4096），用于 statfs/statvfs 伪造 /data 总容量
+    #[serde(default)]
+    pub storage_gb: Option<u32>,
+    /// 模板 CPU 档位（目前仅 "sm8650"），生成 cpufreq sysfs 假文件与 /proc/cpuinfo
+    #[serde(default)]
+    pub cpu_profile: Option<String>,
     /// 模板 GPU 厂商（如 Qualcomm）
     #[serde(default)]
     pub gpu_vendor: Option<String>,

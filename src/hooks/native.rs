@@ -135,6 +135,8 @@ struct NativeConfig {
     /// 完整 `getprop` dump（已合并真机其它属性与模板假值）：`getprop` 无参调用返回。
     getprop_dump: Vec<u8>,
     ram_gb: Option<u32>,
+    /// 存储容量伪装：/data 分区总字节数（模板 GB × 1e9 × 914227 / 1e6，与 mi8 实测比例一致）
+    storage_total_bytes: Option<u64>,
     gpu: Option<GpuConfig>,
     /// 内核版本伪装：写入 uname().release（字节串，≤64 字节，不含 NUL）
     uname_release: Option<Vec<u8>>,
@@ -144,6 +146,7 @@ struct NativeConfig {
     need_vfs: bool,
     need_exec_hook: bool,
     need_sysinfo: bool,
+    need_statfs: bool,
     need_getifaddrs: bool,
     need_platform_gl: bool,
     need_system_properties: bool,
@@ -190,6 +193,10 @@ static ORIG_EXECV: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static ORIG_EXECVE: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static ORIG_EXECVP: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static ORIG_EXECVPE: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+static ORIG_STATFS: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+static ORIG_STATFS64: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+static ORIG_STATVFS: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+static ORIG_STATVFS64: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 
 thread_local! {
     static IN_FS_HOOK: Cell<bool> = const { Cell::new(false) };
@@ -1721,6 +1728,130 @@ unsafe extern "C" fn hooked_sysinfo(info: *mut libc::sysinfo) -> c_int {
     ret
 }
 
+/// statfs/statvfs 只对数据分区路径生效：`/data`、`/data/...`、`/storage/emulated...`、
+/// `/storage/self/...`、`/sdcard`、`/sdcard/...`、`/mnt/user...`。
+unsafe fn is_data_fs_path(path: *const c_char) -> bool {
+    if path.is_null() {
+        return false;
+    }
+    let bytes = unsafe { CStr::from_ptr(path) }.to_bytes();
+    bytes == b"/data"
+        || bytes.starts_with(b"/data/")
+        || bytes.starts_with(b"/storage/emulated")
+        || bytes.starts_with(b"/storage/self/")
+        || bytes == b"/sdcard"
+        || bytes.starts_with(b"/sdcard/")
+        || bytes.starts_with(b"/mnt/user")
+}
+
+/// 按「使用率不变」重写块数：总容量换成模板值，free/avail 等比例缩放（不超过总块数）。
+fn rewrite_statfs_blocks(total_bytes: u64, frsize: u64, blocks: &mut u64, bfree: &mut u64, bavail: &mut u64) {
+    let real_blocks = *blocks;
+    if real_blocks == 0 || frsize == 0 || total_bytes == 0 {
+        return;
+    }
+    let fake_blocks = (total_bytes / frsize).max(1);
+    let scale = |value: u64| -> u64 {
+        (u128::from(value) * u128::from(fake_blocks) / u128::from(real_blocks))
+            .min(u128::from(fake_blocks)) as u64
+    };
+    let scaled_bfree = scale(*bfree);
+    let scaled_bavail = scale(*bavail);
+    *blocks = fake_blocks;
+    *bfree = scaled_bfree;
+    *bavail = scaled_bavail;
+}
+
+/// 各 ABI 的 statfs 结构体字段宽度不同（arm32 的 f_bsize/f_frsize 是 u32，arm64 是 u64），
+/// 统一按 u64 计算再 `as _` 写回，同一份逻辑同时适配 arm64-v8a / armeabi-v7a。
+unsafe fn apply_statfs(buf: &mut libc::statfs, total_bytes: u64) {
+    let frsize = if buf.f_frsize != 0 {
+        buf.f_frsize as u64
+    } else {
+        buf.f_bsize as u64
+    };
+    let mut blocks = buf.f_blocks as u64;
+    let mut bfree = buf.f_bfree as u64;
+    let mut bavail = buf.f_bavail as u64;
+    rewrite_statfs_blocks(total_bytes, frsize, &mut blocks, &mut bfree, &mut bavail);
+    buf.f_blocks = blocks as _;
+    buf.f_bfree = bfree as _;
+    buf.f_bavail = bavail as _;
+}
+
+unsafe fn apply_statfs64(buf: &mut libc::statfs64, total_bytes: u64) {
+    let frsize = if buf.f_frsize != 0 {
+        buf.f_frsize as u64
+    } else {
+        buf.f_bsize as u64
+    };
+    let mut blocks = buf.f_blocks as u64;
+    let mut bfree = buf.f_bfree as u64;
+    let mut bavail = buf.f_bavail as u64;
+    rewrite_statfs_blocks(total_bytes, frsize, &mut blocks, &mut bfree, &mut bavail);
+    buf.f_blocks = blocks as _;
+    buf.f_bfree = bfree as _;
+    buf.f_bavail = bavail as _;
+}
+
+unsafe fn apply_statvfs(buf: &mut libc::statvfs, total_bytes: u64) {
+    let frsize = if buf.f_frsize != 0 {
+        buf.f_frsize as u64
+    } else {
+        buf.f_bsize as u64
+    };
+    let mut blocks = buf.f_blocks as u64;
+    let mut bfree = buf.f_bfree as u64;
+    let mut bavail = buf.f_bavail as u64;
+    rewrite_statfs_blocks(total_bytes, frsize, &mut blocks, &mut bfree, &mut bavail);
+    buf.f_blocks = blocks as _;
+    buf.f_bfree = bfree as _;
+    buf.f_bavail = bavail as _;
+}
+
+unsafe fn apply_statvfs64(buf: &mut libc::statvfs64, total_bytes: u64) {
+    let frsize = if buf.f_frsize != 0 {
+        buf.f_frsize as u64
+    } else {
+        buf.f_bsize as u64
+    };
+    let mut blocks = buf.f_blocks as u64;
+    let mut bfree = buf.f_bfree as u64;
+    let mut bavail = buf.f_bavail as u64;
+    rewrite_statfs_blocks(total_bytes, frsize, &mut blocks, &mut bfree, &mut bavail);
+    buf.f_blocks = blocks as _;
+    buf.f_bfree = bfree as _;
+    buf.f_bavail = bavail as _;
+}
+
+macro_rules! define_statfs_hook {
+    ($hook:ident, $orig:ident, $buf_ty:ty, $libc_fn:ident, $apply:ident) => {
+        unsafe extern "C" fn $hook(path: *const c_char, buf: *mut $buf_ty) -> c_int {
+            let orig_ptr = $orig.load(Ordering::Acquire);
+            let ret = if !orig_ptr.is_null() {
+                let orig: unsafe extern "C" fn(*const c_char, *mut $buf_ty) -> c_int =
+                    unsafe { core::mem::transmute(orig_ptr) };
+                unsafe { orig(path, buf) }
+            } else {
+                unsafe { libc::$libc_fn(path, buf) }
+            };
+            if ret == 0
+                && !buf.is_null()
+                && let Some(total_bytes) = NATIVE_CFG.get().and_then(|cfg| cfg.storage_total_bytes)
+                && unsafe { is_data_fs_path(path) }
+            {
+                unsafe { $apply(&mut *buf, total_bytes) };
+            }
+            ret
+        }
+    };
+}
+
+define_statfs_hook!(hooked_statfs, ORIG_STATFS, libc::statfs, statfs, apply_statfs);
+define_statfs_hook!(hooked_statfs64, ORIG_STATFS64, libc::statfs64, statfs64, apply_statfs64);
+define_statfs_hook!(hooked_statvfs, ORIG_STATVFS, libc::statvfs, statvfs, apply_statvfs);
+define_statfs_hook!(hooked_statvfs64, ORIG_STATVFS64, libc::statvfs64, statvfs64, apply_statvfs64);
+
 /// 把假串写进 utsname 的定长字段（65 字节，含结尾 NUL）：先清零再拷 ≤64 字节。
 unsafe fn write_uts_field(field: &mut [c_char; 65], value: &[u8]) {
     let dst = field.as_mut_ptr().cast::<u8>();
@@ -1969,6 +2100,14 @@ fn active_plt_hook_entries(cfg: &NativeConfig) -> Vec<PltHookEntry> {
             (c"readlink", hooked_readlink as *const (), &ORIG_READLINK),
             (c"__readlink_chk", hooked_readlink_chk as *const (), &ORIG_READLINK_CHK),
             (c"readlinkat", hooked_readlinkat as *const (), &ORIG_READLINKAT),
+        ]);
+    }
+    if cfg.need_statfs {
+        entries.extend([
+            (c"statfs", hooked_statfs as *const (), &ORIG_STATFS),
+            (c"statfs64", hooked_statfs64 as *const (), &ORIG_STATFS64),
+            (c"statvfs", hooked_statvfs as *const (), &ORIG_STATVFS),
+            (c"statvfs64", hooked_statvfs64 as *const (), &ORIG_STATVFS64),
         ]);
     }
     if cfg.need_exec_hook {
@@ -2450,22 +2589,39 @@ pub(super) fn install(
             0o444,
         ));
     }
+    // CPU 资料伪装：cpufreq sysfs 假文件 + /proc/cpuinfo（模板 cpu_profile）。
+    let cpu_files = hook_cfg
+        .cpu_profile
+        .as_deref()
+        .map(super::cpu_profile::fake_cpu_files)
+        .unwrap_or_default();
+    for (path, data) in &cpu_files {
+        let idx = fake_files.len();
+        fake_files.push(make_fake_file(idx, path, data.clone(), None, 0o444));
+    }
+    // 存储容量伪装：模板 GB 折算成 /data 总字节数（保留 mi8 实测的 0.914227 可用比例）。
+    let storage_total_bytes = hook_cfg
+        .storage_gb
+        .map(|gb| u64::from(gb) * 1_000_000_000 * 914_227 / 1_000_000);
+    let need_statfs = storage_total_bytes.is_some();
     let (getprop_values, getprop_dump) = build_getprop_state(&hook_cfg.prop_values);
     let uname_release = hook_cfg.uname_release.as_deref().map(|s| s.as_bytes().to_vec());
     let uname_version = hook_cfg.uname_version.as_deref().map(|s| s.as_bytes().to_vec());
     let need_uname = uname_release.is_some() || uname_version.is_some();
     let need_exec_hook = !getprop_values.is_empty() || need_uname;
     debug!(
-        "native install: fake files={} (buildprops={}, prop_areas={}, meminfo={}, wifi_mac={}, power={}) getprop_values={} exec_hook={} uname={}",
+        "native install: fake files={} (buildprops={}, prop_areas={}, meminfo={}, wifi_mac={}, power={}, cpu={}) getprop_values={} exec_hook={} uname={} storage={:?}",
         fake_files.len(),
         hook_cfg.fake_buildprops.len(),
         hook_cfg.fake_prop_areas.len(),
         meminfo_bytes.is_some(),
         wifi_mac_bytes.is_some(),
         power_files.len(),
+        cpu_files.len(),
         getprop_values.len(),
         need_exec_hook,
-        need_uname
+        need_uname,
+        storage_total_bytes
     );
 
     let gpu = if hook_cfg.gpu_renderer.is_some()
@@ -2509,7 +2665,13 @@ pub(super) fn install(
     let need_sysinfo = hook_cfg.ram_gb.is_some();
     let need_platform_gl = gpu.is_some();
     let need_system_properties = hook_cfg.force_cellular;
-    if !need_vfs && !need_exec_hook && !need_sysinfo && gpu.is_none() && !need_system_properties {
+    if !need_vfs
+        && !need_exec_hook
+        && !need_sysinfo
+        && gpu.is_none()
+        && !need_system_properties
+        && !need_statfs
+    {
         return false;
     }
 
@@ -2525,6 +2687,7 @@ pub(super) fn install(
         getprop_values,
         getprop_dump,
         ram_gb: hook_cfg.ram_gb,
+        storage_total_bytes,
         gpu,
         uname_release,
         uname_version,
@@ -2532,6 +2695,7 @@ pub(super) fn install(
         need_vfs,
         need_exec_hook,
         need_sysinfo,
+        need_statfs,
         need_getifaddrs,
         need_platform_gl,
         need_system_properties,
@@ -2584,8 +2748,12 @@ pub(super) fn install(
         }
     }
 
-    let need_plt_hooks =
-        need_vfs || need_exec_hook || need_getifaddrs || need_sysinfo || need_platform_gl;
+    let need_plt_hooks = need_vfs
+        || need_exec_hook
+        || need_getifaddrs
+        || need_sysinfo
+        || need_platform_gl
+        || need_statfs;
     let mut plt_hooked = 0usize;
     let mut plt_backend = "none";
     if need_plt_hooks {
@@ -2607,10 +2775,11 @@ pub(super) fn install(
     let any = gles_hooked || sysprop_hooked || plt_hooked > 0;
     if any {
         info!(
-            "Installed Zygisk native hooks: vfs={} getifaddrs={} sysinfo={} gles={} gpu={} sysprop={} uname={} net={} carrier={} plt={} backend={}",
+            "Installed Zygisk native hooks: vfs={} getifaddrs={} sysinfo={} statfs={} gles={} gpu={} sysprop={} uname={} net={} carrier={} plt={} backend={}",
             need_vfs,
             need_getifaddrs,
             need_sysinfo,
+            need_statfs,
             gles_hooked,
             need_platform_gl,
             sysprop_hooked,

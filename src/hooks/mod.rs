@@ -2,6 +2,7 @@
 // 自研 Zygisk 改参 hook 总入口（不使用 LSPosed / Xposed）
 
 mod binder;
+mod cpu_profile;
 mod msa_oaid;
 mod native;
 mod power;
@@ -158,6 +159,21 @@ impl Carrier {
     }
 }
 
+/// 屏幕参数伪装（Binder DisplayInfo + companion `wm size` 会话）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct DisplaySpoof {
+    pub width: u32,
+    pub height: u32,
+    /// logicalDensityDpi（模板 dpi，120–640）
+    pub density_dpi: Option<u32>,
+    /// physicalXDpi / physicalYDpi（模板 screen_ppi）
+    pub ppi: Option<f32>,
+    /// 主刷新率（模板 refresh_rate，如 120.0）
+    pub refresh_rate: Option<f32>,
+    /// 挖孔安全区 (left, top, right, bottom)，屏幕物理像素坐标
+    pub cutout: Option<(i32, i32, i32, i32)>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub(super) struct HookConfig {
     pub force_cellular: bool,
@@ -175,6 +191,12 @@ pub(super) struct HookConfig {
     pub latitude: Option<f64>,
     pub longitude: Option<f64>,
     pub ram_gb: Option<u32>,
+    /// 存储容量伪装（GB，按 /data 的 0.914227 比例折算成 statfs 总字节数）
+    pub storage_gb: Option<u32>,
+    /// CPU 资料档位（"sm8650"）
+    pub cpu_profile: Option<String>,
+    /// 屏幕参数伪装
+    pub display: Option<DisplaySpoof>,
     pub gpu_vendor: Option<String>,
     pub gpu_renderer: Option<String>,
     pub gpu_gl_version: Option<String>,
@@ -270,6 +292,33 @@ fn build_fake_buildprops(merged: &MergedAppConfig) -> Vec<(String, Vec<u8>)> {
     .collect()
 }
 
+/// 从合并配置组装屏幕伪装参数；宽高缺失或挖孔矩形越界时忽略挖孔。
+fn build_display_spoof(merged: &MergedAppConfig) -> Option<DisplaySpoof> {
+    let width = merged.screen_width?;
+    let height = merged.screen_height?;
+    let cutout = match (
+        merged.cutout_left,
+        merged.cutout_top,
+        merged.cutout_right,
+        merged.cutout_bottom,
+    ) {
+        (Some(l), Some(t), Some(r), Some(b))
+            if l >= 0 && t >= 0 && r > l && b > t && r <= width as i32 && b <= height as i32 =>
+        {
+            Some((l, t, r, b))
+        }
+        _ => None,
+    };
+    Some(DisplaySpoof {
+        width,
+        height,
+        density_dpi: merged.dpi,
+        ppi: merged.screen_ppi.map(|v| v as f32),
+        refresh_rate: merged.refresh_rate.map(|v| v as f32),
+        cutout,
+    })
+}
+
 impl HookConfig {
     pub(super) fn from_merged(merged: &MergedAppConfig) -> Self {
         let serial_raw = merged.effective_serial();
@@ -295,6 +344,11 @@ impl HookConfig {
             .longitude
             .filter(|v| v.is_finite() && (-180.0..=180.0).contains(v));
         let location_ok = latitude.is_some() && longitude.is_some();
+        let display = build_display_spoof(merged);
+        let storage_gb = merged.storage_gb.filter(|v| (16..=4096).contains(v));
+        let cpu_profile = clean(&merged.cpu_profile)
+            .map(|s| s.to_ascii_lowercase())
+            .filter(|s| cpu_profile::is_supported(s));
 
         let mut cfg = Self {
             force_cellular: false,
@@ -312,6 +366,9 @@ impl HookConfig {
             latitude: if location_ok { latitude } else { None },
             longitude: if location_ok { longitude } else { None },
             ram_gb: merged.ram_gb.filter(|v| *v > 0 && *v <= 64),
+            storage_gb,
+            cpu_profile,
+            display,
             gpu_vendor: clean(&merged.gpu_vendor),
             gpu_renderer: clean(&merged.gpu_renderer),
             gpu_gl_version: clean(&merged.gpu_gl_version),
@@ -364,6 +421,9 @@ impl HookConfig {
             || self.timezone.is_some()
             || (self.latitude.is_some() && self.longitude.is_some())
             || self.ram_gb.is_some()
+            || self.storage_gb.is_some()
+            || self.cpu_profile.is_some()
+            || self.display.is_some()
             || self.gpu_vendor.is_some()
             || self.gpu_renderer.is_some()
             || self.gpu_gl_version.is_some()
@@ -403,7 +463,7 @@ pub(crate) fn install(
 
     if active {
         info!(
-            "Hooks active: serial={} aid={} imei={} bt_mac={} wifi_mac={} net={}/{} ip={} tz={} loc={} ram={:?} gpu={} uname={} power={}",
+            "Hooks active: serial={} aid={} imei={} bt_mac={} wifi_mac={} net={}/{} ip={} tz={} loc={} ram={:?} storage={:?} cpu={} display={} gpu={} uname={} power={}",
             cfg.serial.as_deref().unwrap_or("-"),
             cfg.android_id.as_deref().unwrap_or("-"),
             cfg.imei.as_deref().unwrap_or("-"),
@@ -415,6 +475,9 @@ pub(crate) fn install(
             cfg.timezone.as_deref().unwrap_or("-"),
             cfg.latitude.is_some(),
             cfg.ram_gb,
+            cfg.storage_gb,
+            cfg.cpu_profile.as_deref().unwrap_or("-"),
+            cfg.display.is_some(),
             cfg.gpu_renderer.as_deref().unwrap_or("-"),
             cfg.uname_release.as_deref().unwrap_or("-"),
             cfg.power.any()

@@ -34,3 +34,5 @@ pub use self::{
 };
 // companion 侧渲染 spec 时要写出同一个删除标记（`sdk_int = "__DELETE__"`）。
 pub(crate) use self::fields::DELETE_MARKER;
+// 屏幕尺寸合法区间：lib.rs 生成 companion `wm size` 会话参数时复用同一份。
+pub(crate) use self::fields::{SCREEN_DIM_MAX, SCREEN_DIM_MIN};

@@ -57,9 +57,10 @@ pub fn spoof_system_props_via_companion(
     delete_props: &[String],
     package_name: &str,
     density: Option<u32>,
+    wm_size: Option<&str>,
     debug: bool,
 ) -> anyhow::Result<()> {
-    if prop_map.is_empty() && delete_props.is_empty() && density.is_none() {
+    if prop_map.is_empty() && delete_props.is_empty() && density.is_none() && wm_size.is_none() {
         return Ok(());
     }
 
@@ -70,6 +71,7 @@ pub fn spoof_system_props_via_companion(
         delete_props: delete_props.to_vec(),
         package_name: package_name.to_string(),
         density,
+        wm_size: wm_size.map(str::to_string),
         debug,
     });
 
