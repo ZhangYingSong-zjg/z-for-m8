@@ -109,6 +109,9 @@ struct Ids {
     mid_res_get_dm: jni_sys::jmethodID,
     mid_res_get_cfg: jni_sys::jmethodID,
     mid_res_get_system: jni_sys::jmethodID,
+    resmgr_cls: jni_sys::jclass,
+    mid_resmgr_get_instance: jni_sys::jmethodID,
+    f_resmgr_config: jni_sys::jfieldID,
     f_res_history: jni_sys::jfieldID,
     coll_cls: jni_sys::jclass,
     mid_coll_to_array: jni_sys::jmethodID,
@@ -297,6 +300,21 @@ unsafe fn build_ids(env: *mut jni_sys::JNIEnv) -> Option<Ids> {
         )?;
         let mid_res_get_system =
             static_mid(env, res_cls, c"getSystem", c"()Landroid/content/res/Resources;")?;
+        // ResourcesManager.mResConfiguration：新建 ResourcesImpl 的配置模板，提前改掉可避免
+        // Activity 的 Resources 刚创建、主线程还没被轮询线程改到就读 DisplayMetrics 的竞态。
+        let resmgr_cls = global_class(env, c"android/app/ResourcesManager")?;
+        let mid_resmgr_get_instance = static_mid(
+            env,
+            resmgr_cls,
+            c"getInstance",
+            c"()Landroid/app/ResourcesManager;",
+        )?;
+        let f_resmgr_config = field_id(
+            env,
+            resmgr_cls,
+            c"mResConfiguration",
+            c"Landroid/content/res/Configuration;",
+        );
         let f_res_history =
             static_field_id(env, res_cls, c"sResourcesHistory", c"Ljava/util/Set;");
         let coll_cls = global_class(env, c"java/util/Collection")?;
@@ -372,6 +390,9 @@ unsafe fn build_ids(env: *mut jni_sys::JNIEnv) -> Option<Ids> {
             mid_res_get_dm,
             mid_res_get_cfg,
             mid_res_get_system,
+            resmgr_cls,
+            mid_resmgr_get_instance,
+            f_resmgr_config,
             f_res_history,
             coll_cls,
             mid_coll_to_array,
@@ -681,6 +702,26 @@ fn display_thread(vm: *mut jni_sys::JavaVM) {
         let api = unsafe { &(**env).v1_2 };
         let mut any = false;
         unsafe {
+            // 0) ResourcesManager.mResConfiguration（新建 Resources 的模板配置）
+            if !ids.f_resmgr_config.is_null() {
+                let resmgr = (api.CallStaticObjectMethodA)(
+                    env,
+                    ids.resmgr_cls,
+                    ids.mid_resmgr_get_instance,
+                    ptr::null(),
+                );
+                let resmgr = take(env, resmgr);
+                if !resmgr.is_null() {
+                    let mgr_cfg = (api.GetObjectField)(env, resmgr, ids.f_resmgr_config);
+                    let mgr_cfg = take(env, mgr_cfg);
+                    if !mgr_cfg.is_null() {
+                        patch_cfg(env, &ids, mgr_cfg, &display);
+                        (api.DeleteLocalRef)(env, mgr_cfg);
+                        any = true;
+                    }
+                    (api.DeleteLocalRef)(env, resmgr);
+                }
+            }
             // 1) ActivityThread -> Application / SystemContext 的 Resources
             let at = (api.CallStaticObjectMethodA)(
                 env,
