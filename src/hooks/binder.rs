@@ -397,9 +397,12 @@ unsafe extern "C" fn hooked_transact_native(
                     "com.android.internal.telephony.ISub",
                 );
             } else if act == MethodAction::TelephonyRegistryListen {
-                // 推送回调入口：调 Java 侧 rewriteListen 生成一个把 IPhoneStateListener binder
-                // 换成代理 binder 的新 Parcel，随后用它代替原 data 发事务。
+                // 推送回调入口：先在这个可信 JNI 上下文（调用类是 boot 的 BinderProxy）里把假
+                // ServiceState/SignalStrength/CellInfo/DisplayInfo 预造好缓存（真回调线程里代理类
+                // 属 App 域，JNI 查 @hide 构造器会被 ART 拦）；再调 Java 侧 rewriteListen 生成
+                // 一个把 IPhoneStateListener binder 换成代理 binder 的新 Parcel 代替原 data。
                 super::phonestate::alog("binder: TelephonyRegistryListen hit");
+                super::phonestate::prepare_templates(jenv);
                 let new_parcel = super::phonestate::wrap_listen(raw_env, data);
                 if !new_parcel.is_null() {
                     replaced_data = new_parcel;

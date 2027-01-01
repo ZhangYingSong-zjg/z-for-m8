@@ -19,7 +19,7 @@ use std::ffi::{c_char, c_void};
 use std::mem::ManuallyDrop;
 use std::ptr;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use jni::errors::ThrowRuntimeExAndDefault;
 use jni::objects::JObject;
@@ -60,6 +60,107 @@ static REWRITE_LISTEN_MID: AtomicUsize = AtomicUsize::new(0);
 static DELIVER_COUNT: AtomicU32 = AtomicU32::new(0);
 /// nativeOnTransact 进入次数（logcat 诊断限流用）。
 static PUSH_COUNT: AtomicU32 = AtomicU32::new(0);
+/// 预造的假对象（全局引用地址，0 = 尚未准备）。
+static TPL_SS: AtomicUsize = AtomicUsize::new(0);
+static TPL_SIG: AtomicUsize = AtomicUsize::new(0);
+static TPL_CELLS: AtomicUsize = AtomicUsize::new(0);
+static TPL_DISPLAY: AtomicUsize = AtomicUsize::new(0);
+static TPL_READY: AtomicBool = AtomicBool::new(false);
+static TPL_LOCK: Mutex<()> = Mutex::new(());
+
+unsafe fn to_global(env: *mut jni_sys::JNIEnv, obj: &JObject) -> usize {
+    if env.is_null() {
+        return 0;
+    }
+    unsafe {
+        let api = &(**env).v1_2;
+        let g = (api.NewGlobalRef)(env, obj.as_raw());
+        if g.is_null() {
+            0
+        } else {
+            g as usize
+        }
+    }
+}
+
+/// 在可信 JNI 上下文（binder.rs 的 hooked_transact_native，调用方是 boot class BinderProxy）里
+/// 预先把假 ServiceState / SignalStrength / CellInfo 列表 / TelephonyDisplayInfo 造好缓存成全局引用。
+/// 原因：推送到达时代理类的 native 方法属于 App 域（InMemoryDexClassLoader），ART 会拦对 @hide
+/// 构造器/字段的 JNI 查找（报 NoSuchMethodError）；预造好对象后，回调里只用公开的 Parcel API
+/// 序列化它们即可。
+pub(super) fn prepare_templates(jenv: &mut Env) {
+    if TPL_READY.load(Ordering::Acquire) {
+        return;
+    }
+    let Ok(_guard) = TPL_LOCK.lock() else {
+        return;
+    };
+    if TPL_READY.load(Ordering::Acquire) {
+        return;
+    }
+    let Some(cfg) = binder::binder_config() else {
+        alog("tpl: binder_config None");
+        return;
+    };
+    if !cfg.force_cellular {
+        return;
+    }
+    let env = jenv.as_raw();
+
+    let Some(ss) = binder::sim_build_service_state(jenv, cfg) else {
+        jenv.exception_clear();
+        alog("tpl: sim_build_service_state failed");
+        return;
+    };
+    let ss_g = unsafe { to_global(env, &ss) };
+    let Some(sig) = binder::sim_build_signal_strength(jenv, cfg) else {
+        jenv.exception_clear();
+        alog("tpl: sim_build_signal_strength failed");
+        return;
+    };
+    let sig_g = unsafe { to_global(env, &sig) };
+    let Some(info) = binder::sim_build_cell_info(jenv, cfg) else {
+        jenv.exception_clear();
+        alog("tpl: sim_build_cell_info failed");
+        return;
+    };
+    let Some(list) = binder::new_array_list(jenv) else {
+        alog("tpl: new_array_list failed");
+        return;
+    };
+    binder::array_list_add(jenv, &list, &info);
+    let cells_g = unsafe { to_global(env, &list) };
+    let Ok(dcls) = jenv.find_class(jni_str!("android/telephony/TelephonyDisplayInfo")) else {
+        jenv.exception_clear();
+        alog("tpl: find TelephonyDisplayInfo failed");
+        return;
+    };
+    let net = cfg.mobile_network.telephony_type_code();
+    let dobj = jenv.new_object(
+        &dcls,
+        jni_sig!("(II)V"),
+        &[
+            jni::objects::JValue::Int(net),
+            jni::objects::JValue::Int(0),
+        ],
+    );
+    let Ok(dobj) = dobj else {
+        jenv.exception_clear();
+        alog("tpl: new TelephonyDisplayInfo failed");
+        return;
+    };
+    let disp_g = unsafe { to_global(env, &dobj) };
+    if ss_g == 0 || sig_g == 0 || cells_g == 0 || disp_g == 0 {
+        alog("tpl: NewGlobalRef failed");
+        return;
+    }
+    TPL_SS.store(ss_g, Ordering::Release);
+    TPL_SIG.store(sig_g, Ordering::Release);
+    TPL_CELLS.store(cells_g, Ordering::Release);
+    TPL_DISPLAY.store(disp_g, Ordering::Release);
+    TPL_READY.store(true, Ordering::Release);
+    alog("tpl: fake objects cached");
+}
 /// 加载/RegisterNatives 只做一次，串行化避免并发首次加载。
 static INIT_LOCK: Mutex<()> = Mutex::new(());
 
@@ -539,6 +640,11 @@ const RADIO_POWER_STATE_ON: i32 = 1;
 fn deliver_for_code(jenv: &mut Env, orig: &JObject, code: i32, cfg: &BinderConfig) -> bool {
     match code {
         TX_SERVICE_STATE_CHANGED => {
+            let p = TPL_SS.load(Ordering::Acquire);
+            if p != 0 {
+                let obj = ManuallyDrop::new(unsafe { JObject::from_raw(jenv, p as jni_sys::jobject) });
+                return deliver_typed_object(jenv, orig, code, &obj);
+            }
             let Some(ss) = binder::sim_build_service_state(jenv, cfg) else {
                 jenv.exception_clear();
                 alog("deliver: sim_build_service_state failed");
@@ -547,6 +653,11 @@ fn deliver_for_code(jenv: &mut Env, orig: &JObject, code: i32, cfg: &BinderConfi
             deliver_typed_object(jenv, orig, code, &ss)
         }
         TX_SIGNAL_STRENGTHS_CHANGED => {
+            let p = TPL_SIG.load(Ordering::Acquire);
+            if p != 0 {
+                let obj = ManuallyDrop::new(unsafe { JObject::from_raw(jenv, p as jni_sys::jobject) });
+                return deliver_typed_object(jenv, orig, code, &obj);
+            }
             let Some(ss) = binder::sim_build_signal_strength(jenv, cfg) else {
                 jenv.exception_clear();
                 alog("deliver: sim_build_signal_strength failed");
@@ -555,6 +666,11 @@ fn deliver_for_code(jenv: &mut Env, orig: &JObject, code: i32, cfg: &BinderConfi
             deliver_typed_object(jenv, orig, code, &ss)
         }
         TX_CELL_INFO_CHANGED => {
+            let p = TPL_CELLS.load(Ordering::Acquire);
+            if p != 0 {
+                let obj = ManuallyDrop::new(unsafe { JObject::from_raw(jenv, p as jni_sys::jobject) });
+                return deliver_typed_list(jenv, orig, code, &obj);
+            }
             let Some(info) = binder::sim_build_cell_info(jenv, cfg) else {
                 jenv.exception_clear();
                 alog("deliver: sim_build_cell_info failed");
@@ -575,6 +691,11 @@ fn deliver_for_code(jenv: &mut Env, orig: &JObject, code: i32, cfg: &BinderConfi
             cfg.mobile_network.telephony_type_code(),
         ),
         TX_DISPLAY_INFO_CHANGED => {
+            let p = TPL_DISPLAY.load(Ordering::Acquire);
+            if p != 0 {
+                let obj = ManuallyDrop::new(unsafe { JObject::from_raw(jenv, p as jni_sys::jobject) });
+                return deliver_typed_object(jenv, orig, code, &obj);
+            }
             let Ok(cls) = jenv.find_class(jni_str!("android/telephony/TelephonyDisplayInfo")) else {
                 jenv.exception_clear();
                 alog("deliver: find TelephonyDisplayInfo failed");
