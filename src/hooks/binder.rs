@@ -402,7 +402,7 @@ unsafe extern "C" fn hooked_transact_native(
                 // 属 App 域，JNI 查 @hide 构造器会被 ART 拦）；再调 Java 侧 rewriteListen 生成
                 // 一个把 IPhoneStateListener binder 换成代理 binder 的新 Parcel 代替原 data。
                 super::phonestate::alog("binder: TelephonyRegistryListen hit");
-                super::phonestate::prepare_templates(jenv);
+                super::phonestate::prepare_templates(jenv, raw_env);
                 let new_parcel = super::phonestate::wrap_listen(raw_env, data);
                 if !new_parcel.is_null() {
                     replaced_data = new_parcel;

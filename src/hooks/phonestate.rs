@@ -88,7 +88,7 @@ unsafe fn to_global(env: *mut jni_sys::JNIEnv, obj: &JObject) -> usize {
 /// 原因：推送到达时代理类的 native 方法属于 App 域（InMemoryDexClassLoader），ART 会拦对 @hide
 /// 构造器/字段的 JNI 查找（报 NoSuchMethodError）；预造好对象后，回调里只用公开的 Parcel API
 /// 序列化它们即可。
-pub(super) fn prepare_templates(jenv: &mut Env) {
+pub(super) fn prepare_templates(jenv: &mut Env, raw_env: *mut jni_sys::JNIEnv) {
     if TPL_READY.load(Ordering::Acquire) {
         return;
     }
@@ -105,7 +105,7 @@ pub(super) fn prepare_templates(jenv: &mut Env) {
     if !cfg.force_cellular {
         return;
     }
-    let env = jenv.as_raw();
+    let env = raw_env;
 
     let Some(ss) = binder::sim_build_service_state(jenv, cfg) else {
         jenv.exception_clear();
