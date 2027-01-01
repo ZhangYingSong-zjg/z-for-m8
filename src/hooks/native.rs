@@ -183,6 +183,8 @@ static ORIG_READLINK: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static ORIG_READLINK_CHK: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static ORIG_READLINKAT: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static ORIG_GETIFADDRS: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+static ORIG_READDIR: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+static ORIG_READDIR64: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static ORIG_SYSINFO: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static ORIG_UNAME: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static ORIG_SYSCALL: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
@@ -1638,6 +1640,65 @@ fn filtered_net_file(path: &str, kind: u8) -> Option<Vec<u8>> {
     Some(out.into_bytes())
 }
 
+/// 判断 DIR* 是否指向 /sys/class/net（通过 /proc/self/fd/<dirfd> 反查）。
+unsafe fn dir_is_sys_class_net(dirp: *mut libc::DIR) -> bool {
+    let fd = unsafe { libc::dirfd(dirp) };
+    if fd < 0 {
+        return false;
+    }
+    let link = format!("/proc/self/fd/{fd}");
+    let Ok(cpath) = std::ffi::CString::new(link) else {
+        return false;
+    };
+    let mut buf = [0u8; 128];
+    let n = unsafe { libc::readlink(cpath.as_ptr(), buf.as_mut_ptr() as *mut c_char, buf.len()) };
+    if n <= 0 {
+        return false;
+    }
+    let bytes = &buf[..n as usize];
+    bytes == b"/sys/class/net" || bytes.ends_with(b"/sys/class/net")
+}
+
+unsafe extern "C" fn hooked_readdir(dirp: *mut libc::DIR) -> *mut libc::dirent {
+    let orig_ptr = ORIG_READDIR.load(Ordering::Acquire);
+    if orig_ptr.is_null() {
+        return std::ptr::null_mut();
+    }
+    let orig: unsafe extern "C" fn(*mut libc::DIR) -> *mut libc::dirent =
+        unsafe { core::mem::transmute(orig_ptr) };
+    loop {
+        let ent = unsafe { orig(dirp) };
+        if ent.is_null() {
+            return ent;
+        }
+        let name = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) }.to_string_lossy();
+        if is_tunnel_iface(&name) && unsafe { dir_is_sys_class_net(dirp) } {
+            continue;
+        }
+        return ent;
+    }
+}
+
+unsafe extern "C" fn hooked_readdir64(dirp: *mut libc::DIR) -> *mut libc::dirent64 {
+    let orig_ptr = ORIG_READDIR64.load(Ordering::Acquire);
+    if orig_ptr.is_null() {
+        return std::ptr::null_mut();
+    }
+    let orig: unsafe extern "C" fn(*mut libc::DIR) -> *mut libc::dirent64 =
+        unsafe { core::mem::transmute(orig_ptr) };
+    loop {
+        let ent = unsafe { orig(dirp) };
+        if ent.is_null() {
+            return ent;
+        }
+        let name = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) }.to_string_lossy();
+        if is_tunnel_iface(&name) && unsafe { dir_is_sys_class_net(dirp) } {
+            continue;
+        }
+        return ent;
+    }
+}
+
 unsafe extern "C" fn hooked_getifaddrs(ifap: *mut *mut libc::ifaddrs) -> c_int {
     let orig_ptr = ORIG_GETIFADDRS.load(Ordering::Acquire);
     if orig_ptr.is_null() {
@@ -2178,6 +2239,8 @@ fn active_plt_hook_entries(cfg: &NativeConfig) -> Vec<PltHookEntry> {
             (c"readlink", hooked_readlink as *const (), &ORIG_READLINK),
             (c"__readlink_chk", hooked_readlink_chk as *const (), &ORIG_READLINK_CHK),
             (c"readlinkat", hooked_readlinkat as *const (), &ORIG_READLINKAT),
+            (c"readdir", hooked_readdir as *const (), &ORIG_READDIR),
+            (c"readdir64", hooked_readdir64 as *const (), &ORIG_READDIR64),
         ]);
     }
     if cfg.need_statfs {
