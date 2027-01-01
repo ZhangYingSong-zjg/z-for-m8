@@ -21,11 +21,10 @@ mod spec;
 mod sys;
 mod system_pkgs;
 
-use crate::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use companion::{CompanionRequest, WriteSelfcheckRequest, handle_companion_request, spoof_system_props_via_companion};
-use config::{Config, MergedAppConfig, NumberSetting, SCREEN_DIM_MAX, SCREEN_DIM_MIN};
+use companion::{CompanionRequest, WriteSelfcheckRequest, handle_companion_request};
+use config::{Config, MergedAppConfig, NumberSetting};
 use fake::fake_build_fields;
 use jni::EnvUnowned;
 use jni_raw::RawEnv;
@@ -267,108 +266,35 @@ impl MyModule {
             );
         }
 
-        // 屏幕分辨率会话参数：宽高都合法（240–10000）才随前台会话覆盖 wm size。
-        let wm_size: Option<String> = match (merged.screen_width, merged.screen_height) {
-            (Some(w), Some(h))
-                if (SCREEN_DIM_MIN..=SCREEN_DIM_MAX).contains(&w)
-                    && (SCREEN_DIM_MIN..=SCREEN_DIM_MAX).contains(&h) =>
-            {
-                Some(format!("{w}x{h}"))
+        // 屏幕分辨率/dpi 不再走 companion 的全局 `wm size`/`wm density`（那是整机全局覆盖，
+        // 违背“只改目标 App”的约束）；改为在目标 App 进程内由 hooks::display 改写
+        // Resources/Configuration/DisplayMetrics（见 hooks/display.rs）。
+        // 属性伪装也严格限制为进程内 COW：不允许 companion 全局 resetprop 降级。
+        if merged.companion_resetprop {
+            warn!(
+                "companion_resetprop ignored for {package_name}: global resetprop is disabled (per-app COW only)"
+            );
+        }
+        let unfound_props = match cow_props::apply_cow_spoof(&prop_map, &explicit_props) {
+            Ok(unfound) => unfound,
+            Err(e) => {
+                error!("COW spoof failed: {e:?}");
+                Vec::new()
             }
-            _ => None,
         };
 
-        if merged.companion_resetprop {
-            // 全属性走 companion resetprop（getprop 和进程内读取一致）。
-            //
-            // 同时在进程内做一遍 COW（hybrid）：
-            //   1. 消除 D1 冷启动窗口 —— 全局 properties 要等 `FG == 包名` 事件才 apply，
-            //      在这之前 app 早期读取会看到真值；进程内 patch 发生在
-            //      `pre_app_specialize`，早于任何 app 代码。
-            //   2. 修复「app 域不可读的属性区」（如 HyperOS 的 vendor_default_prop）：
-            //      companion 写得进文件但 app 读不到，只有进程内私有副本可见。
-            //   3. COW 克隆会把被克隆节点的 `context_` 改写成 app 可读 context
-            //      （见 `PropBackend::repoint_area_and_relabel`），否则 bionic 在
-            //      specialize 后的 SELinux 复查会 munmap 掉克隆（真机实测）。
-            // 全局与进程内写的是同一批值，getprop 与进程内读取仍然一致。
-            let _ = cow_props::apply_cow_spoof(&prop_map, &explicit_props);
+        for (key, value) in &unfound_props {
+            warn!(
+                "Strict COW cannot apply '{key}' ({} bytes) for {package_name}; global resetprop fallback is disabled",
+                value.len()
+            );
+        }
 
-            let delete_props = Config::build_delete_props_list(&merged);
-            if !prop_map.is_empty()
-                || !delete_props.is_empty()
-                || merged.dpi.is_some()
-                || wm_size.is_some()
-            {
-                if let Err(e) = spoof_system_props_via_companion(
-                    api,
-                    &prop_map,
-                    &explicit_props,
-                    &delete_props,
-                    &package_name,
-                    merged.dpi,
-                    wm_size.as_deref(),
-                    config.debug,
-                ) {
-                    error!("Companion resetprop/dpi/size (full) failed: {e:?}");
-                } else if config.debug {
-                    info!(
-                        "Companion resetprop/dpi/size (full): {} set + {} delete, dpi={:?}, wm_size={:?} for {package_name}",
-                        prop_map.len(),
-                        delete_props.len(),
-                        merged.dpi,
-                        wm_size
-                    );
-                }
-            }
-        } else {
-            // 严格 COW：COW 无法处理的属性不再降级为全局 resetprop——
-            // 自动 fallback 会修改全局属性（getprop/其他 app 可见），破坏
-            // COW 模式的 per-process 隔离承诺。需要全局生效（getprop 子进程
-            // 可见、__DELETE__ 删除属性）时显式开启 companion_resetprop。
-            let unfound_props = match cow_props::apply_cow_spoof(&prop_map, &explicit_props) {
-                Ok(unfound) => unfound,
-                Err(e) => {
-                    error!("COW spoof failed: {e:?}");
-                    Vec::new()
-                }
-            };
-
-            for (key, value) in &unfound_props {
-                warn!(
-                    "Strict COW cannot apply '{key}' ({} bytes) for {package_name}; \
-                     enable companion_resetprop for global fallback",
-                    value.len()
-                );
-            }
-
-            let delete_props = Config::build_delete_props_list(&merged);
-            for key in &delete_props {
-                warn!(
-                    "Strict COW cannot delete '{key}' for {package_name}; \
-                     enable companion_resetprop to use __DELETE__"
-                );
-            }
-
-            // dpi / wm size 与属性伪装无关（companion 经 wm density/size 修改全局设置），
-            // 配置了仍走 companion。
-            if merged.dpi.is_some() || wm_size.is_some() {
-                let empty: HashMap<String, String> = HashMap::default();
-                let no_explicit: HashSet<String> = HashSet::default();
-                if let Err(e) = spoof_system_props_via_companion(
-                    api,
-                    &empty,
-                    &no_explicit,
-                    &[],
-                    &package_name,
-                    merged.dpi,
-                    wm_size.as_deref(),
-                    config.debug,
-                ) {
-                    error!("Companion dpi/size failed: {e:?}");
-                } else if config.debug {
-                    info!("Companion dpi/size applied for {package_name} (dpi={:?}, wm_size={:?})", merged.dpi, wm_size);
-                }
-            }
+        let delete_props = Config::build_delete_props_list(&merged);
+        for key in &delete_props {
+            warn!(
+                "Strict COW cannot delete '{key}' for {package_name}; global resetprop fallback is disabled"
+            );
         }
 
         // ②-bis 不可读 context 的进程内合成（S4）

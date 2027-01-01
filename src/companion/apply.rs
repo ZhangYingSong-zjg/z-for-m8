@@ -9,7 +9,6 @@ use crate::collections::{HashMap, HashSet};
 use log::info;
 
 use super::{
-    density::{normalize_wm_size, query_density_override, query_size_override},
     fgsource::{fg_ready, spawn_fg_observer_once, warn_fg_unavailable},
     logfile::sync_log_level,
     procs::{process_start_time, reap_zombie_children, session_process_alive},
@@ -18,36 +17,14 @@ use super::{
     session::{Originals, SESSION, Session, SessionSpec, deactivate_session, handle_fg_event},
 };
 
-use crate::config::{DPI_MAX, DPI_MIN};
-
 /// Apply 请求处理器：只采样备份 + 登记未激活会话（D1），
 /// 不急切应用任何全局态；激活由 FG 事件驱动。
 pub(super) fn apply_resetprop_session(mut request: ResetpropSessionRequest) -> anyhow::Result<()> {
     sync_log_level(request.debug);
 
-    if request.props.is_empty()
-        && request.delete_props.is_empty()
-        && request.density.is_none()
-        && request.wm_size.is_none()
-    {
+    if request.props.is_empty() && request.delete_props.is_empty() {
         return Ok(());
     }
-
-    if let Some(density) = request.density
-        && !(DPI_MIN..=DPI_MAX).contains(&density)
-    {
-        anyhow::bail!(
-            "DPI {} is outside the supported range {}..={}",
-            density,
-            DPI_MIN,
-            DPI_MAX
-        );
-    }
-
-    let normalized_wm_size = match request.wm_size.as_deref() {
-        Some(size) => Some(normalize_wm_size(size)?),
-        None => None,
-    };
 
     // 「本机可能不存在」的 key（ro.product.{dlkm 分区}.* / ro.{dlkm 分区}.build.*、
     // OEM 营销名族 `ro.product[.<分区>].marketname` 与别名 `ro.vendor.oplus.market.name`）
@@ -115,8 +92,6 @@ pub(super) fn apply_resetprop_session(mut request: ResetpropSessionRequest) -> a
     if let Some(sess) = guard.as_ref()
         && sess.package == request.package_name
         && session_process_alive(sess.app_pid, sess.app_start_time)
-        && sess.spec.density == request.density
-        && sess.spec.wm_size == normalized_wm_size
     {
         info!(
             "Skipping duplicate Apply for '{}' (pid {}), session already registered",
@@ -154,25 +129,10 @@ pub(super) fn apply_resetprop_session(mut request: ResetpropSessionRequest) -> a
             prop_backups.insert(key.clone(), backup_property(key)?);
         }
     }
-    let orig_density = if request.density.is_some() {
-        query_density_override()?
-    } else {
-        None
-    };
-    let orig_wm_size = if normalized_wm_size.is_some() {
-        query_size_override()?
-    } else {
-        None
-    };
-
     info!(
-        "Apply registered session for '{}' (pid {}, density={:?}, orig_density={:?}, wm_size={:?}, orig_wm_size={:?}, {} props, {} deletes, {} absent on this ROM)",
+        "Apply registered session for '{}' (pid {}, {} props, {} deletes, {} absent on this ROM)",
         request.package_name,
         request.pid,
-        request.density,
-        orig_density,
-        normalized_wm_size,
-        orig_wm_size,
         prop_backups.len(),
         request.delete_props.len(),
         absent_props.len()
@@ -185,14 +145,10 @@ pub(super) fn apply_resetprop_session(mut request: ResetpropSessionRequest) -> a
         spec: SessionSpec {
             props: request.props,
             delete_props: request.delete_props,
-            density: request.density,
-            wm_size: normalized_wm_size,
         },
         originals: Originals {
             prop_backups,
             absent_props,
-            orig_density,
-            orig_wm_size,
         },
         activated: false,
     });

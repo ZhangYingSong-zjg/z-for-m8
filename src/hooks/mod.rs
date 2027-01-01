@@ -3,6 +3,7 @@
 
 mod binder;
 mod cpu_profile;
+mod display;
 mod phonestate;
 mod msa_oaid;
 mod native;
@@ -160,7 +161,7 @@ impl Carrier {
     }
 }
 
-/// 屏幕参数伪装（Binder DisplayInfo + companion `wm size` 会话）。
+/// 屏幕参数伪装（Binder DisplayInfo 回包 + 进程内 Resources/DisplayMetrics/Configuration 改写）。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct DisplaySpoof {
     pub width: u32,
@@ -453,6 +454,9 @@ pub(crate) fn install(
     if native::install(api, env, &cfg) {
         active = true;
     }
+    if display::install(cfg.display.as_ref()) {
+        active = true;
+    }
     if msa_oaid::install(env, cfg.oaid.as_deref()) {
         active = true;
     }
@@ -507,6 +511,7 @@ pub(crate) fn install_rom_hide(api: &mut ZygiskApi<V4>, env: &mut EnvUnowned) ->
 /// 对配置了 oaid 的 App，此时才真正启动 MSA OAID 兜底轮询线程（zygote 状态下 ART 拒绝 Attach）。
 pub(crate) fn post_specialize(api: &mut ZygiskApi<V4>, env: &mut EnvUnowned) {
     msa_oaid::start(env);
+    display::start(env);
     timezone::reapply(env);
     native::refresh_late_plt_hooks(api);
 }

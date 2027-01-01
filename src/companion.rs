@@ -22,7 +22,6 @@
 //! 具体语义见 [`session`] 的状态机表。
 
 mod apply;
-mod density;
 mod fgsource;
 mod logfile;
 mod procs;
@@ -50,17 +49,16 @@ pub use self::protocol::{
     CompanionRequest, CompanionResponse, SpecRequest, WriteLogRequest, WriteSelfcheckRequest,
 };
 
+#[allow(dead_code)]
 pub fn spoof_system_props_via_companion(
     api: &mut ZygiskApi<V4>,
     prop_map: &HashMap<String, String>,
     explicit_props: &HashSet<String>,
     delete_props: &[String],
     package_name: &str,
-    density: Option<u32>,
-    wm_size: Option<&str>,
     debug: bool,
 ) -> anyhow::Result<()> {
-    if prop_map.is_empty() && delete_props.is_empty() && density.is_none() && wm_size.is_none() {
+    if prop_map.is_empty() && delete_props.is_empty() {
         return Ok(());
     }
 
@@ -70,8 +68,6 @@ pub fn spoof_system_props_via_companion(
         explicit_props: explicit_props.iter().cloned().collect(),
         delete_props: delete_props.to_vec(),
         package_name: package_name.to_string(),
-        density,
-        wm_size: wm_size.map(str::to_string),
         debug,
     });
 
