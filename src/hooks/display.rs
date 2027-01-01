@@ -137,6 +137,12 @@ struct Ids {
     wc_cls: jni_sys::jclass,
     f_wc_bounds: jni_sys::jfieldID,
     f_wc_maxbounds: jni_sys::jfieldID,
+    f_wc_appbounds: jni_sys::jfieldID,
+    res_impl_cls: jni_sys::jclass,
+    f_res_impl: jni_sys::jfieldID,
+    f_impl_da: jni_sys::jfieldID,
+    da_cls: jni_sys::jclass,
+    f_da_cfg: jni_sys::jfieldID,
     rect_cls: jni_sys::jclass,
     f_rect_l: jni_sys::jfieldID,
     f_rect_t: jni_sys::jfieldID,
@@ -326,6 +332,30 @@ unsafe fn build_ids(env: *mut jni_sys::JNIEnv) -> Option<Ids> {
         let wc_cls = global_class(env, c"android/app/WindowConfiguration")?;
         let f_wc_bounds = field_id(env, wc_cls, c"mBounds", c"Landroid/graphics/Rect;");
         let f_wc_maxbounds = field_id(env, wc_cls, c"mMaxBounds", c"Landroid/graphics/Rect;");
+        let f_wc_appbounds = field_id(env, wc_cls, c"mAppBounds", c"Landroid/graphics/Rect;");
+        // Display.getSize() → DisplayInfo.getAppMetrics() 读的是 ResourcesImpl 里
+        // DisplayAdjustments 自己那份 Configuration 拷贝（mDisplayAdjustments.mConfiguration），
+        // 不是 Resources.getConfiguration() 那个对象，所以要顺着这条链一起改。
+        let res_impl_cls = global_class(env, c"android/content/res/ResourcesImpl")?;
+        let f_res_impl = field_id(
+            env,
+            res_cls,
+            c"mResourcesImpl",
+            c"Landroid/content/res/ResourcesImpl;",
+        );
+        let f_impl_da = field_id(
+            env,
+            res_impl_cls,
+            c"mDisplayAdjustments",
+            c"Landroid/view/DisplayAdjustments;",
+        );
+        let da_cls = global_class(env, c"android/view/DisplayAdjustments")?;
+        let f_da_cfg = field_id(
+            env,
+            da_cls,
+            c"mConfiguration",
+            c"Landroid/content/res/Configuration;",
+        );
         let rect_cls = global_class(env, c"android/graphics/Rect")?;
         let f_rect_l = field_id(env, rect_cls, c"left", c"I");
         let f_rect_t = field_id(env, rect_cls, c"top", c"I");
@@ -370,6 +400,12 @@ unsafe fn build_ids(env: *mut jni_sys::JNIEnv) -> Option<Ids> {
             wc_cls,
             f_wc_bounds,
             f_wc_maxbounds,
+            f_wc_appbounds,
+            res_impl_cls,
+            f_res_impl,
+            f_impl_da,
+            da_cls,
+            f_da_cfg,
             rect_cls,
             f_rect_l,
             f_rect_t,
@@ -523,6 +559,16 @@ unsafe fn patch_cfg(
                         (api.DeleteLocalRef)(env, rect);
                     }
                 }
+                // DisplayInfo.getMetricsWithSize 里如果 appBounds 非空会优先拿它的宽高，
+                // Display.getSize() 走的就是这条（appBounds 是真实 1080x2248 的旧值）。
+                if !ids.f_wc_appbounds.is_null() {
+                    let rect = (api.GetObjectField)(env, wc, ids.f_wc_appbounds);
+                    let rect = take(env, rect);
+                    if !rect.is_null() {
+                        set_rect(env, ids, rect, 0, 0, bw, bh);
+                        (api.DeleteLocalRef)(env, rect);
+                    }
+                }
                 (api.DeleteLocalRef)(env, wc);
             }
         }
@@ -552,6 +598,25 @@ unsafe fn patch_resources(
             patch_cfg(env, ids, cfg, d);
             (api.DeleteLocalRef)(env, cfg);
             ok = true;
+        }
+        // 同步改 ResourcesImpl.mDisplayAdjustments.mConfiguration（Display.getSize 的数据源）
+        if !ids.f_res_impl.is_null() && !ids.f_impl_da.is_null() && !ids.f_da_cfg.is_null() {
+            let impl = (api.GetObjectField)(env, res, ids.f_res_impl);
+            let impl = take(env, impl);
+            if !impl.is_null() {
+                let da = (api.GetObjectField)(env, impl, ids.f_impl_da);
+                let da = take(env, da);
+                if !da.is_null() {
+                    let dacfg = (api.GetObjectField)(env, da, ids.f_da_cfg);
+                    let dacfg = take(env, dacfg);
+                    if !dacfg.is_null() {
+                        patch_cfg(env, ids, dacfg, d);
+                        (api.DeleteLocalRef)(env, dacfg);
+                    }
+                    (api.DeleteLocalRef)(env, da);
+                }
+                (api.DeleteLocalRef)(env, impl);
+            }
         }
     }
     ok
