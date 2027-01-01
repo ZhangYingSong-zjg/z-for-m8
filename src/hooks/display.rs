@@ -109,6 +109,9 @@ struct Ids {
     mid_res_get_dm: jni_sys::jmethodID,
     mid_res_get_cfg: jni_sys::jmethodID,
     mid_res_get_system: jni_sys::jmethodID,
+    f_res_history: jni_sys::jfieldID,
+    coll_cls: jni_sys::jclass,
+    mid_coll_to_array: jni_sys::jmethodID,
     dm_cls: jni_sys::jclass,
     f_dm_w: jni_sys::jfieldID,
     f_dm_h: jni_sys::jfieldID,
@@ -238,6 +241,22 @@ unsafe fn field_id(
     }
 }
 
+unsafe fn static_field_id(
+    env: *mut jni_sys::JNIEnv,
+    cls: jni_sys::jclass,
+    name: &CStr,
+    sig: &CStr,
+) -> jni_sys::jfieldID {
+    let api = unsafe { &(**env).v1_2 };
+    unsafe {
+        let f = (api.GetStaticFieldID)(env, cls, name.as_ptr(), sig.as_ptr());
+        if f.is_null() {
+            clear_exception(env);
+        }
+        f
+    }
+}
+
 unsafe fn build_ids(env: *mut jni_sys::JNIEnv) -> Option<Ids> {
     unsafe {
         let at_cls = global_class(env, c"android/app/ActivityThread")?;
@@ -272,6 +291,11 @@ unsafe fn build_ids(env: *mut jni_sys::JNIEnv) -> Option<Ids> {
         )?;
         let mid_res_get_system =
             static_mid(env, res_cls, c"getSystem", c"()Landroid/content/res/Resources;")?;
+        let f_res_history =
+            static_field_id(env, res_cls, c"sResourcesHistory", c"Ljava/util/Set;");
+        let coll_cls = global_class(env, c"java/util/Collection")?;
+        let mid_coll_to_array =
+            method_id(env, coll_cls, c"toArray", c"()[Ljava/lang/Object;")?;
         let dm_cls = global_class(env, c"android/util/DisplayMetrics")?;
         let f_dm_w = field_id(env, dm_cls, c"widthPixels", c"I");
         let f_dm_h = field_id(env, dm_cls, c"heightPixels", c"I");
@@ -318,6 +342,9 @@ unsafe fn build_ids(env: *mut jni_sys::JNIEnv) -> Option<Ids> {
             mid_res_get_dm,
             mid_res_get_cfg,
             mid_res_get_system,
+            f_res_history,
+            coll_cls,
+            mid_coll_to_array,
             dm_cls,
             f_dm_w,
             f_dm_h,
@@ -630,6 +657,42 @@ fn display_thread(vm: *mut jni_sys::JavaVM) {
                     any = true;
                 }
                 (api.DeleteLocalRef)(env, sysres);
+            }
+            // 3) Resources.sResourcesHistory：进程内所有 Resources 实例（Application / Activity 的
+            //    ContextThemeWrapper / Resources.getSystem 等各有自己的 Resources 对象，App 的
+            //    getResources() 往往不是 Application 那一个，必须全量覆盖）。
+            if !ids.f_res_history.is_null() && !ids.mid_coll_to_array.is_null() {
+                let history =
+                    (api.GetStaticObjectField)(env, ids.res_cls, ids.f_res_history);
+                let history = take(env, history);
+                if !history.is_null() {
+                    let arr = (api.CallObjectMethodA)(
+                        env,
+                        history,
+                        ids.mid_coll_to_array,
+                        ptr::null(),
+                    );
+                    let arr = take(env, arr);
+                    if !arr.is_null() {
+                        let len = (api.GetArrayLength)(env, arr);
+                        let n = if len > 128 { 128 } else { len };
+                        for i in 0..n {
+                            let res = (api.GetObjectArrayElement)(env, arr, i);
+                            if (api.ExceptionCheck)(env) {
+                                (api.ExceptionClear)(env);
+                                break;
+                            }
+                            if !res.is_null() {
+                                if patch_resources(env, &ids, res, &display) {
+                                    any = true;
+                                }
+                                (api.DeleteLocalRef)(env, res);
+                            }
+                        }
+                        (api.DeleteLocalRef)(env, arr);
+                    }
+                    (api.DeleteLocalRef)(env, history);
+                }
             }
         }
         if any && !logged_ok {
