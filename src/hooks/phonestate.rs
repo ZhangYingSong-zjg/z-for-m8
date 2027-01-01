@@ -535,13 +535,13 @@ unsafe extern "C" fn phone_proxy_native_on_transact(
     _flags: jni_sys::jint,
 ) -> jni_sys::jboolean {
     if env.is_null() || orig.is_null() {
-        return 0;
+        return false;
     }
     let Some(cfg) = binder::binder_config() else {
-        return 0;
+        return false;
     };
     if !cfg.force_cellular {
-        return 0;
+        return false;
     }
     let mut unowned = unsafe { EnvUnowned::from_raw(env) };
     let handled = unowned
@@ -550,5 +550,5 @@ unsafe extern "C" fn phone_proxy_native_on_transact(
             Ok(deliver_for_code(jenv, &orig_obj, code, cfg))
         })
         .resolve::<ThrowRuntimeExAndDefault>();
-    if handled { 1 } else { 0 }
+    handled
 }
