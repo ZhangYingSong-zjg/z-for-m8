@@ -601,10 +601,10 @@ unsafe fn patch_resources(
         }
         // 同步改 ResourcesImpl.mDisplayAdjustments.mConfiguration（Display.getSize 的数据源）
         if !ids.f_res_impl.is_null() && !ids.f_impl_da.is_null() && !ids.f_da_cfg.is_null() {
-            let impl = (api.GetObjectField)(env, res, ids.f_res_impl);
-            let impl = take(env, impl);
-            if !impl.is_null() {
-                let da = (api.GetObjectField)(env, impl, ids.f_impl_da);
+            let resimpl = (api.GetObjectField)(env, res, ids.f_res_impl);
+            let resimpl = take(env, resimpl);
+            if !resimpl.is_null() {
+                let da = (api.GetObjectField)(env, resimpl, ids.f_impl_da);
                 let da = take(env, da);
                 if !da.is_null() {
                     let dacfg = (api.GetObjectField)(env, da, ids.f_da_cfg);
@@ -615,7 +615,7 @@ unsafe fn patch_resources(
                     }
                     (api.DeleteLocalRef)(env, da);
                 }
-                (api.DeleteLocalRef)(env, impl);
+                (api.DeleteLocalRef)(env, resimpl);
             }
         }
     }
