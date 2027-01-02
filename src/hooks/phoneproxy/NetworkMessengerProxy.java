@@ -219,7 +219,6 @@ public final class NetworkMessengerProxy extends Binder {
             if (msg == null) {
                 return true;
             }
-            Log.i("ZFNMProxy", "send what=" + msg.what + " data=" + (msg.getData() == null ? "null" : msg.getData().keySet()) + " orig=" + original);
             scrubMessage(msg);
             Parcel out = Parcel.obtain();
             out.writeInterfaceToken(DESCRIPTOR);

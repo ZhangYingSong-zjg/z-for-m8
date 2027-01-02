@@ -340,7 +340,15 @@ pub(super) unsafe extern "C" fn network_proxy_scrub_capabilities(
             (api.SetObjectField)(env, obj, f.underlying_networks, null_obj);
         }
         if !f.administrator_uids.is_null() {
-            (api.SetObjectField)(env, obj, f.administrator_uids, null_obj);
+            // 注意：NetworkCapabilities.writeToParcel() 会直接读 mAdministratorUids.length，
+            // 置 null 会导致 Parcel 序列化 NPE（回调直接被代理丢掉），必须写成空 int[]。
+            let empty_uids = (api.NewIntArray)(env, 0);
+            if !empty_uids.is_null() {
+                (api.SetObjectField)(env, obj, f.administrator_uids, empty_uids);
+                (api.DeleteLocalRef)(env, empty_uids);
+            } else if (api.ExceptionCheck)(env) {
+                (api.ExceptionClear)(env);
+            }
         }
         if !f.owner_uid.is_null() {
             (api.SetIntField)(env, obj, f.owner_uid, -1);
