@@ -17,7 +17,7 @@ use jni::objects::{JObject, JString, JValue};
 use jni::strings::JNIStr;
 use jni::sys::{JNIEnv, JNINativeMethod, jboolean, jint, jobject};
 use jni::{Env, EnvUnowned, jni_sig, jni_str};
-use log::{debug, info};
+use log::{debug, info, warn};
 use zygisk_api::api::{V4, ZygiskApi};
 
 use super::{Carrier, DisplaySpoof, HookConfig, MobileNetwork};
@@ -213,8 +213,76 @@ static BINDER_CFG: OnceLock<BinderConfig> = OnceLock::new();
 pub(super) fn binder_config() -> Option<&'static BinderConfig> {
     BINDER_CFG.get()
 }
+#[derive(Copy, Clone)]
+struct NetCapFields {
+    transport_types: jni::sys::jfieldID,
+    network_capabilities: jni::sys::jfieldID,
+    forbidden_capabilities: jni::sys::jfieldID,
+    transport_info: jni::sys::jfieldID,
+    network_specifier: jni::sys::jfieldID,
+    ssid: jni::sys::jfieldID,
+    signal_strength: jni::sys::jfieldID,
+    up_kbps: jni::sys::jfieldID,
+    down_kbps: jni::sys::jfieldID,
+    underlying_networks: jni::sys::jfieldID,
+    owner_uid: jni::sys::jfieldID,
+    administrator_uids: jni::sys::jfieldID,
+}
+
+static NETCAP_FIELDS: OnceLock<Option<NetCapFields>> = OnceLock::new();
+
+/// 在可信 JNI 上下文（binder hook，调用方为 boot class 的 BinderProxy）里预先解析
+/// NetworkCapabilities 的隐藏字段 ID。回调代理的 native 方法运行在 App 域 dex 类里，
+/// 直接 GetFieldID 会被 ART hidden-API 限制拦掉（表现为字段读不到、VPN transport 洗不掉），
+/// 所以必须提前缓存 jfieldID，回调里只用缓存的 ID 做 Get/Set。
+pub(super) unsafe fn prepare_netcap_fields(env: *mut JNIEnv) {
+    if env.is_null() || NETCAP_FIELDS.get().is_some() {
+        return;
+    }
+    unsafe {
+        let api = &(**env).v1_2;
+        let cls = (api.FindClass)(env, c"android/net/NetworkCapabilities".as_ptr());
+        if cls.is_null() || (api.ExceptionCheck)(env) != 0 {
+            (api.ExceptionClear)(env);
+            return;
+        }
+        let fid = |name: &std::ffi::CStr, sig: &std::ffi::CStr| -> jni::sys::jfieldID {
+            let f = (api.GetFieldID)(env, cls, name.as_ptr(), sig.as_ptr());
+            if (api.ExceptionCheck)(env) != 0 {
+                (api.ExceptionClear)(env);
+                return std::ptr::null_mut();
+            }
+            f
+        };
+        let fields = NetCapFields {
+            transport_types: fid(c"mTransportTypes", c"J"),
+            network_capabilities: fid(c"mNetworkCapabilities", c"J"),
+            forbidden_capabilities: fid(c"mForbiddenNetworkCapabilities", c"J"),
+            transport_info: fid(c"mTransportInfo", c"Landroid/net/TransportInfo;"),
+            network_specifier: fid(c"mNetworkSpecifier", c"Landroid/net/NetworkSpecifier;"),
+            ssid: fid(c"mSSID", c"Ljava/lang/String;"),
+            signal_strength: fid(c"mSignalStrength", c"I"),
+            up_kbps: fid(c"mLinkUpBandwidthKbps", c"I"),
+            down_kbps: fid(c"mLinkDownBandwidthKbps", c"I"),
+            underlying_networks: fid(c"mUnderlyingNetworks", c"[Landroid/net/Network;"),
+            owner_uid: fid(c"mOwnerUid", c"I"),
+            administrator_uids: fid(c"mAdministratorUids", c"[I"),
+        };
+        if fields.transport_types.is_null()
+            || fields.network_capabilities.is_null()
+            || fields.transport_info.is_null()
+        {
+            warn!("binder: prepare_netcap_fields missing required field ids");
+            let _ = NETCAP_FIELDS.set(None);
+            return;
+        }
+        let _ = NETCAP_FIELDS.set(Some(fields));
+    }
+}
+
 /// 供 phonestate.rs 的 NetworkMessengerProxy native 方法调用：
-/// 对网络回调 Message Bundle 里的 NetworkCapabilities 做同一套 VPN 清洗。
+/// 用预缓存的 jfieldID 对回调 Message Bundle 里的 NetworkCapabilities 做 VPN 清洗
+/// （与同步回包 scrub_network_capabilities 同样的蜂窝化结果）。
 pub(super) unsafe extern "C" fn network_proxy_scrub_capabilities(
     env: *mut JNIEnv,
     _class: jni::sys::jclass,
@@ -223,17 +291,75 @@ pub(super) unsafe extern "C" fn network_proxy_scrub_capabilities(
     if env.is_null() || obj.is_null() {
         return;
     }
-    let mut unowned = unsafe { EnvUnowned::from_raw(env) };
-    unowned
-        .with_env(|jenv| -> Result<(), jni::errors::Error> {
-            if let Some(cfg) = binder_config() {
-                let obj = ManuallyDrop::new(unsafe { JObject::from_raw(jenv, obj) });
-                let obj_ref: &JObject = &obj;
-                scrub_network_capabilities(jenv, obj_ref, cfg);
-            }
-            Ok(())
-        })
-        .resolve::<ThrowRuntimeExAndDefault>();
+    let Some(Some(f)) = NETCAP_FIELDS.get().copied() else {
+        return;
+    };
+    let Some(cfg) = binder_config() else {
+        return;
+    };
+    unsafe {
+        let api = &(**env).v1_2;
+        if !f.transport_types.is_null() {
+            (api.SetLongField)(env, obj, f.transport_types, 1i64 << TRANSPORT_CELLULAR);
+        }
+        if !f.network_capabilities.is_null() {
+            let mut caps = (api.GetLongField)(env, obj, f.network_capabilities);
+            caps &= !(CAP_NOT_METERED
+                | CAP_TEMPORARILY_NOT_METERED
+                | CAP_PARTIAL_CONNECTIVITY
+                | CAP_LOCAL_NETWORK
+                | CAP_NOT_BANDWIDTH_CONSTRAINED);
+            caps |= CAP_INTERNET
+                | CAP_NOT_RESTRICTED
+                | CAP_TRUSTED
+                | CAP_NOT_VPN
+                | CAP_VALIDATED
+                | CAP_NOT_ROAMING
+                | CAP_FOREGROUND
+                | CAP_NOT_CONGESTED
+                | CAP_NOT_SUSPENDED;
+            (api.SetLongField)(env, obj, f.network_capabilities, caps);
+        }
+        if !f.forbidden_capabilities.is_null() {
+            (api.SetLongField)(env, obj, f.forbidden_capabilities, 0);
+        }
+        let null_obj: jobject = std::ptr::null_mut();
+        if !f.transport_info.is_null() {
+            (api.SetObjectField)(env, obj, f.transport_info, null_obj);
+        }
+        if !f.network_specifier.is_null() {
+            (api.SetObjectField)(env, obj, f.network_specifier, null_obj);
+        }
+        if !f.ssid.is_null() {
+            (api.SetObjectField)(env, obj, f.ssid, null_obj);
+        }
+        if !f.underlying_networks.is_null() {
+            (api.SetObjectField)(env, obj, f.underlying_networks, null_obj);
+        }
+        if !f.administrator_uids.is_null() {
+            (api.SetObjectField)(env, obj, f.administrator_uids, null_obj);
+        }
+        if !f.owner_uid.is_null() {
+            (api.SetIntField)(env, obj, f.owner_uid, -1);
+        }
+        if !f.signal_strength.is_null() {
+            (api.SetIntField)(env, obj, f.signal_strength, 3);
+        }
+        let (up, down) = if cfg.mobile_network.is_5g() {
+            (100_000i32, 500_000i32)
+        } else {
+            (50_000i32, 150_000i32)
+        };
+        if !f.up_kbps.is_null() {
+            (api.SetIntField)(env, obj, f.up_kbps, up);
+        }
+        if !f.down_kbps.is_null() {
+            (api.SetIntField)(env, obj, f.down_kbps, down);
+        }
+        if (api.ExceptionCheck)(env) != 0 {
+            (api.ExceptionClear)(env);
+        }
+    }
 }
 
 /// 对网络回调 Message Bundle 里的 LinkProperties 做同一套 VPN 清洗。

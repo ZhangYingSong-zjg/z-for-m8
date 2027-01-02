@@ -454,6 +454,9 @@ unsafe fn ensure_phone_proxy(env: *mut jni_sys::JNIEnv) -> bool {
             clear_exception(env);
             cat("new String NetworkMessengerProxy failed");
         }
+        // 在可信上下文里提前缓存 NetworkCapabilities 隐藏字段的 jfieldID，
+        // 之后回调代理 native 方法（App 域）直接用缓存的 ID 清洗。
+        super::binder::prepare_netcap_fields(env);
         info!("phonestate: PhoneStateProxy loaded (dex {} bytes)", PHONE_PROXY_DEX.len());
         alog(&format!("ensure: PhoneStateProxy loaded (dex {} bytes)", PHONE_PROXY_DEX.len()));
         true
