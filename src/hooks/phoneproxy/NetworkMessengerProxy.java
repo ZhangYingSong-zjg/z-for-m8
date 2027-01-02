@@ -18,6 +18,7 @@ import android.os.Message;
 import android.os.Messenger;
 import android.os.Parcel;
 import android.os.Parcelable;
+import android.util.Log;
 
 import java.lang.ref.WeakReference;
 import java.util.WeakHashMap;
@@ -218,6 +219,7 @@ public final class NetworkMessengerProxy extends Binder {
             if (msg == null) {
                 return true;
             }
+            Log.i("ZFNMProxy", "send what=" + msg.what + " data=" + (msg.getData() == null ? "null" : msg.getData().keySet()) + " orig=" + original);
             scrubMessage(msg);
             Parcel out = Parcel.obtain();
             out.writeInterfaceToken(DESCRIPTOR);
@@ -227,6 +229,7 @@ public final class NetworkMessengerProxy extends Binder {
             out.recycle();
             return ok;
         } catch (Throwable t) {
+            Log.e("ZFNMProxy", "onTransact failed", t);
             return true;
         }
     }
@@ -248,7 +251,8 @@ public final class NetworkMessengerProxy extends Binder {
                 nativeScrubLinkProperties((LinkProperties) lp);
                 b.putParcelable("LinkProperties", lp);
             }
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            Log.e("ZFNMProxy", "scrubMessage failed", t);
         }
     }
 
