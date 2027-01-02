@@ -229,6 +229,9 @@ struct NetCapFields {
     administrator_uids: jni::sys::jfieldID,
 }
 
+unsafe impl Send for NetCapFields {}
+unsafe impl Sync for NetCapFields {}
+
 static NETCAP_FIELDS: OnceLock<Option<NetCapFields>> = OnceLock::new();
 
 /// 在可信 JNI 上下文（binder hook，调用方为 boot class 的 BinderProxy）里预先解析
@@ -242,13 +245,13 @@ pub(super) unsafe fn prepare_netcap_fields(env: *mut JNIEnv) {
     unsafe {
         let api = &(**env).v1_2;
         let cls = (api.FindClass)(env, c"android/net/NetworkCapabilities".as_ptr());
-        if cls.is_null() || (api.ExceptionCheck)(env) != 0 {
+        if cls.is_null() || (api.ExceptionCheck)(env) {
             (api.ExceptionClear)(env);
             return;
         }
         let fid = |name: &std::ffi::CStr, sig: &std::ffi::CStr| -> jni::sys::jfieldID {
             let f = (api.GetFieldID)(env, cls, name.as_ptr(), sig.as_ptr());
-            if (api.ExceptionCheck)(env) != 0 {
+            if (api.ExceptionCheck)(env) {
                 (api.ExceptionClear)(env);
                 return std::ptr::null_mut();
             }
@@ -356,7 +359,7 @@ pub(super) unsafe extern "C" fn network_proxy_scrub_capabilities(
         if !f.down_kbps.is_null() {
             (api.SetIntField)(env, obj, f.down_kbps, down);
         }
-        if (api.ExceptionCheck)(env) != 0 {
+        if (api.ExceptionCheck)(env) {
             (api.ExceptionClear)(env);
         }
     }
