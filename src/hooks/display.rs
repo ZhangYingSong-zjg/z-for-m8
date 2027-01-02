@@ -837,20 +837,29 @@ fn display_thread(
             info!("display: {msg}");
             alog(&format!("display: {msg}"));
         }
-        // 自适应轮询：启动抢时间先密（10ms），之后渐疏，长期保活以便系统配置变更
-        // 把 Configuration 写回真机后回补。
-        let sleep_ms: u64 = if iter < 200 {
+        // 启动阶段别睡：Activity 的 Resources 是在 post_app_specialize 之后才创建的，
+        // 如果还按 10ms 轮询，App 第一次 getDisplayMetrics() 可能抢在补丁前拿到真机值。
+        // 前 ~800 轮无间隔紧贴轮询（8 核上另占一核，窗口缩到亚毫秒级），之后再逐步放慢。
+        let sleep_ms: u64 = if iter < 800 {
+            0
+        } else if iter < 1000 {
+            1
+        } else if iter < 1200 {
             10
-        } else if iter < 300 {
+        } else if iter < 1400 {
             100
-        } else if iter < 400 {
+        } else if iter < 1500 {
             500
-        } else if iter < 550 {
+        } else if iter < 1600 {
             2000
         } else {
             10000
         };
-        std::thread::sleep(Duration::from_millis(sleep_ms));
+        if sleep_ms > 0 {
+            std::thread::sleep(Duration::from_millis(sleep_ms));
+        } else {
+            std::thread::yield_now();
+        }
         iter = iter.wrapping_add(1);
     }
 }
