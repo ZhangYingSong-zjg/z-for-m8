@@ -117,6 +117,83 @@ public final class NetworkMessengerProxy extends Binder {
         }
     }
 
+    /**
+     * 解析 IConnectivityManager.requestNetwork 的请求 Parcel：
+     *   int, NetworkCapabilities, int, Messenger, int, IBinder, int, int, String, String, int
+     * 生成把 Messenger 的 binder 换成 NetworkMessengerProxy 的新 Parcel。
+     */
+    public static Parcel rewriteRequest(Parcel src) {
+        if (src == null) {
+            return null;
+        }
+        try {
+            src.setDataPosition(0);
+            src.readInt();
+            int afterPolicy = src.dataPosition();
+            String token = null;
+            int w1 = src.readInt();
+            if (w1 == -1) {
+                int w2 = src.readInt();
+                if (w2 == PARCEL_HEADER_MAGIC) {
+                    token = src.readString();
+                }
+            } else if (w1 >= 0) {
+                src.setDataPosition(afterPolicy);
+                token = src.readString();
+            }
+            if (token == null || !token.equals(CONNECTIVITY_DESCRIPTOR)) {
+                return null;
+            }
+            int a = src.readInt();
+            NetworkCapabilities nc = null;
+            if (src.readInt() != 0) {
+                nc = NetworkCapabilities.CREATOR.createFromParcel(src);
+            }
+            int b = src.readInt();
+            Messenger messenger = null;
+            if (src.readInt() != 0) {
+                messenger = Messenger.CREATOR.createFromParcel(src);
+            }
+            int c = src.readInt();
+            IBinder binder = src.readStrongBinder();
+            int d = src.readInt();
+            int e = src.readInt();
+            String pkg = src.readString();
+            String tag = src.readString();
+            int f = src.readInt();
+            if (messenger == null) {
+                return null;
+            }
+            IBinder orig = messenger.getBinder();
+            if (orig == null) {
+                return null;
+            }
+            IBinder proxy = getOrCreate(orig);
+            Parcel out = Parcel.obtain();
+            out.writeInterfaceToken(CONNECTIVITY_DESCRIPTOR);
+            out.writeInt(a);
+            if (nc == null) {
+                out.writeInt(0);
+            } else {
+                out.writeInt(1);
+                nc.writeToParcel(out, 0);
+            }
+            out.writeInt(b);
+            out.writeInt(1);
+            new Messenger(proxy).writeToParcel(out, 0);
+            out.writeInt(c);
+            out.writeStrongBinder(binder);
+            out.writeInt(d);
+            out.writeInt(e);
+            out.writeString(pkg);
+            out.writeString(tag);
+            out.writeInt(f);
+            return out;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
     @Override
     protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) {
         if (code == INTERFACE_TRANSACTION) {

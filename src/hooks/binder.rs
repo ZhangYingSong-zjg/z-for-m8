@@ -199,6 +199,7 @@ enum MethodAction {
     OaidFlagTrue,
     GetDisplayInfo,
     ConnectivityListen,
+    ConnectivityRequestNetwork,
     PackageGetInstalled,
     PackageGetPackageInfo,
     PackageQueryIntentServices,
@@ -466,6 +467,11 @@ unsafe extern "C" fn hooked_transact_native(
                 if !new_parcel.is_null() {
                     replaced_data = new_parcel;
                 }
+            } else if act == MethodAction::ConnectivityRequestNetwork {
+                let new_parcel = super::phonestate::wrap_connectivity_request(raw_env, data);
+                if !new_parcel.is_null() {
+                    replaced_data = new_parcel;
+                }
             }
             action = act;
             Ok(())
@@ -526,6 +532,7 @@ unsafe extern "C" fn hooked_transact_native(
                     }
                 }
                 MethodAction::ConnectivityListen => {}
+                MethodAction::ConnectivityRequestNetwork => {}
                 MethodAction::PackageGetInstalled => {
                     patch_package_list_reply(jenv, &reply_obj, 0);
                 }
@@ -1483,6 +1490,9 @@ fn resolve_action(
         }
         (ServiceKind::Connectivity, "listenForNetwork") if cfg.force_cellular => {
             MethodAction::ConnectivityListen
+        }
+        (ServiceKind::Connectivity, "requestNetwork") if cfg.force_cellular => {
+            MethodAction::ConnectivityRequestNetwork
         }
         (
             ServiceKind::Connectivity,

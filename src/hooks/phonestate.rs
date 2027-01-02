@@ -61,6 +61,8 @@ static REWRITE_LISTEN_MID: AtomicUsize = AtomicUsize::new(0);
 static NET_PROXY_CLASS_GLOBAL: AtomicUsize = AtomicUsize::new(0);
 /// NetworkMessengerProxy.rewriteListen(Parcel)Landroid/os/Parcel; 的方法 ID。
 static REWRITE_NET_LISTEN_MID: AtomicUsize = AtomicUsize::new(0);
+/// NetworkMessengerProxy.rewriteRequest(Parcel)Landroid/os/Parcel; 的方法 ID。
+static REWRITE_NET_REQUEST_MID: AtomicUsize = AtomicUsize::new(0);
 /// 已伪造的推送回调计数（日志限流用）。
 static DELIVER_COUNT: AtomicU32 = AtomicU32::new(0);
 /// nativeOnTransact 进入次数（logcat 诊断限流用）。
@@ -418,6 +420,17 @@ unsafe fn ensure_phone_proxy(env: *mut jni_sys::JNIEnv) -> bool {
                         c"(Landroid/os/Parcel;)Landroid/os/Parcel;".as_ptr(),
                     );
                     if !clear_exception(env) && !mid2.is_null() {
+                        let mid3 = (api.GetStaticMethodID)(
+                            env,
+                            cls2,
+                            c"rewriteRequest".as_ptr(),
+                            c"(Landroid/os/Parcel;)Landroid/os/Parcel;".as_ptr(),
+                        );
+                        if !clear_exception(env) && !mid3.is_null() {
+                            REWRITE_NET_REQUEST_MID.store(mid3 as usize, Ordering::Release);
+                        } else {
+                            cat("GetStaticMethodID rewriteRequest(net) failed");
+                        }
                         let g2 = (api.NewGlobalRef)(env, cls2);
                         if !g2.is_null() {
                             REWRITE_NET_LISTEN_MID.store(mid2 as usize, Ordering::Release);
@@ -512,6 +525,37 @@ pub(super) fn wrap_connectivity_listen(
             alog("wrap_connectivity_listen: rewriteListen returned null");
         } else {
             info!("phonestate: NetworkMessengerProxy swapped in listenForNetwork");
+        }
+        out
+    }
+}
+
+/// 拦截到 IConnectivityManager.requestNetwork 请求时调用（与 listenForNetwork 同一代理）。
+pub(super) fn wrap_connectivity_request(
+    env: *mut jni_sys::JNIEnv,
+    parcel: jni_sys::jobject,
+) -> jni_sys::jobject {
+    if env.is_null() || parcel.is_null() {
+        return ptr::null_mut();
+    }
+    unsafe {
+        if !ensure_phone_proxy(env) {
+            return ptr::null_mut();
+        }
+        let api = &(**env).v1_2;
+        let cls = NET_PROXY_CLASS_GLOBAL.load(Ordering::Acquire) as jni_sys::jclass;
+        let mid = REWRITE_NET_REQUEST_MID.load(Ordering::Acquire) as jni_sys::jmethodID;
+        if cls.is_null() || mid.is_null() {
+            return ptr::null_mut();
+        }
+        let args = [jni_sys::jvalue { l: parcel }];
+        let out = (api.CallStaticObjectMethodA)(env, cls, mid, args.as_ptr());
+        let had_exc = clear_exception(env);
+        if had_exc {
+            alog("wrap_connectivity_request: rewriteRequest threw");
+        }
+        if !out.is_null() {
+            info!("phonestate: NetworkMessengerProxy swapped in requestNetwork");
         }
         out
     }
