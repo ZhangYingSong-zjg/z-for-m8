@@ -85,11 +85,31 @@ pub(super) fn start(env: &mut EnvUnowned) {
         alog(&format!("post: GetJavaVM failed rc={rc}"));
         return;
     }
+    let Some(display) = DISPLAY.get().copied() else {
+        alog("post: DISPLAY missing");
+        return;
+    };
+    // 在 App 主线程继续往下执行前先同步改一次：此时 Activity 的 Resources 往往还没创建，
+    // 先改掉 ResourcesManager.mResConfiguration 及已有 Resources，避免 Activity.onCreate
+    // 第一轮读取 DisplayMetrics 时抢在后台轮询线程前面拿到真机值。
+    let Some(ids) = (unsafe { build_ids(raw_env) }) else {
+        alog("post: build_ids failed");
+        return;
+    };
+    let sync_patched = unsafe { patch_once(raw_env, &ids, &display) };
+    if sync_patched {
+        let msg = format!(
+            "sync patch Resources: {}x{} dpi={:?} ppi={:?}",
+            display.width, display.height, display.density_dpi, display.ppi
+        );
+        info!("display: {msg}");
+        alog(&format!("display: {msg}"));
+    }
     let vm_addr = vm as usize;
     let spawned = std::thread::Builder::new()
         .name("zfm-display".to_string())
         .spawn(move || {
-            display_thread(vm_addr as *mut jni_sys::JavaVM);
+            display_thread(vm_addr as *mut jni_sys::JavaVM, ids, display, sync_patched);
         });
     if let Err(e) = spawned {
         alog(&format!("post: spawn thread failed: {e}"));
@@ -149,6 +169,9 @@ struct Ids {
     f_rect_r: jni_sys::jfieldID,
     f_rect_b: jni_sys::jfieldID,
 }
+
+// Ids 只保存 JNI 全局引用 / 方法字段 ID，跨线程使用是 JNI 规范允许的。
+unsafe impl Send for Ids {}
 
 unsafe fn clear_exception(env: *mut jni_sys::JNIEnv) {
     let api = unsafe { &(**env).v1_2 };
@@ -661,7 +684,124 @@ unsafe fn patch_ctx(
     }
 }
 
-fn display_thread(vm: *mut jni_sys::JavaVM) {
+/// 执行一次完整的屏幕参数补丁：ResourcesManager 模板配置 + Application/系统 Context +
+/// Resources.getSystem() + 进程内全部 Resources（sResourcesHistory）。
+unsafe fn patch_once(
+    env: *mut jni_sys::JNIEnv,
+    ids: &Ids,
+    display: &DisplaySpoof,
+) -> bool {
+    let api = unsafe { &(**env).v1_2 };
+    let mut any = false;
+    unsafe {
+        // 0) ResourcesManager.mResConfiguration（新建 Resources 的模板配置）
+        if !ids.f_resmgr_config.is_null() {
+            let resmgr = (api.CallStaticObjectMethodA)(
+                env,
+                ids.resmgr_cls,
+                ids.mid_resmgr_get_instance,
+                ptr::null(),
+            );
+            let resmgr = take(env, resmgr);
+            if !resmgr.is_null() {
+                let mgr_cfg = (api.GetObjectField)(env, resmgr, ids.f_resmgr_config);
+                let mgr_cfg = take(env, mgr_cfg);
+                if !mgr_cfg.is_null() {
+                    patch_cfg(env, ids, mgr_cfg, display);
+                    (api.DeleteLocalRef)(env, mgr_cfg);
+                    any = true;
+                }
+                (api.DeleteLocalRef)(env, resmgr);
+            }
+        }
+        // 1) ActivityThread -> Application / SystemContext 的 Resources
+        let at = (api.CallStaticObjectMethodA)(
+            env,
+            ids.at_cls,
+            ids.mid_current_at,
+            ptr::null(),
+        );
+        let at = take(env, at);
+        if !at.is_null() {
+            let app = (api.CallObjectMethodA)(env, at, ids.mid_get_app, ptr::null());
+            let app = take(env, app);
+            if !app.is_null() {
+                if patch_ctx(env, ids, app, display) {
+                    any = true;
+                }
+                (api.DeleteLocalRef)(env, app);
+            }
+            let sysctx =
+                (api.CallObjectMethodA)(env, at, ids.mid_get_sysctx, ptr::null());
+            let sysctx = take(env, sysctx);
+            if !sysctx.is_null() {
+                if patch_ctx(env, ids, sysctx, display) {
+                    any = true;
+                }
+                (api.DeleteLocalRef)(env, sysctx);
+            }
+            (api.DeleteLocalRef)(env, at);
+        }
+        // 2) Resources.getSystem()
+        let sysres = (api.CallStaticObjectMethodA)(
+            env,
+            ids.res_cls,
+            ids.mid_res_get_system,
+            ptr::null(),
+        );
+        let sysres = take(env, sysres);
+        if !sysres.is_null() {
+            if patch_resources(env, ids, sysres, display) {
+                any = true;
+            }
+            (api.DeleteLocalRef)(env, sysres);
+        }
+        // 3) Resources.sResourcesHistory：进程内所有 Resources 实例（Application / Activity 的
+        //    ContextThemeWrapper / Resources.getSystem 等各有自己的 Resources 对象，App 的
+        //    getResources() 往往不是 Application 那一个，必须全量覆盖）。
+        if !ids.f_res_history.is_null() && !ids.mid_coll_to_array.is_null() {
+            let history =
+                (api.GetStaticObjectField)(env, ids.res_cls, ids.f_res_history);
+            let history = take(env, history);
+            if !history.is_null() {
+                let arr = (api.CallObjectMethodA)(
+                    env,
+                    history,
+                    ids.mid_coll_to_array,
+                    ptr::null(),
+                );
+                let arr = take(env, arr);
+                if !arr.is_null() {
+                    let len = (api.GetArrayLength)(env, arr);
+                    let n = if len > 128 { 128 } else { len };
+                    for i in 0..n {
+                        let res = (api.GetObjectArrayElement)(env, arr, i);
+                        if (api.ExceptionCheck)(env) {
+                            (api.ExceptionClear)(env);
+                            break;
+                        }
+                        if !res.is_null() {
+                            if patch_resources(env, ids, res, display) {
+                                any = true;
+                            }
+                            (api.DeleteLocalRef)(env, res);
+                        }
+                    }
+                    (api.DeleteLocalRef)(env, arr);
+                }
+                (api.DeleteLocalRef)(env, history);
+            }
+        }
+    }
+    any
+}
+
+fn display_thread(
+    vm: *mut jni_sys::JavaVM,
+    ids: Ids,
+    display: DisplaySpoof,
+    mut logged_ok: bool,
+) {
     let mut penv: *mut std::ffi::c_void = ptr::null_mut();
     let mut rc: jni_sys::jint = 0;
     let mut attached = false;
@@ -685,120 +825,9 @@ fn display_thread(vm: *mut jni_sys::JavaVM) {
     let env = penv as *mut jni_sys::JNIEnv;
     alog("attached");
 
-    let Some(ids) = (unsafe { build_ids(env) }) else {
-        alog("build_ids failed");
-        return;
-    };
-    let Some(display) = DISPLAY.get().copied() else {
-        alog("DISPLAY missing");
-        return;
-    };
-
     let mut iter: u64 = 0;
-    let mut logged_ok = false;
     loop {
-        let api = unsafe { &(**env).v1_2 };
-        let mut any = false;
-        unsafe {
-            // 0) ResourcesManager.mResConfiguration（新建 Resources 的模板配置）
-            if !ids.f_resmgr_config.is_null() {
-                let resmgr = (api.CallStaticObjectMethodA)(
-                    env,
-                    ids.resmgr_cls,
-                    ids.mid_resmgr_get_instance,
-                    ptr::null(),
-                );
-                let resmgr = take(env, resmgr);
-                if !resmgr.is_null() {
-                    let mgr_cfg = (api.GetObjectField)(env, resmgr, ids.f_resmgr_config);
-                    let mgr_cfg = take(env, mgr_cfg);
-                    if !mgr_cfg.is_null() {
-                        patch_cfg(env, &ids, mgr_cfg, &display);
-                        (api.DeleteLocalRef)(env, mgr_cfg);
-                        any = true;
-                    }
-                    (api.DeleteLocalRef)(env, resmgr);
-                }
-            }
-            // 1) ActivityThread -> Application / SystemContext 的 Resources
-            let at = (api.CallStaticObjectMethodA)(
-                env,
-                ids.at_cls,
-                ids.mid_current_at,
-                ptr::null(),
-            );
-            let at = take(env, at);
-            if !at.is_null() {
-                let app = (api.CallObjectMethodA)(env, at, ids.mid_get_app, ptr::null());
-                let app = take(env, app);
-                if !app.is_null() {
-                    if patch_ctx(env, &ids, app, &display) {
-                        any = true;
-                    }
-                    (api.DeleteLocalRef)(env, app);
-                }
-                let sysctx =
-                    (api.CallObjectMethodA)(env, at, ids.mid_get_sysctx, ptr::null());
-                let sysctx = take(env, sysctx);
-                if !sysctx.is_null() {
-                    if patch_ctx(env, &ids, sysctx, &display) {
-                        any = true;
-                    }
-                    (api.DeleteLocalRef)(env, sysctx);
-                }
-                (api.DeleteLocalRef)(env, at);
-            }
-            // 2) Resources.getSystem()
-            let sysres = (api.CallStaticObjectMethodA)(
-                env,
-                ids.res_cls,
-                ids.mid_res_get_system,
-                ptr::null(),
-            );
-            let sysres = take(env, sysres);
-            if !sysres.is_null() {
-                if patch_resources(env, &ids, sysres, &display) {
-                    any = true;
-                }
-                (api.DeleteLocalRef)(env, sysres);
-            }
-            // 3) Resources.sResourcesHistory：进程内所有 Resources 实例（Application / Activity 的
-            //    ContextThemeWrapper / Resources.getSystem 等各有自己的 Resources 对象，App 的
-            //    getResources() 往往不是 Application 那一个，必须全量覆盖）。
-            if !ids.f_res_history.is_null() && !ids.mid_coll_to_array.is_null() {
-                let history =
-                    (api.GetStaticObjectField)(env, ids.res_cls, ids.f_res_history);
-                let history = take(env, history);
-                if !history.is_null() {
-                    let arr = (api.CallObjectMethodA)(
-                        env,
-                        history,
-                        ids.mid_coll_to_array,
-                        ptr::null(),
-                    );
-                    let arr = take(env, arr);
-                    if !arr.is_null() {
-                        let len = (api.GetArrayLength)(env, arr);
-                        let n = if len > 128 { 128 } else { len };
-                        for i in 0..n {
-                            let res = (api.GetObjectArrayElement)(env, arr, i);
-                            if (api.ExceptionCheck)(env) {
-                                (api.ExceptionClear)(env);
-                                break;
-                            }
-                            if !res.is_null() {
-                                if patch_resources(env, &ids, res, &display) {
-                                    any = true;
-                                }
-                                (api.DeleteLocalRef)(env, res);
-                            }
-                        }
-                        (api.DeleteLocalRef)(env, arr);
-                    }
-                    (api.DeleteLocalRef)(env, history);
-                }
-            }
-        }
+        let any = unsafe { patch_once(env, &ids, &display) };
         if any && !logged_ok {
             logged_ok = true;
             let msg = format!(
