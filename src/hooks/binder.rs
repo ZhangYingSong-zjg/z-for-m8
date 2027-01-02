@@ -525,6 +525,7 @@ unsafe extern "C" fn hooked_transact_native(
                         patch_settings_bundle_reply(jenv, &reply_obj, "");
                     }
                 }
+                MethodAction::ConnectivityListen => {}
                 MethodAction::PackageGetInstalled => {
                     patch_package_list_reply(jenv, &reply_obj, 0);
                 }
