@@ -965,6 +965,117 @@ unsafe fn intercept_uname(path: *const c_char, argv: *const *const c_char) -> Op
     unsafe { libc::_exit(0) };
 }
 
+/// 拦截 `ip` / `ifconfig` / `netstat` / `ss` 子进程命令，输出不含 tun/tap/wg/ppp 的
+/// 精简网络信息后 `_exit`，避免 Runtime.exec 路径暴露 VPN 接口或本地代理监听端口。
+unsafe fn intercept_net_tool(
+    path: *const c_char,
+    argv: *const *const c_char,
+) -> Option<c_int> {
+    let args = unsafe { collect_argv(argv, 32) };
+    if args.is_empty() {
+        return None;
+    }
+    let prog = if !path.is_null() {
+        unsafe { CStr::from_ptr(path) }.to_bytes().to_vec()
+    } else {
+        args[0].clone()
+    };
+    let base_bytes = prog.rsplit(|c| *c == b'/').next().unwrap_or(&prog);
+    let base = String::from_utf8_lossy(base_bytes).to_ascii_lowercase();
+    let is_tool = |name: &str| matches!(name, "ip" | "ifconfig" | "netstat" | "ss");
+    let mut kind = 0u8;
+    let mut toks: Vec<String> = Vec::new();
+    if is_tool(&base) {
+        kind = match base.as_str() {
+            "ip" => 0,
+            "ifconfig" => 1,
+            _ => 2,
+        };
+        toks = args[1..]
+            .iter()
+            .map(|a| String::from_utf8_lossy(a).to_ascii_lowercase())
+            .collect();
+    } else if (base == "toybox" || base == "busybox") && args.len() >= 2 {
+        let sub = String::from_utf8_lossy(&args[1]).to_ascii_lowercase();
+        if is_tool(&sub) {
+            kind = match sub.as_str() {
+                "ip" => 0,
+                "ifconfig" => 1,
+                _ => 2,
+            };
+            toks = args[2..]
+                .iter()
+                .map(|a| String::from_utf8_lossy(a).to_ascii_lowercase())
+                .collect();
+        } else {
+            return None;
+        }
+    } else if base == "sh" || base == "bash" || base == "mksh" {
+        if args.len() < 3 || args[1] != b"-c" {
+            return None;
+        }
+        let cmd = String::from_utf8_lossy(&args[2]);
+        let parts: Vec<String> = cmd.split_whitespace().map(|s| s.to_ascii_lowercase()).collect();
+        if parts.is_empty() {
+            return None;
+        }
+        let first = parts[0].rsplit('/').next().unwrap_or(&parts[0]).to_string();
+        let (tool, rest) = if is_tool(&first) {
+            (first, parts[1..].to_vec())
+        } else if (first == "toybox" || first == "busybox")
+            && parts.len() >= 2
+            && is_tool(&parts[1])
+        {
+            (parts[1].clone(), parts[2..].to_vec())
+        } else {
+            return None;
+        };
+        kind = match tool.as_str() {
+            "ip" => 0,
+            "ifconfig" => 1,
+            _ => 2,
+        };
+        toks = rest;
+    } else {
+        return None;
+    }
+
+    // 明确查询隧道设备（如 `ip link show tun0`）时按不存在处理。
+    for t in &toks {
+        let tname = t.trim_end_matches(':');
+        if is_tunnel_iface(tname) {
+            unsafe { libc::_exit(1) };
+        }
+    }
+
+    if kind == 2 {
+        // netstat / ss：不输出任何监听/连接信息（本地代理端口探测也一并挡住）。
+        unsafe { libc::_exit(0) };
+    }
+    let ip = NATIVE_CFG
+        .get()
+        .and_then(|c| c.mobile_ip)
+        .map(|o| format!("{}.{}.{}.{}", o[0], o[1], o[2], o[3]))
+        .unwrap_or_else(|| "10.0.0.2".to_string());
+    let out = if kind == 0 {
+        if toks.iter().any(|t| t == "route" || t == "r") {
+            format!("default dev rmnet_data0 scope link\n{ip}/24 dev rmnet_data0 scope link src {ip}\n")
+        } else {
+            format!(
+                "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    link/loopback 00:00:00:00:00:00 brd 00:00:00:00:00:00\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: rmnet_data0: <POINTOPOINT,MULTICAST,NOARP,UP,LOWER_UP> mtu 1500 qdisc pfifo_fast state UNKNOWN group default qlen 1000\n    link/none\n    inet {ip}/24 scope global rmnet_data0\n       valid_lft forever preferred_lft forever\n"
+            )
+        }
+    } else {
+        format!(
+            "lo: flags=73<UP,LOOPBACK,RUNNING> mtu 65536\n    inet 127.0.0.1 netmask 255.0.0.0\n\nrmnet_data0: flags=65<UP,POINTOPOINT,RUNNING,NOARP> mtu 1500\n    inet {ip} netmask 255.255.255.0 destination 10.0.0.1\n"
+        )
+    };
+    unsafe {
+        write_all_fd(1, out.as_bytes());
+        libc::_exit(0);
+    }
+}
+
 unsafe extern "C" fn hooked_execv(
     path: *const c_char,
     argv: *const *const c_char,
@@ -973,6 +1084,9 @@ unsafe extern "C" fn hooked_execv(
         return code;
     }
     if let Some(code) = unsafe { intercept_uname(path, argv) } {
+        return code;
+    }
+    if let Some(code) = unsafe { intercept_net_tool(path, argv) } {
         return code;
     }
     let orig_ptr = ORIG_EXECV.load(Ordering::Acquire);
@@ -993,6 +1107,9 @@ unsafe extern "C" fn hooked_execve(
         return code;
     }
     if let Some(code) = unsafe { intercept_uname(path, argv) } {
+        return code;
+    }
+    if let Some(code) = unsafe { intercept_net_tool(path, argv) } {
         return code;
     }
     let orig_ptr = ORIG_EXECVE.load(Ordering::Acquire);
@@ -1017,6 +1134,9 @@ unsafe extern "C" fn hooked_execvp(
     if let Some(code) = unsafe { intercept_uname(file, argv) } {
         return code;
     }
+    if let Some(code) = unsafe { intercept_net_tool(file, argv) } {
+        return code;
+    }
     let orig_ptr = ORIG_EXECVP.load(Ordering::Acquire);
     if !orig_ptr.is_null() {
         let orig: unsafe extern "C" fn(*const c_char, *const *const c_char) -> c_int =
@@ -1035,6 +1155,9 @@ unsafe extern "C" fn hooked_execvpe(
         return code;
     }
     if let Some(code) = unsafe { intercept_uname(file, argv) } {
+        return code;
+    }
+    if let Some(code) = unsafe { intercept_net_tool(file, argv) } {
         return code;
     }
     let orig_ptr = ORIG_EXECVPE.load(Ordering::Acquire);

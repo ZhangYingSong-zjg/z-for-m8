@@ -130,6 +130,7 @@ enum ServiceKind {
     MsaId,
     Display,
     TelephonyRegistry,
+    PackageManager,
     Other,
 }
 
@@ -197,6 +198,9 @@ enum MethodAction {
     OaidEmpty,
     OaidFlagTrue,
     GetDisplayInfo,
+    PackageGetInstalled,
+    PackageGetPackageInfo,
+    PackageQueryIntentServices,
     TelephonyRegistryListen,
     ListServices,
 }
@@ -466,6 +470,15 @@ unsafe extern "C" fn hooked_transact_native(
                     } else if content_call_kind == ContentCallKind::HideVpnSetting {
                         patch_settings_bundle_reply(jenv, &reply_obj, "");
                     }
+                }
+                MethodAction::PackageGetInstalled => {
+                    patch_package_list_reply(jenv, &reply_obj, 0);
+                }
+                MethodAction::PackageGetPackageInfo => {
+                    patch_package_info_reply(jenv, &reply_obj);
+                }
+                MethodAction::PackageQueryIntentServices => {
+                    patch_package_list_reply(jenv, &reply_obj, 1);
                 }
                 MethodAction::GetNetworkCapabilities => {
                     if cfg.force_cellular {
@@ -926,6 +939,7 @@ fn classify_proxy(jenv: &mut Env, proxy: &JObject) -> ServiceKind {
         "com.bun.lib.MsaIdInterface" => ServiceKind::MsaId,
         "android.hardware.display.IDisplayManager" => ServiceKind::Display,
         "com.android.internal.telephony.ITelephonyRegistry" => ServiceKind::TelephonyRegistry,
+        "android.content.pm.IPackageManager" => ServiceKind::PackageManager,
         _ => ServiceKind::Other,
     };
     info!("binder classify: desc={desc} kind={kind:?}");
@@ -1336,6 +1350,7 @@ fn resolve_action(
             }
             12u8
         }
+        ServiceKind::PackageManager => 13u8,
         _ => return MethodAction::None,
     };
 
@@ -1363,6 +1378,7 @@ fn resolve_action(
         ServiceKind::TelephonyRegistry => {
             jni_str!("com/android/internal/telephony/ITelephonyRegistry$Stub")
         }
+        ServiceKind::PackageManager => jni_str!("android/content/pm/IPackageManager$Stub"),
         _ => return MethodAction::None,
     };
 
@@ -1428,6 +1444,15 @@ fn resolve_action(
         ) => MethodAction::GetLinkProperties,
         (ServiceKind::Activity, "getMemoryInfo") => MethodAction::GetMemoryInfo,
         (ServiceKind::Display, "getDisplayInfo") => MethodAction::GetDisplayInfo,
+        (ServiceKind::PackageManager, "getInstalledPackages" | "getInstalledApplications") => {
+            MethodAction::PackageGetInstalled
+        }
+        (ServiceKind::PackageManager, "getPackageInfo" | "getPackageInfoVersioned") => {
+            MethodAction::PackageGetPackageInfo
+        }
+        (ServiceKind::PackageManager, "queryIntentServices") => {
+            MethodAction::PackageQueryIntentServices
+        }
         (ServiceKind::TelephonyRegistry, "listenWithEventList") if cfg.force_cellular => {
             MethodAction::TelephonyRegistryListen
         }
@@ -1757,6 +1782,307 @@ fn classify_settings_call(
 
     restore_pos(jenv);
     result
+}
+
+/// 需要从目标 App 的 PackageManager 查询结果里隐藏的 VPN/代理客户端包名。
+/// org.soutaproxy 是本机 ST 加速器的实际包名（持有 BIND_VPN_SERVICE）；其余为常见 VPN 客户端。
+fn is_hidden_vpn_package(pkg: &str) -> bool {
+    matches!(
+        pkg,
+        "org.soutaproxy"
+            | "com.android.vpndialogs"
+            | "com.wireguard.android"
+            | "net.openvpn.openvpn"
+            | "de.blinkt.openvpn"
+            | "com.v2ray.ang"
+            | "io.nekohasekai.sagernet"
+            | "com.github.kr328.clash"
+            | "com.github.metacubex.clash"
+            | "com.github.metacubex.clash.meta"
+            | "com.protonvpn.android"
+            | "com.expressvpn.vpn"
+            | "com.nordvpn.android"
+            | "com.surfshark.vpnclient.android"
+            | "org.torproject.android"
+            | "com.psiphon3"
+            | "com.fast.free.unblock.secure.vpn"
+            | "com.ovpn"
+            | "net.easyconnect.freemium"
+    )
+}
+
+fn package_name_from_item(jenv: &mut Env, item: &JObject, kind: u8) -> Option<String> {
+    let pkg_obj = if kind == 0 {
+        match jenv
+            .get_field(item, jni_str!("packageName"), jni_sig!("Ljava/lang/String;"))
+            .and_then(|v| v.l())
+        {
+            Ok(o) => o,
+            Err(_) => {
+                jenv.exception_clear();
+                return None;
+            }
+        }
+    } else {
+        let si = match jenv
+            .get_field(
+                item,
+                jni_str!("serviceInfo"),
+                jni_sig!("Landroid/content/pm/ServiceInfo;"),
+            )
+            .and_then(|v| v.l())
+        {
+            Ok(o) => o,
+            Err(_) => {
+                jenv.exception_clear();
+                return None;
+            }
+        };
+        if si.is_null() {
+            return None;
+        }
+        match jenv
+            .get_field(&si, jni_str!("packageName"), jni_sig!("Ljava/lang/String;"))
+            .and_then(|v| v.l())
+        {
+            Ok(o) => o,
+            Err(_) => {
+                jenv.exception_clear();
+                return None;
+            }
+        }
+    };
+    if pkg_obj.is_null() {
+        return None;
+    }
+    let jstr = unsafe { JString::from_raw(jenv, pkg_obj.into_raw()) };
+    jstr.try_to_string(jenv).ok()
+}
+
+/// 过滤 IPackageManager.getInstalledPackages / getInstalledApplications /
+/// queryIntentServices 返回的 ParceledListSlice，把 VPN 客户端包从列表里去掉。
+/// kind: 0 = PackageInfo/ApplicationInfo（packageName 字段），
+///       1 = ResolveInfo（serviceInfo.packageName 字段）。
+fn patch_package_list_reply(jenv: &mut Env, reply: &JObject, kind: u8) {
+    reset_reply_cursor(jenv, reply);
+    if jenv
+        .call_method(reply, jni_str!("readException"), jni_sig!("()V"), &[])
+        .is_err()
+    {
+        jenv.exception_clear();
+        reset_reply_cursor(jenv, reply);
+        return;
+    }
+    let Ok(present) = jenv
+        .call_method(reply, jni_str!("readInt"), jni_sig!("()I"), &[])
+        .and_then(|v| v.i())
+    else {
+        jenv.exception_clear();
+        reset_reply_cursor(jenv, reply);
+        return;
+    };
+    if present == 0 {
+        reset_reply_cursor(jenv, reply);
+        return;
+    }
+    let Ok(slice_cls) = jenv.find_class(jni_str!("android/content/pm/ParceledListSlice")) else {
+        jenv.exception_clear();
+        reset_reply_cursor(jenv, reply);
+        return;
+    };
+    let Ok(creator_obj) = jenv
+        .get_static_field(
+            &slice_cls,
+            jni_str!("CREATOR"),
+            jni_sig!("Landroid/os/Parcelable$Creator;"),
+        )
+        .and_then(|v| v.l())
+    else {
+        jenv.exception_clear();
+        reset_reply_cursor(jenv, reply);
+        return;
+    };
+    let Ok(slice_obj) = jenv
+        .call_method(
+            &creator_obj,
+            jni_str!("createFromParcel"),
+            jni_sig!("(Landroid/os/Parcel;)Ljava/lang/Object;"),
+            &[JValue::Object(reply)],
+        )
+        .and_then(|v| v.l())
+    else {
+        jenv.exception_clear();
+        reset_reply_cursor(jenv, reply);
+        return;
+    };
+    if slice_obj.is_null() {
+        reset_reply_cursor(jenv, reply);
+        return;
+    }
+    let Ok(list_obj) = jenv
+        .call_method(
+            &slice_obj,
+            jni_str!("getList"),
+            jni_sig!("()Ljava/util/List;"),
+            &[],
+        )
+        .and_then(|v| v.l())
+    else {
+        jenv.exception_clear();
+        reset_reply_cursor(jenv, reply);
+        return;
+    };
+    if list_obj.is_null() {
+        reset_reply_cursor(jenv, reply);
+        return;
+    }
+    let Ok(size) = jenv
+        .call_method(&list_obj, jni_str!("size"), jni_sig!("()I"), &[])
+        .and_then(|v| v.i())
+    else {
+        jenv.exception_clear();
+        reset_reply_cursor(jenv, reply);
+        return;
+    };
+    let mut removed = false;
+    for idx in (0..size).rev() {
+        let Ok(item) = jenv
+            .call_method(
+                &list_obj,
+                jni_str!("get"),
+                jni_sig!("(I)Ljava/lang/Object;"),
+                &[JValue::Int(idx)],
+            )
+            .and_then(|v| v.l())
+        else {
+            jenv.exception_clear();
+            continue;
+        };
+        if item.is_null() {
+            continue;
+        }
+        if let Some(pkg) = package_name_from_item(jenv, &item, kind)
+            && is_hidden_vpn_package(&pkg)
+        {
+            if jenv
+                .call_method(
+                    &list_obj,
+                    jni_str!("remove"),
+                    jni_sig!("(I)Ljava/lang/Object;"),
+                    &[JValue::Int(idx)],
+                )
+                .is_err()
+            {
+                jenv.exception_clear();
+            } else {
+                removed = true;
+            }
+        }
+    }
+    if removed {
+        clear_and_write_no_exception(jenv, reply);
+        let _ = jenv.call_method(
+            reply,
+            jni_str!("writeInt"),
+            jni_sig!("(I)V"),
+            &[JValue::Int(1)],
+        );
+        let _ = jenv.call_method(
+            &slice_obj,
+            jni_str!("writeToParcel"),
+            jni_sig!("(Landroid/os/Parcel;I)V"),
+            &[JValue::Object(reply), JValue::Int(0)],
+        );
+        jenv.exception_clear();
+        debug!("binder: PackageManager list scrubbed (kind={kind})");
+    }
+    reset_reply_cursor(jenv, reply);
+}
+
+/// 隐藏 VPN 客户端包的单包查询：getPackageInfo 命中隐藏包时回 null（Java 层表现为 NameNotFoundException）。
+fn patch_package_info_reply(jenv: &mut Env, reply: &JObject) {
+    reset_reply_cursor(jenv, reply);
+    if jenv
+        .call_method(reply, jni_str!("readException"), jni_sig!("()V"), &[])
+        .is_err()
+    {
+        jenv.exception_clear();
+        reset_reply_cursor(jenv, reply);
+        return;
+    }
+    let Ok(present) = jenv
+        .call_method(reply, jni_str!("readInt"), jni_sig!("()I"), &[])
+        .and_then(|v| v.i())
+    else {
+        jenv.exception_clear();
+        reset_reply_cursor(jenv, reply);
+        return;
+    };
+    if present == 0 {
+        reset_reply_cursor(jenv, reply);
+        return;
+    }
+    let Ok(pi_cls) = jenv.find_class(jni_str!("android/content/pm/PackageInfo")) else {
+        jenv.exception_clear();
+        reset_reply_cursor(jenv, reply);
+        return;
+    };
+    let Ok(creator_obj) = jenv
+        .get_static_field(
+            &pi_cls,
+            jni_str!("CREATOR"),
+            jni_sig!("Landroid/os/Parcelable$Creator;"),
+        )
+        .and_then(|v| v.l())
+    else {
+        jenv.exception_clear();
+        reset_reply_cursor(jenv, reply);
+        return;
+    };
+    let Ok(info_obj) = jenv
+        .call_method(
+            &creator_obj,
+            jni_str!("createFromParcel"),
+            jni_sig!("(Landroid/os/Parcel;)Ljava/lang/Object;"),
+            &[JValue::Object(reply)],
+        )
+        .and_then(|v| v.l())
+    else {
+        jenv.exception_clear();
+        reset_reply_cursor(jenv, reply);
+        return;
+    };
+    if info_obj.is_null() {
+        reset_reply_cursor(jenv, reply);
+        return;
+    }
+    let pkg = match jenv
+        .get_field(&info_obj, jni_str!("packageName"), jni_sig!("Ljava/lang/String;"))
+        .and_then(|v| v.l())
+    {
+        Ok(o) if !o.is_null() => {
+            let js = unsafe { JString::from_raw(jenv, o.into_raw()) };
+            js.try_to_string(jenv).ok()
+        }
+        _ => {
+            jenv.exception_clear();
+            None
+        }
+    };
+    if let Some(p) = pkg
+        && is_hidden_vpn_package(&p)
+    {
+        clear_and_write_no_exception(jenv, reply);
+        let _ = jenv.call_method(
+            reply,
+            jni_str!("writeInt"),
+            jni_sig!("(I)V"),
+            &[JValue::Int(0)],
+        );
+        jenv.exception_clear();
+        debug!("binder: PackageManager getPackageInfo hidden {p}");
+    }
+    reset_reply_cursor(jenv, reply);
 }
 
 fn reset_reply_cursor(jenv: &mut Env, reply: &JObject) {
