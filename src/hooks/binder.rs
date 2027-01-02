@@ -198,6 +198,7 @@ enum MethodAction {
     OaidEmpty,
     OaidFlagTrue,
     GetDisplayInfo,
+    ConnectivityListen,
     PackageGetInstalled,
     PackageGetPackageInfo,
     PackageQueryIntentServices,
@@ -211,6 +212,51 @@ static BINDER_CFG: OnceLock<BinderConfig> = OnceLock::new();
 pub(super) fn binder_config() -> Option<&'static BinderConfig> {
     BINDER_CFG.get()
 }
+/// 供 phonestate.rs 的 NetworkMessengerProxy native 方法调用：
+/// 对网络回调 Message Bundle 里的 NetworkCapabilities 做同一套 VPN 清洗。
+pub(super) unsafe extern "C" fn network_proxy_scrub_capabilities(
+    env: *mut JNIEnv,
+    _class: jni::sys::jclass,
+    obj: jobject,
+) {
+    if env.is_null() || obj.is_null() {
+        return;
+    }
+    let mut unowned = unsafe { EnvUnowned::from_raw(env) };
+    unowned
+        .with_env(|jenv| -> Result<(), jni::errors::Error> {
+            if let Some(cfg) = binder_config() {
+                let obj = ManuallyDrop::new(unsafe { JObject::from_raw(jenv, obj) });
+                let obj_ref: &JObject = &obj;
+                scrub_network_capabilities(jenv, obj_ref, cfg);
+            }
+            Ok(())
+        })
+        .resolve::<ThrowRuntimeExAndDefault>();
+}
+
+/// 对网络回调 Message Bundle 里的 LinkProperties 做同一套 VPN 清洗。
+pub(super) unsafe extern "C" fn network_proxy_scrub_link_properties(
+    env: *mut JNIEnv,
+    _class: jni::sys::jclass,
+    obj: jobject,
+) {
+    if env.is_null() || obj.is_null() {
+        return;
+    }
+    let mut unowned = unsafe { EnvUnowned::from_raw(env) };
+    unowned
+        .with_env(|jenv| -> Result<(), jni::errors::Error> {
+            if let Some(cfg) = binder_config() {
+                let obj = ManuallyDrop::new(unsafe { JObject::from_raw(jenv, obj) });
+                let obj_ref: &JObject = &obj;
+                scrub_link_properties(jenv, obj_ref, cfg);
+            }
+            Ok(())
+        })
+        .resolve::<ThrowRuntimeExAndDefault>();
+}
+
 static ORIG_TRANSACT_NATIVE: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static ORIG_LIST_AUDIO_PORTS: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static PROXY_CACHE: OnceLock<Mutex<HashMap<(i64, i32), ServiceKind>>> = OnceLock::new();
@@ -409,6 +455,14 @@ unsafe extern "C" fn hooked_transact_native(
                 super::phonestate::alog("binder: TelephonyRegistryListen hit");
                 super::phonestate::prepare_templates(jenv, raw_env);
                 let new_parcel = super::phonestate::wrap_listen(raw_env, data);
+                if !new_parcel.is_null() {
+                    replaced_data = new_parcel;
+                }
+            } else if act == MethodAction::ConnectivityListen {
+                // VPN 隐藏：registerNetworkCallback 内部走 listenForNetwork，把请求里的
+                // Messenger binder 换成 NetworkMessengerProxy，后续 realtime NetworkCapabilities/
+                // LinkProperties 回调也会先经过同一套 native 清洗。
+                let new_parcel = super::phonestate::wrap_connectivity_listen(raw_env, data);
                 if !new_parcel.is_null() {
                     replaced_data = new_parcel;
                 }
@@ -1425,6 +1479,9 @@ fn resolve_action(
         }
         (ServiceKind::Connectivity, "getAllNetworkCapabilities") => {
             MethodAction::GetAllNetworkCapabilities
+        }
+        (ServiceKind::Connectivity, "listenForNetwork") if cfg.force_cellular => {
+            MethodAction::ConnectivityListen
         }
         (
             ServiceKind::Connectivity,

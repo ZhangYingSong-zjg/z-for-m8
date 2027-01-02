@@ -50,12 +50,17 @@ pub(super) fn alog(msg: &str) {
 /// 由 src/hooks/phoneproxy/PhoneStateProxy.java 编译出的内存 dex（~3KB）。
 const PHONE_PROXY_DEX: &[u8] = include_bytes!("phonestate.dex");
 const PHONE_PROXY_CLASS: &str = "zf.telephony.PhoneStateProxy";
+const NET_PROXY_CLASS: &str = "zf.telephony.NetworkMessengerProxy";
 const LISTENER_DESCRIPTOR: &str = "com.android.internal.telephony.IPhoneStateListener";
 
 /// zf.telephony.PhoneStateProxy 的 jclass 全局引用（0 = 尚未加载）。
 static PROXY_CLASS_GLOBAL: AtomicUsize = AtomicUsize::new(0);
 /// PhoneStateProxy.rewriteListen(Parcel)Landroid/os/Parcel; 的方法 ID。
 static REWRITE_LISTEN_MID: AtomicUsize = AtomicUsize::new(0);
+/// zf.telephony.NetworkMessengerProxy 的 jclass 全局引用（0 = 尚未加载）。
+static NET_PROXY_CLASS_GLOBAL: AtomicUsize = AtomicUsize::new(0);
+/// NetworkMessengerProxy.rewriteListen(Parcel)Landroid/os/Parcel; 的方法 ID。
+static REWRITE_NET_LISTEN_MID: AtomicUsize = AtomicUsize::new(0);
 /// 已伪造的推送回调计数（日志限流用）。
 static DELIVER_COUNT: AtomicU32 = AtomicU32::new(0);
 /// nativeOnTransact 进入次数（logcat 诊断限流用）。
@@ -384,6 +389,58 @@ unsafe fn ensure_phone_proxy(env: *mut jni_sys::JNIEnv) -> bool {
         }
         REWRITE_LISTEN_MID.store(wrap as usize, Ordering::Release);
         PROXY_CLASS_GLOBAL.store(g as usize, Ordering::Release);
+
+        // 7) 同一个 dex 里还含 NetworkMessengerProxy（VPN 网络回调代理）：
+        //    加载类、注册两个 native scrub 方法、缓存 rewriteListen 方法 ID。
+        let net_name = new_jstring(env, NET_PROXY_CLASS);
+        if !net_name.is_null() {
+            let a_load2 = [jni_sys::jvalue { l: net_name }];
+            let cls2 = (api.CallObjectMethodA)(env, loader, load, a_load2.as_ptr());
+            if !clear_exception(env) && !cls2.is_null() {
+                let mut methods = [
+                    jni_sys::JNINativeMethod {
+                        name: c"nativeScrubCapabilities".as_ptr() as *mut c_char,
+                        signature: c"(Landroid/net/NetworkCapabilities;)V".as_ptr() as *mut c_char,
+                        fnPtr: super::binder::network_proxy_scrub_capabilities as *mut c_void,
+                    },
+                    jni_sys::JNINativeMethod {
+                        name: c"nativeScrubLinkProperties".as_ptr() as *mut c_char,
+                        signature: c"(Landroid/net/LinkProperties;)V".as_ptr() as *mut c_char,
+                        fnPtr: super::binder::network_proxy_scrub_link_properties as *mut c_void,
+                    },
+                ];
+                let rc2 = (api.RegisterNatives)(env, cls2, methods.as_mut_ptr(), 2);
+                if rc2 == 0 && !clear_exception(env) {
+                    let mid2 = (api.GetStaticMethodID)(
+                        env,
+                        cls2,
+                        c"rewriteListen".as_ptr(),
+                        c"(Landroid/os/Parcel;)Landroid/os/Parcel;".as_ptr(),
+                    );
+                    if !clear_exception(env) && !mid2.is_null() {
+                        let g2 = (api.NewGlobalRef)(env, cls2);
+                        if !g2.is_null() {
+                            REWRITE_NET_LISTEN_MID.store(mid2 as usize, Ordering::Release);
+                            NET_PROXY_CLASS_GLOBAL.store(g2 as usize, Ordering::Release);
+                            info!("phonestate: NetworkMessengerProxy loaded");
+                        } else {
+                            cat("NewGlobalRef NetworkMessengerProxy failed");
+                        }
+                    } else {
+                        cat("GetStaticMethodID rewriteListen(net) failed");
+                    }
+                } else {
+                    clear_exception(env);
+                    cat("RegisterNatives NetworkMessengerProxy failed");
+                }
+            } else {
+                clear_exception(env);
+                cat("loadClass NetworkMessengerProxy failed");
+            }
+        } else {
+            clear_exception(env);
+            cat("new String NetworkMessengerProxy failed");
+        }
         info!("phonestate: PhoneStateProxy loaded (dex {} bytes)", PHONE_PROXY_DEX.len());
         alog(&format!("ensure: PhoneStateProxy loaded (dex {} bytes)", PHONE_PROXY_DEX.len()));
         true
@@ -421,6 +478,40 @@ pub(super) fn wrap_listen(env: *mut jni_sys::JNIEnv, parcel: jni_sys::jobject) -
         } else {
             info!("phonestate: listener binder swapped to proxy");
             alog("wrap_listen: listener binder swapped to proxy (new parcel)");
+        }
+        out
+    }
+}
+
+/// 拦截到 IConnectivityManager.listenForNetwork 请求时调用：把 Parcel 里的 Messenger
+/// binder 换成 NetworkMessengerProxy（实时网络回调也要洗掉 VPN transport/LinkProperties）。
+pub(super) fn wrap_connectivity_listen(
+    env: *mut jni_sys::JNIEnv,
+    parcel: jni_sys::jobject,
+) -> jni_sys::jobject {
+    if env.is_null() || parcel.is_null() {
+        return ptr::null_mut();
+    }
+    unsafe {
+        if !ensure_phone_proxy(env) {
+            return ptr::null_mut();
+        }
+        let api = &(**env).v1_2;
+        let cls = NET_PROXY_CLASS_GLOBAL.load(Ordering::Acquire) as jni_sys::jclass;
+        let mid = REWRITE_NET_LISTEN_MID.load(Ordering::Acquire) as jni_sys::jmethodID;
+        if cls.is_null() || mid.is_null() {
+            return ptr::null_mut();
+        }
+        let args = [jni_sys::jvalue { l: parcel }];
+        let out = (api.CallStaticObjectMethodA)(env, cls, mid, args.as_ptr());
+        let had_exc = clear_exception(env);
+        if had_exc {
+            alog("wrap_connectivity_listen: rewriteListen threw");
+        }
+        if out.is_null() {
+            alog("wrap_connectivity_listen: rewriteListen returned null");
+        } else {
+            info!("phonestate: NetworkMessengerProxy swapped in listenForNetwork");
         }
         out
     }
