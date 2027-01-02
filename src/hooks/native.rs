@@ -1711,6 +1711,23 @@ fn mac_bytes_from_str(mac: &str) -> Option<[u8; 6]> {
     Some(out)
 }
 
+/// 按模板 Wi-Fi MAC 生成 EUI-64 链路本地 IPv6（fe80::/64）。
+/// 与模板 MAC 保持一致，避免 getifaddrs/NetworkInterface 枚举时把真机 wlan0 的 IPv6 漏出去。
+fn link_local_from_mac(mac: &[u8; 6]) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    out[0] = 0xfe;
+    out[1] = 0x80;
+    out[8] = mac[0] ^ 0x02;
+    out[9] = mac[1];
+    out[10] = mac[2];
+    out[11] = 0xff;
+    out[12] = 0xfe;
+    out[13] = mac[3];
+    out[14] = mac[4];
+    out[15] = mac[5];
+    out
+}
+
 fn is_tunnel_iface(name: &str) -> bool {
     let name = name.trim();
     ["tun", "tap", "wg", "utun", "ppp"]
@@ -1934,6 +1951,15 @@ unsafe extern "C" fn hooked_getifaddrs(ifap: *mut *mut libc::ifaddrs) -> c_int {
                             }
                         }
                     }
+                } else if name == "dummy0" && !node.ifa_addr.is_null() {
+                    // dummy0 的 IPv6 链路本地地址按真机 MAC 生成，容易被当成 client_tun 上报；
+                    // 蜂窝模式下同样不保留。
+                    let family = unsafe { i32::from((*node.ifa_addr).sa_family) };
+                    if family == libc::AF_INET6 {
+                        unsafe {
+                            (*node.ifa_addr).sa_family = libc::AF_UNSPEC as libc::sa_family_t;
+                        }
+                    }
                 }
             }
             cur = next;
@@ -1941,23 +1967,54 @@ unsafe extern "C" fn hooked_getifaddrs(ifap: *mut *mut libc::ifaddrs) -> c_int {
         return ret;
     }
 
+    // dummy0 的 IPv6 也是按真机 MAC 生成的链路本地地址，App 会把它归为 client_tun 上报；
+    // 不管有没有配 Wi-Fi MAC，都标成 AF_UNSPEC 让 Java NetworkInterface 枚举时跳过。
+    {
+        let mut cur = unsafe { *ifap };
+        while !cur.is_null() {
+            let node = unsafe { &*cur };
+            if !node.ifa_name.is_null()
+                && !node.ifa_addr.is_null()
+                && unsafe { CStr::from_ptr(node.ifa_name) }.to_bytes() == &b"dummy0"[..]
+                && i32::from(unsafe { (*node.ifa_addr).sa_family }) == libc::AF_INET6
+            {
+                unsafe {
+                    (*node.ifa_addr).sa_family = libc::AF_UNSPEC as libc::sa_family_t;
+                }
+            }
+            cur = node.ifa_next;
+        }
+    }
+
     let Some(mac) = mac else {
         return ret;
     };
 
+    let fake_link_local = link_local_from_mac(&mac);
     let mut cur = unsafe { *ifap };
     while !cur.is_null() {
         let node = unsafe { &*cur };
-        if !node.ifa_addr.is_null() {
+        if !node.ifa_addr.is_null() && !node.ifa_name.is_null() {
             let family = unsafe { i32::from((*node.ifa_addr).sa_family) };
-            if family == libc::AF_PACKET && !node.ifa_name.is_null() {
-                let name = unsafe { CStr::from_ptr(node.ifa_name) }.to_string_lossy();
-                if matches!(name.as_ref(), "wlan0" | "wlan1" | "eth0" | "p2p0") {
+            let name = unsafe { CStr::from_ptr(node.ifa_name) }.to_string_lossy();
+            if matches!(name.as_ref(), "wlan0" | "wlan1" | "eth0" | "p2p0") {
+                if family == libc::AF_PACKET {
                     let sll = node.ifa_addr.cast::<libc::sockaddr_ll>();
                     unsafe {
                         (*sll).sll_halen = 6;
                         let dst = std::ptr::addr_of_mut!((*sll).sll_addr) as *mut u8;
                         std::ptr::copy_nonoverlapping(mac.as_ptr(), dst, mac.len().min(8));
+                    }
+                } else if family == libc::AF_INET6 {
+                    // 真机 wlan0 的链路本地 IPv6 是 EUI-64，直接由真实 Wi-Fi MAC 推导出来；
+                    // 只改 /sys/class/net/*/address 和 AF_PACKET 不够，这里把地址本身也换成
+                    // 模板 MAC 推导出的链路本地地址（非链路本地地址不动）。
+                    let sin6 = node.ifa_addr.cast::<libc::sockaddr_in6>();
+                    unsafe {
+                        let addr = (*sin6).sin6_addr.s6_addr;
+                        if addr[0] == 0xfe && (addr[1] & 0xc0) == 0x80 {
+                            (*sin6).sin6_addr.s6_addr = fake_link_local;
+                        }
                     }
                 }
             }
